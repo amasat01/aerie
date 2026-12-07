@@ -4,7 +4,7 @@
 # Environment: PYTHON (the interpreter the binding is built for; the binding leg is red without it), AERIE_EAGLE_SRC (the eagle source root; every leg that builds is red without it), CXX (the C++ compiler of the cpu library's runtime), CLANG_TIDY (the clang-tidy
 # program; the tidy leg is RED without it), the cformat leg skips, saying so, unless clang-format is major version 23, PYTHON_FLOOR and FLOOR_INCLUDE (a Python 3.12 interpreter with NumPy and its headers; the floor leg
 # skips, saying so, when the interpreter is absent; the default is the macOS command line tools' one). The siblings ../raptor and ../aether are inputs (RAPTOR names the first);
-# the binding legs build the contract's static libraries in it (raptor_ir, raptor_wings, raptor_support; a no-op when current), so they need no prior build.
+# every leg that builds first builds the contract's static libraries in it (raptor_ir, raptor_wings, raptor_support; a no-op when current), so no prior build is needed.
 # Eagle source root (AERIE_EAGLE_SRC), the one input of the runtime: a checkout of eagle that holds eagle/door/ (the door's header, its source
 # list sources.txt and its sources) and plugin/ (the DLPack header). The cpu library is built from its host group, the binding is compiled against its header,
 # and the libraries embed the headers it holds. The binding and tidy legs refuse by name a root that lacks one of eagle/door/eg_door.h, eagle/door/sources.txt
@@ -24,9 +24,16 @@ CFILES=$(git ls-files loader contract binding/template | grep -E '\.(c|h)$')
 # TREE being each folder prepare_headers.sh writes for it: aether, eagle, facts, ir and any the backend adds). This gate prunes them from the
 # checkouts named by AERIE_AETHER_SRC (the aether checkout) and AERIE_EAGLE_SRC (the eagle checkout that holds eagle/door and plugin/)
 # into target/headers, and exports those variables; a leg that builds is red without the two.
+# builds the contract's static libraries in the raptor sibling (a no-op when current): the header step copies them and the binding links them
+contract_libraries() {
+  cargo build --release -j "$JOBS" --manifest-path "${RAPTOR:-../raptor}/Cargo.toml" -p raptor_ir -p raptor_wings -p raptor_support >"$out" 2>&1 \
+    || { grep -E "^error" "$out" | head -3; echo "RED: build of the contract libraries in ${RAPTOR:-../raptor}"; return 1; }
+}
+
 build_env() {
   [ -z "$AERIE_CPU_AETHER_HEADERS" ] || return 0
   [ -n "$AERIE_AETHER_SRC" ] && [ -n "$AERIE_EAGLE_SRC" ] || { echo "RED: AERIE_AETHER_SRC and AERIE_EAGLE_SRC name the checkouts whose headers the libraries embed"; return 1; }
+  contract_libraries || return 1
   sh ci/prepare_headers.sh target/headers "$AERIE_AETHER_SRC" "$AERIE_EAGLE_SRC" >"$out.headers" 2>&1 || { tail -3 "$out.headers"; echo "RED: ci/prepare_headers.sh"; return 1; }
   cat "$out.headers"
   for id in $(backend_ids); do
@@ -111,8 +118,7 @@ door_root() {
 # (the built binding first on PYTHONPATH, then the caller's own entries: an optional library a row asks for, such as Warp, comes from there)
 build_and_test_binding() {
   door_root || return 1
-  cargo build --release -j "$JOBS" --manifest-path "${RAPTOR:-../raptor}/Cargo.toml" -p raptor_ir -p raptor_wings -p raptor_support >"$out" 2>&1 \
-    || { grep -E "^error" "$out" | head -3; echo "RED: build of the contract libraries in ${RAPTOR:-../raptor}"; return 1; }
+  contract_libraries || return 1
   PYTHON=$1 PY_INCLUDE=$2 sh binding/build.sh >"$out" 2>&1; rc=$?
   tail -4 "$out"
   g=$(grep -c "GATE GREEN" "$out"); echo "examined: binding build for $1, GATE GREEN lines: $g"
