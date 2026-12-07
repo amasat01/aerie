@@ -1,0 +1,87 @@
+{
+ "bcast_two": {
+  "dump": "raptor.ir.dump/1\nn|Const|f64|()|None|()|(('literal', 2.0),)\nn|Const|f64|()|None|()|(('literal', 1.0),)\nn|Leaf|f64|()|None|()|(('kind', 'table_read'), ('role', 'lookup'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', (('a', 3),)))\nn|SampleIndex|i32|()|None|()|()\nn|RoleConst|i32|()|None|()|(('literal', 4), ('label', 'lane_a_stride'))\nn|Op|i32|()|None|(#3, #4)|(('kind', 'div'), ('literal', None))\nn|At|f64|()|None|(#2, #5)|(('kind', 'at'), ('literal', None), ('edge', 'clamp'))\nn|Op|f64|()|None|(#0, #6)|(('kind', 'mul'), ('literal', None))\nn|Op|f64|()|None|(#7, #1)|(('kind', 'add'), ('literal', None))\nn|Assign|f64|()|None|(#8,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'out'), ('axes', ()))\nroot|#9\n",
+  "lane_space": [
+   {
+    "label": "a",
+    "extent": 3
+   },
+   {
+    "label": "b",
+    "extent": 4
+   }
+  ],
+  "broadcast": [
+   {
+    "plane": "x",
+    "axes": [
+     true,
+     false
+    ],
+    "payload": []
+   }
+  ]
+ },
+ "vec_two": {
+  "dump": "raptor.ir.dump/1\nn|Const|f64|()|None|()|(('literal', 2.0),)\nn|Leaf|f64|()|None|()|(('kind', 'table_read'), ('role', 'lookup'), ('name', 'v'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', (('component', 3), ('a', 3))))\nn|SampleIndex|i32|()|None|()|()\nn|RoleConst|i32|()|None|()|(('literal', 4), ('label', 'lane_a_stride'))\nn|Op|i32|()|None|(#2, #3)|(('kind', 'div'), ('literal', None))\nn|Const|i32|()|None|()|(('literal', 0),)\nn|At|f64|()|None|(#1, #5, #4)|(('kind', 'at'), ('literal', None), ('edge', 'clamp'))\nn|Const|i32|()|None|()|(('literal', 1),)\nn|At|f64|()|None|(#1, #7, #4)|(('kind', 'at'), ('literal', None), ('edge', 'clamp'))\nn|Const|i32|()|None|()|(('literal', 2),)\nn|At|f64|()|None|(#1, #9, #4)|(('kind', 'at'), ('literal', None), ('edge', 'clamp'))\nn|Op|f64|(3,)|None|(#6, #8, #10)|(('kind', 'vec'), ('literal', None))\nn|Op|f64|()|None|(#11,)|(('kind', 'component'), ('literal', 0))\nn|Op|f64|()|None|(#11,)|(('kind', 'component'), ('literal', 1))\nn|Op|f64|()|None|(#12, #13)|(('kind', 'mul'), ('literal', None))\nn|Op|f64|()|None|(#11,)|(('kind', 'component'), ('literal', 2))\nn|Op|f64|()|None|(#0, #15)|(('kind', 'mul'), ('literal', None))\nn|Op|f64|()|None|(#14, #16)|(('kind', 'add'), ('literal', None))\nn|Assign|f64|()|None|(#17,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'out'), ('axes', ()))\nroot|#18\n",
+  "lane_space": [
+   {
+    "label": "a",
+    "extent": 3
+   },
+   {
+    "label": "b",
+    "extent": 4
+   }
+  ],
+  "broadcast": [
+   {
+    "plane": "v",
+    "axes": [
+     true,
+     false
+    ],
+    "payload": [
+     3
+    ]
+   }
+  ]
+ },
+ "shared_two": {
+  "dump": "raptor.ir.dump/1\nn|Leaf|f64|()|None|()|(('kind', 'table_read'), ('role', 'lookup'), ('name', 'table'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))\nn|Const|i32|()|None|()|(('literal', 1),)\nn|At|f64|()|None|(#0, #2)|(('kind', 'at'), ('literal', None), ('edge', 'clamp'))\nn|Op|f64|()|None|(#1, #3)|(('kind', 'add'), ('literal', None))\nn|Assign|f64|()|None|(#4,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'out'), ('axes', ()))\nroot|#5\n",
+  "lane_space": [
+   {
+    "label": "a",
+    "extent": 3
+   },
+   {
+    "label": "b",
+    "extent": 4
+   }
+  ],
+  "broadcast": []
+ },
+ "own_axis_two": {
+  "dump": "raptor.ir.dump/1\nn|Leaf|f64|()|None|()|(('kind', 'table_read'), ('role', 'lookup'), ('name', 't'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', (('elem', 3),)))\nn|Const|i32|()|None|()|(('literal', 1),)\nn|At|f64|()|None|(#0, #1)|(('kind', 'at'), ('literal', None), ('edge', 'unchecked'))\nn|Assign|f64|()|None|(#2,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'out'), ('axes', ()))\nroot|#3\n",
+  "lane_space": [
+   {
+    "label": "a",
+    "extent": 3
+   },
+   {
+    "label": "b",
+    "extent": 4
+   }
+  ],
+  "broadcast": [
+   {
+    "plane": "t",
+    "axes": [
+     true,
+     false
+    ],
+    "payload": []
+   }
+  ]
+ }
+}

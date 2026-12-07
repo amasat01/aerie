@@ -1,0 +1,54 @@
+# aerie
+
+The compiled backend libraries of the RAPTOR family and the one Python binding that reaches them.
+
+[hawk](https://github.com/amasat01/hawk) writes kernels; a backend builds and runs them. Each backend is one
+self-contained compiled library. hawk finds an installed backend through the entry-point group `hawk.backends` and
+calls it only through the binding: no backend is imported, and hawk holds no backend code.
+
+## What is here
+
+| Folder | Holds |
+|---|---|
+| `contract/` | the C header every backend implements |
+| `binding/` | the generated Python binding module, wheel `raptor-backend` |
+| `components/` | the crates the backends share |
+| `backends/cpu/` | the host backend, wheel `raptor-backend-cpu` |
+| `backends/cuda/` | the CUDA backend, wheel `raptor-backend-cuda` |
+| `backends/embedded_c/` | the backend that writes freestanding C, wheel `raptor-backend-embedded-c` |
+| `ci/` | the build, the gate and the wheel builder |
+
+A backend is found by its manifest `backends/<name>/aerie.json`; no script lists the backends. A backend folder
+depends on `contract/` and `components/` only, never on another backend's folder (`sh ci/gate.sh folders` checks it).
+
+## Install
+
+Users install hawk, which brings the binding and the host backend:
+
+```
+pip install raptor-hawk                  # host
+pip install "raptor-hawk[cuda12]"        # CUDA 12 (or cuda13)
+pip install "raptor-hawk[embedded-c]"    # C export
+```
+
+## Build
+
+The build reads three sibling checkouts beside this folder: `raptor` (the IR and the contract's facts), `aether`
+(the numerics and the unit writers) and `eagle` (the runtime door).
+
+```
+sh ci/dist.sh                 # every backend into dist/
+sh binding/build.sh           # the binding and its checks
+python ci/wheels.py build     # the wheels into dist/wheels/
+sh ci/gate.sh                 # the whole gate
+```
+
+## Versions
+
+All wheels of this repository carry one version, from the tag `vX.Y.Z` (`ci/version.sh`). hawk has its own version
+and states the range of backend versions it works with. A backend's manifest states the door number it speaks, and
+the binding refuses a number it does not know.
+
+## Licence
+
+Apache-2.0.

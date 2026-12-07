@@ -1,0 +1,16 @@
+{
+  "name": "cuda",
+  "version": "@VERSION@",
+  "door": @DOOR@,
+  @RUNTIME@
+  "targets": [
+    {
+      "request": "cuda",
+      "target": "Device",
+      "about": "CUDA device image for one GPU architecture",
+      "device": true,
+      "entry": "device",
+      "format": "ptx"
+    }
+  ]
+}

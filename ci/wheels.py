@@ -1,0 +1,225 @@
+"""Writes the wheels of the AERIE libraries and checks that they install and are found.
+
+``python ci/wheels.py build``: after ``ci/dist.sh`` and ``binding/build.sh``, writes into
+``dist/wheels/`` ``raptor-backend`` (the binding module ``_aerie`` with the base AERIE inside,
+tagged for the stable ABI) and one ``raptor-backend-<name>`` per backend folder of ``dist/``, where
+``<name>`` is the manifest's ``name`` with ``_`` written ``-``. A backend wheel holds its folder as
+package data and an entry point of the group ``hawk.backends``, named by the manifest's ``name``,
+whose value is that folder; it holds no importable module. A backend library may carry a runtime
+beside its entry (the cpu library carries the host runtime): its manifest then states it as
+``runtime`` (``"eagle-door/1"``), the library exports that door's functions, and the binding's
+``Door`` is made from the opened backend; a library whose manifest states none carries none.
+``python ci/wheels.py names``: prints the distribution names ``build`` writes, one per line.
+``python ci/wheels.py check <version>``: run by the interpreter of an environment holding only
+these wheels, from outside the tree; asserts that each is installed once, at ``<version>``, and
+brings no module but ``_aerie``; imports ``_aerie`` and opens every folder the entry points name
+through the binding.
+
+Version: ``ci/version.sh`` is the one owner of the version. ``ci/dist.sh`` puts it in the manifests
+and this file reads it from them, so every wheel and every manifest state the same string.
+
+Only the standard library is used: a wheel is a zip file with a RECORD of hashes.
+"""
+
+import base64
+import hashlib
+import importlib.metadata
+import json
+import re
+import sys
+import sysconfig
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WHEELS = ROOT / "dist" / "wheels"
+GROUP = "hawk.backends"
+BINDING = "raptor-backend"
+# a fixed stamp keeps two builds of the same files byte-identical
+STAMP = (1980, 1, 1, 0, 0, 0)
+
+
+def platform_tag() -> str:
+    """Return the platform tag of this machine in wheel spelling."""
+    return re.sub(r"[-.]", "_", sysconfig.get_platform())
+
+
+def backend_folders() -> list:
+    """Return the built backend folders of ``dist/`` (those holding a manifest), sorted by name."""
+    folders = sorted(path.parent for path in (ROOT / "dist").glob("*/aerie.json"))
+    if not folders:
+        raise SystemExit("dist/ holds no backend folder; run ci/dist.sh first")
+    return folders
+
+
+def manifest_of(folder: Path) -> dict:
+    """Return the manifest the build put into ``folder``."""
+    return json.loads((folder / "aerie.json").read_text())
+
+
+def distribution_of(manifest: dict) -> str:
+    """Return the wheel name of the backend a manifest describes."""
+    return "raptor-backend-" + manifest["name"].replace("_", "-")
+
+
+def manifest_version() -> str:
+    """Return the family version the manifests state; they must state one."""
+    versions = {manifest_of(folder)["version"] for folder in backend_folders()}
+    if len(versions) != 1:
+        raise SystemExit(
+            f"the manifests state different versions: {sorted(versions)}; run ci/dist.sh"
+        )
+    return versions.pop()
+
+
+def write_wheel(
+    out_dir: Path,
+    distribution: str,
+    version: str,
+    tag: str,
+    files: dict,
+    entry_points: str = "",
+) -> Path:
+    """Write ``<out_dir>/<distribution>-<version>-<tag>.whl`` of ``files``; return its path.
+
+    ``files`` maps the path inside the wheel to the file on disk; ``entry_points`` is the text of
+    ``entry_points.txt`` when the distribution declares any.
+    """
+    stem = f"{distribution.replace('-', '_')}-{version}"
+    info = f"{stem}.dist-info"
+    members = {
+        name: (source.read_bytes(), source.stat().st_mode & 0o777) for name, source in files.items()
+    }
+    members[f"{info}/METADATA"] = (
+        (
+            f"Metadata-Version: 2.1\nName: {distribution}\nVersion: {version}\n"
+            "Requires-Python: >=3.9\n"
+        ).encode(),
+        0o644,
+    )
+    members[f"{info}/WHEEL"] = (
+        (
+            "Wheel-Version: 1.0\nGenerator: aerie ci/wheels.py\nRoot-Is-Purelib: false\n"
+            f"Tag: {tag}\n"
+        ).encode(),
+        0o644,
+    )
+    if entry_points:
+        members[f"{info}/entry_points.txt"] = (entry_points.encode(), 0o644)
+    record = []
+    for name, (data, _) in members.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        record.append(f"{name},sha256={digest},{len(data)}")
+    record.append(f"{info}/RECORD,,")
+    members[f"{info}/RECORD"] = ("\n".join(record) + "\n").encode(), 0o644
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"{stem}-{tag}.whl"
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as wheel:
+        for name, (data, mode) in members.items():
+            row = zipfile.ZipInfo(name, STAMP)
+            row.external_attr = mode << 16
+            row.compress_type = zipfile.ZIP_DEFLATED
+            wheel.writestr(row, data)
+    return out
+
+
+def folder_files(folder: Path) -> dict:
+    """Return ``{path inside the wheel: file on disk}`` for every file of a backend ``folder``."""
+    return {
+        f"{folder.name}/{path.relative_to(folder).as_posix()}": path
+        for path in sorted(folder.rglob("*"))
+        if path.is_file()
+    }
+
+
+def build(out_dir: Path) -> None:
+    """Write the binding wheel and one wheel per backend into ``out_dir``."""
+    version = manifest_version()
+    binding = ROOT / "binding" / "build" / "_aerie.abi3.so"
+    if not binding.is_file():
+        raise SystemExit(f"{binding} does not exist; run binding/build.sh first")
+    platform = platform_tag()
+    built = [
+        write_wheel(
+            out_dir,
+            BINDING,
+            version,
+            f"cp312-abi3-{platform}",
+            {"_aerie.abi3.so": binding},
+        )
+    ]
+    for folder in backend_folders():
+        manifest = manifest_of(folder)
+        entry = f"[{GROUP}]\n{manifest['name']} = {folder.name}\n"
+        built.append(
+            write_wheel(
+                out_dir,
+                distribution_of(manifest),
+                version,
+                f"py3-none-{platform}",
+                folder_files(folder),
+                entry,
+            )
+        )
+    for wheel in built:
+        print(f"{wheel.name}  {wheel.stat().st_size} bytes")
+
+
+def check_installed(version: str, folders: list) -> None:
+    """Refuse unless each wheel is installed once, at ``version``, with no module but ``_aerie``.
+
+    A wheel's files are its RECORD: the binding is one extension file, a backend is a folder of
+    data, and nothing ends in ``.py`` or ``.pyc``.
+    """
+    allowed = {"_aerie.abi3.so", *(folder.name for folder in folders)}
+    names = [BINDING, *(distribution_of(manifest_of(folder)) for folder in folders)]
+    for name in names:
+        installed = [d for d in importlib.metadata.distributions() if d.metadata["Name"] == name]
+        if [d.version for d in installed] != [version]:
+            found = [d.version for d in installed]
+            raise SystemExit(f"{name}: installed {found}, expected exactly [{version!r}]")
+        files = [f for f in installed[0].files if ".dist-info/" not in f.as_posix()]
+        tops = {f.parts[0] for f in files}
+        if not tops <= allowed or any(f.suffix in (".py", ".pyc") for f in files):
+            raise SystemExit(f"{name}: brings {sorted(tops - allowed)} or Python files")
+
+
+def check(version: str) -> None:
+    """Check the installed wheels, import ``_aerie`` and open every backend through it."""
+    import _aerie
+
+    folders = backend_folders()
+    check_installed(version, folders)
+
+    suffix = "dylib" if sys.platform == "darwin" else "so"
+    expected = {manifest_of(folder)["name"]: folder.name for folder in folders}
+    context = _aerie.Ctx()
+    opened = {}
+    for point in importlib.metadata.entry_points(group=GROUP):
+        folder = Path(point.dist.locate_file(point.value))
+        library = folder / f"lib{point.value}.{suffix}"
+        if not library.is_file():
+            raise SystemExit(f"{folder} holds no {library.name}")
+        handle = context.backend_open(str(library))
+        opened[point.name] = (point.value, context.backend_name(handle))
+        context.backend_close(handle)
+    if {name: folder for name, (folder, _) in opened.items()} != expected:
+        raise SystemExit(f"the entry points of {GROUP} name {opened}, expected {expected}")
+    for name, (_, reported) in opened.items():
+        if reported != name:
+            raise SystemExit(f"the {name} library names itself {reported!r}")
+    print(
+        f"checks: _aerie imported from {Path(_aerie.__file__).parent}; opened {sorted(opened)}; "
+        f"version {version}"
+    )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) in (2, 3) and sys.argv[1] == "build":
+        build(Path(sys.argv[2]) if len(sys.argv) == 3 else WHEELS)
+    elif sys.argv[1:] == ["names"]:
+        print("\n".join([BINDING, *(distribution_of(manifest_of(f)) for f in backend_folders())]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "check":
+        check(sys.argv[2])
+    else:
+        raise SystemExit("usage: python ci/wheels.py build [out_dir] | names | check <version>")

@@ -1,0 +1,17 @@
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = ["F", "E", "D"]
+# D205, D401: a docstring here is one paragraph (a summary sentence that may wrap, then its detail) in the
+# descriptive mood ("The options the walk was made with ..."), not the imperative.
+ignore = ["D205", "D401"]
+
+[lint.pydocstyle]
+# one docstring convention: PEP 257
+convention = "pep257"
+
+[lint.per-file-ignores]
+# written in the front end's kernel language: a kernel names its lane axes inside an annotation and assigns its output
+# parameter, which a Python checker reads as undefined names and unused locals; a kernel's body is its own description
+"replay/tests/data/regen_broadcast_table_cases.py" = ["F821", "F841", "D103"]

@@ -1,0 +1,11 @@
+[package]
+name = "aerie_gen"
+version = "0.0.0"
+edition = "2021"
+
+
+[dependencies]
+
+[[bin]]
+name = "gen"
+path = "src/main.rs"
