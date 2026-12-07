@@ -1,0 +1,106 @@
+# Copyright 2026 Alessandro Masat
+# SPDX-License-Identifier: Apache-2.0
+#
+# The gate of this repository (ci/gate.sh) on one Linux and one macOS host runner. The libraries are built for the host only, so
+# there is no GPU job: the cuda library is built without the device runtime here, and the exports leg prints that mode.
+#
+# Legs of ci/gate.sh that run here:
+#   fmt clippy test exports binding floor abi wheels ruff tidy words folders
+# Leg that does not run here:
+#   cformat   it pins clang-format major version 23 and skips on any other, and no hosted image carries that version; a skip proves
+#             nothing, so the leg is left out until an image does.
+#
+# The three sibling repositories are public; their refs are the lines of .github/companions.
+
+name: CI
+
+on:
+  workflow_dispatch: {}
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      # the full history: ci/version.sh counts commits since the last tag
+      - uses: actions/checkout@v7
+        with:
+          path: aerie
+          fetch-depth: 0
+
+      # the gate reads its siblings as the folders ../aether, ../raptor and the eagle source root, so they sit beside aerie/
+      - id: refs
+        shell: bash
+        run: |
+          for name in aether raptor eagle; do
+            ref=$(awk -v r="$name" '$1 == r {print $2}' aerie/.github/companions)
+            [ -n "$ref" ] || { echo "aerie/.github/companions has no line for $name"; exit 1; }
+            echo "$name=$ref" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/checkout@v7
+        with:
+          repository: amasat01/aether
+          ref: ${{ steps.refs.outputs.aether }}
+          path: aether
+      - uses: actions/checkout@v7
+        with:
+          repository: amasat01/raptor
+          ref: ${{ steps.refs.outputs.raptor }}
+          path: raptor
+      - uses: actions/checkout@v7
+        with:
+          repository: amasat01/eagle
+          ref: ${{ steps.refs.outputs.eagle }}
+          path: eagle
+
+      # Python 3.12 is the floor of the binding's stable ABI; the floor leg is given its path, and NumPy 2.2.5 is the oldest
+      # that imports DLPack arrays writable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --quiet "numpy>=2.2.5" ruff
+
+      - name: Rust stable with clippy and rustfmt
+        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update && rustup default stable
+
+      # the C++23 compiler of the cpu library's runtime, LLVM's nm (the static libraries of the contract are LTO bitcode) and clang-tidy
+      - name: Toolchain on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 llvm clang-tidy
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "NM=$(ls /usr/lib/llvm-*/bin/llvm-nm | tail -n 1)" >> "$GITHUB_ENV"
+          echo "CLANG_TIDY=$(command -v clang-tidy)" >> "$GITHUB_ENV"
+      - name: Toolchain on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm
+          echo "NM=$(brew --prefix llvm)/bin/llvm-nm" >> "$GITHUB_ENV"
+          echo "CLANG_TIDY=$(brew --prefix llvm)/bin/clang-tidy" >> "$GITHUB_ENV"
+
+      - name: Gate
+        working-directory: aerie
+        env:
+          AERIE_AETHER_SRC: ${{ github.workspace }}/aether
+          AERIE_EAGLE_SRC: ${{ github.workspace }}/eagle
+          JOBS: "4"
+        run: |
+          PYTHON=$(command -v python)
+          PYTHON_FLOOR=$(command -v python3.12)
+          export PYTHON PYTHON_FLOOR
+          sh ci/gate.sh fmt clippy test exports binding floor abi wheels ruff tidy words folders
