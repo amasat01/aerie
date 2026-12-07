@@ -186,4 +186,8 @@ fn main() {
     let beside = cxx_runtime.parent().expect("an absolute file has a folder");
     println!("cargo:rustc-link-arg-cdylib=-L{}", beside.display());
     println!("cargo:rustc-link-arg-cdylib={}", cxx_runtime.display());
+    // The compiler may call helpers of its own support archive (on aarch64, the atomics of a C++ object are such calls), and
+    // the Rust link names only the shared half of that runtime: the archive of the compiler that made the objects is linked too.
+    let support = compiler_runtime(&cxx, "libgcc.a");
+    println!("cargo:rustc-link-arg-cdylib={}", support.display());
 }
