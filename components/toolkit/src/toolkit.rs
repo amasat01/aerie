@@ -259,8 +259,10 @@ impl Toolkit {
             return Ok((Some(runtime), machine.absent.clone()));
         }
         let libraries = wire::texts(spec, "libraries", "runtime_compile")?.join(", ");
-        let own =
-            format!("{why}; and no runtime compile library loads for {name}: tried {libraries}");
+        let own = format!(
+            "{why}; and no runtime compile library loads for {name}: tried {libraries} in the vendor wheels beside this library \
+             (nvidia/*/lib) and on the loader path; the cuda12 and cuda13 extras of raptor-hawk bring nvidia-cuda-nvrtc"
+        );
         Ok((
             None,
             Some(
