@@ -1953,6 +1953,30 @@ def check_host_nodes(door, backend, done, raises):
     assert collected == ["kept", "free_only", "left"] and ref_left() is None, collected
     done.append("host_node_free, graph_free, ctx_free: the callables are released once, at the end")
 
+    # a callable that reaches back to the object holding its node or its graph is a cycle the collector frees
+    class Owner:
+        """Stands for a graph object of a caller: it holds a handle of the door."""
+
+    def owner_with_node():
+        owner = Owner()
+        owner.node = door.host_node("cycle_node", lambda views: owner)
+        return owner
+
+    def owner_with_graph():
+        owner = Owner()
+        node = door.host_node("cycle_graph", lambda views: owner)
+        door.record_begin()
+        door.host_call(node, [cell_plane], [o.EG_ACCESS_READ])
+        owner.graph = door.record_end()
+        door.host_node_free(node)
+        return owner
+
+    for make in (owner_with_node, owner_with_graph):
+        alive = weakref.ref(make())
+        gc.collect()
+        assert alive() is None, f"{make.__name__}: the cycle was not collected"
+    done.append("host_node, record_end: a callable that reaches the object holding its node or graph is collected")
+
     # device_props answers or refuses as the header states, on this context
     check_device_props(door, done, raises)
 

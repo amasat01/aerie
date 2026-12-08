@@ -143,7 +143,14 @@ typedef struct {
     pthread_mutex_t kept_lock;
     unsigned long kept_thread;
     PyObject *kept_type, *kept_value, *kept_traceback;
+    /* The host nodes the open recording has called (borrowed: the recording holds them), which the
+     * graph it ends in takes over for the garbage collector. */
+    struct HostNode** recorded;
+    Py_ssize_t n_recorded, cap_recorded;
+    int recording;
 } Door;
+
+struct HostNode;
 
 typedef enum {
     KIND_UNIT,
@@ -159,15 +166,24 @@ typedef enum {
 static const char* const kind_names[]
     = { "unit", "plane", "plan", "runner", "graph", "fft", "gemm", "host_node", "event" };
 
-/* A handle the door made, with the Door that made it; ptr is NULL once the handle is freed. */
+/* A handle the door made, with the Door that made it; ptr is NULL once the handle is freed.
+ * The garbage collector sees the callables of the host nodes the handle owns: the door keeps their
+ * references, so exactly one handle at a time answers for a node's (see HostNode::gc_owner). */
 typedef struct {
     PyObject_HEAD Door* door;
     void* ptr;
     Kind kind;
     _Atomic Py_ssize_t recipes; /* launch recipes that run this plan; it is not freed under them */
+    struct HostNode* node;      /* a host node handle: the node's callables */
+    struct HostNode** owned;    /* the host nodes whose callables this handle answers for */
+    Py_ssize_t n_owned;
 } Handle;
 
 static PyTypeObject* handle_type = NULL;
+
+static int handle_owns(Handle* h, struct HostNode* node);
+static int graph_takes(Handle* graph, struct HostNode* node);
+static void host_node_disown(struct HostNode* node);
 /* NotWritten, BadRequest, Fault: the module's classes, indexed by status - 1. */
 static PyObject* door_errors[3];
 
@@ -274,6 +290,24 @@ static int door_ready(Door* d)
 }
 
 /* ---- handles ------------------------------------------------------------------------------- */
+
+/* Remembers a host node an open recording has called (once per call; handle_owns ignores repeats).
+ */
+static int recorded_add(Door* d, struct HostNode* node)
+{
+    if (d->n_recorded == d->cap_recorded) {
+        Py_ssize_t cap       = d->cap_recorded ? 2 * d->cap_recorded : 8;
+        struct HostNode** at = realloc(d->recorded, (size_t)cap * sizeof *at);
+        if (!at) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        d->recorded     = at;
+        d->cap_recorded = cap;
+    }
+    d->recorded[d->n_recorded++] = node;
+    return 0;
+}
 
 static PyObject* handle_make(Door* d, Kind kind, void* ptr)
 {
@@ -386,7 +420,13 @@ static PyObject* handle_free(PyObject* self, PyObject* args, Kind kind)
         atomic_store(&((Handle*)o)->recipes, 0); /* the release was refused: the handle lives on */
         return NULL;
     }
-    ((Handle*)o)->ptr = NULL;
+    Handle* h = (Handle*)o;
+    h->ptr    = NULL;
+    h->node   = NULL;
+    /* the nodes that outlive this handle (another graph holds them) are shown by the next graph
+     * that records them, or by none */
+    while (h->n_owned)
+        host_node_disown(h->owned[0]);
     Py_RETURN_NONE;
 }
 
@@ -666,6 +706,7 @@ static void Door_dealloc(PyObject* o)
         d->fn.eg_ctx_free(d->ctx);
     pthread_mutex_destroy(&d->launch_lock);
     pthread_mutex_destroy(&d->kept_lock);
+    free(d->recorded);
     Py_XDECREF(d->kept_type);
     Py_XDECREF(d->kept_value);
     Py_XDECREF(d->kept_traceback);
@@ -1541,6 +1582,8 @@ static PyObject* m_record_abort(PyObject* self, PyObject* args)
         return NULL;
     if (door_check(d, d->fn.eg_record_abort(d->ctx)) < 0)
         return NULL;
+    d->recording  = 0;
+    d->n_recorded = 0;
     Py_RETURN_NONE;
 }
 
@@ -1551,6 +1594,8 @@ static PyObject* m_record_begin(PyObject* self, PyObject* args)
         return NULL;
     if (door_check(d, d->fn.eg_record_begin(d->ctx)) < 0)
         return NULL;
+    d->recording  = 1;
+    d->n_recorded = 0;
     Py_RETURN_NONE;
 }
 
@@ -1700,6 +1745,23 @@ static int seq_plane_pairs(Door* d, PyObject* seq, void*** a, void*** b, Py_ssiz
     return rc;
 }
 
+/* The handle of the graph a recording ended in. It shows the callables of the host nodes the
+ * recording called to the garbage collector, unless another handle already does. */
+static PyObject* graph_made(Door* d, eg_graph* graph)
+{
+    PyObject* handle = handle_make(d, KIND_GRAPH, graph);
+    int bad          = handle == NULL;
+    for (Py_ssize_t i = 0; !bad && i < d->n_recorded; i++)
+        bad = graph_takes((Handle*)handle, d->recorded[i]) < 0;
+    d->recording  = 0;
+    d->n_recorded = 0;
+    if (bad) {
+        Py_CLEAR(handle);
+        d->fn.eg_graph_free(d->ctx, graph);
+    }
+    return handle;
+}
+
 /* record_end(diff=None): the graph that replays the recording. diff is a sequence of (launch
  * ordinal, vjp unit): the graph is then planned for graph_reverse. */
 static PyObject* m_record_end(PyObject* self, PyObject* args)
@@ -1712,7 +1774,7 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
     if (odiff == Py_None) {
         if (door_check(d, d->fn.eg_record_end(d->ctx, NULL, &graph)) < 0)
             return NULL;
-        return handle_make(d, KIND_GRAPH, graph);
+        return graph_made(d, graph);
     }
     PyObject* t = PySequence_Tuple(odiff);
     if (!t)
@@ -1754,7 +1816,7 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
     int bad = door_check(d, d->fn.eg_record_end(d->ctx, &desc, &graph)) < 0;
     PyMem_Free(vjp);
     Py_DECREF(t);
-    return bad ? NULL : handle_make(d, KIND_GRAPH, graph);
+    return bad ? NULL : graph_made(d, graph);
 fail:
     PyMem_Free(vjp);
     Py_DECREF(t);
@@ -2389,12 +2451,55 @@ static PyObject* m_plane_dlpack(PyObject* self, PyObject* args, PyObject* kw)
  * thread that called it, which holds the interpreter lock (this file never releases it), and
  * drops the node, so runs `release`, on any thread. Plain malloc memory: `release` may run
  * where PyMem is not usable until the lock is taken. */
-typedef struct {
-    PyObject* fn;   /* fn(views) */
+typedef struct HostNode {
+    PyObject* fn;   /* fn(views); NULL once the garbage collector cleared the node */
     PyObject* vjp;  /* vjp(primals, adjoints_in, adjoints_out), or NULL */
     PyObject* name; /* the node's name, for the refusal of a stale view */
     Door* door;     /* where a failure of a callable is kept; not owned */
+    Handle* gc_owner; /* the one handle that shows fn and vjp to the garbage collector, or NULL */
 } HostNode;
+
+/* Makes `h` the handle that shows the callables of `node` to the garbage collector, when none is.
+ * A callable that reaches back to the handle (a graph's function over the graph) is then a cycle
+ * the collector sees; with two handles showing one reference it would count it twice. */
+static int handle_owns(Handle* h, HostNode* node)
+{
+    if (node->gc_owner)
+        return 0;
+    HostNode** grown = realloc(h->owned, (size_t)(h->n_owned + 1) * sizeof *grown);
+    if (!grown) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    h->owned               = grown;
+    h->owned[h->n_owned++] = node;
+    node->gc_owner         = h;
+    return 0;
+}
+
+/* A recorded graph outlives the node handle that made the node (a caller frees that at once), so
+ * it answers for the node from now on, unless another graph already does. */
+static int graph_takes(Handle* graph, HostNode* node)
+{
+    if (node->gc_owner && node->gc_owner->kind == KIND_HOST_NODE)
+        host_node_disown(node);
+    return handle_owns(graph, node);
+}
+
+/* Takes `node` out of the handle that shows it, if any (the node is freed, or the handle goes). */
+static void host_node_disown(HostNode* node)
+{
+    Handle* h = node->gc_owner;
+    if (!h)
+        return;
+    for (Py_ssize_t i = 0; i < h->n_owned; i++) {
+        if (h->owned[i] == node) {
+            h->owned[i] = h->owned[--h->n_owned];
+            break;
+        }
+    }
+    node->gc_owner = NULL;
+}
 
 /* A borrowed DLPack tensor of a plane, as the object a callable receives. It owns no memory and
  * is valid only while the callable runs: afterwards `tensor` is NULL and every use is refused. */
@@ -2536,6 +2641,16 @@ static int32_t host_call_python(HostNode* node, PyObject* callable, int32_t n,
     struct DLManagedTensorVersioned* const* const* lists, int n_lists)
 {
     PyGILState_STATE gil = PyGILState_Ensure();
+    if (!callable) {
+        PyErr_Format(PyExc_RuntimeError,
+            "host node '%U': its callables were released by the garbage collector with the cycle "
+            "they were part of",
+            node->name);
+        kept_store(node->door);
+        PyGILState_Release(gil);
+        return 1;
+    }
+    Py_INCREF(callable);
     PyObject* made       = PyList_New(0);
     PyObject* call_args  = PyTuple_New(n_lists);
     for (int i = 0; made && call_args && i < n_lists; i++) {
@@ -2556,6 +2671,7 @@ static int32_t host_call_python(HostNode* node, PyObject* callable, int32_t n,
         status = 1;
     }
     Py_XDECREF(result);
+    Py_DECREF(callable);
     PyGILState_Release(gil);
     return status;
 }
@@ -2583,7 +2699,8 @@ static void host_release_trampoline(void* user)
 {
     HostNode* node       = user;
     PyGILState_STATE gil = PyGILState_Ensure();
-    Py_DECREF(node->fn);
+    host_node_disown(node);
+    Py_XDECREF(node->fn);
     Py_XDECREF(node->vjp);
     Py_DECREF(node->name);
     PyGILState_Release(gil);
@@ -2637,6 +2754,11 @@ static PyObject* m_host_node(PyObject* self, PyObject* args, PyObject* kw)
     Py_INCREF(node->fn);
     Py_XINCREF(node->vjp);
     PyObject* handle = handle_make(d, KIND_HOST_NODE, made);
+    if (handle) {
+        ((Handle*)handle)->node = node;
+        if (handle_owns((Handle*)handle, node) < 0)
+            Py_CLEAR(handle);
+    }
     if (!handle)
         d->fn.eg_host_node_free(d->ctx, made);
     return handle;
@@ -2667,6 +2789,8 @@ static PyObject* m_host_call(PyObject* self, PyObject* args)
             d->fn.eg_host_call(
                 d->ctx, node, (int32_t)n_planes, (eg_plane* const*)planes, (const uint32_t*)access))
         == 0) {
+        if (d->recording && recorded_add(d, ((Handle*)onode)->node) < 0)
+            goto done;
         Py_INCREF(Py_None);
         res = Py_None;
     }
@@ -3759,10 +3883,40 @@ static PyGetSetDef handle_getset[] = {
     { NULL, NULL, NULL, NULL, NULL },
 };
 
+/* The callables of the host nodes the handle answers for: a cycle through them (a graph's
+ * function that reaches the graph) is collectable. */
+static int Handle_traverse(PyObject* o, visitproc visit, void* arg)
+{
+    Handle* h = (Handle*)o;
+    Py_VISIT(Py_TYPE(o));
+    for (Py_ssize_t i = 0; i < h->n_owned; i++) {
+        Py_VISIT(h->owned[i]->fn);
+        Py_VISIT(h->owned[i]->vjp);
+    }
+    return 0;
+}
+
+/* Drops the callables of a cycle: the nodes stay in the door until it frees them, and answer by
+ * name if something replays them. */
+static int Handle_clear(PyObject* o)
+{
+    Handle* h = (Handle*)o;
+    for (Py_ssize_t i = 0; i < h->n_owned; i++) {
+        Py_CLEAR(h->owned[i]->fn);
+        Py_CLEAR(h->owned[i]->vjp);
+    }
+    return 0;
+}
+
 /* A handle left alone releases nothing: the door frees it with its context. */
 static void Handle_dealloc(PyObject* o)
 {
     PyTypeObject* t = Py_TYPE(o);
+    PyObject_GC_UnTrack(o);
+    Handle* h = (Handle*)o;
+    while (h->n_owned)
+        host_node_disown(h->owned[0]);
+    free(h->owned);
     Py_DECREF((PyObject*)((Handle*)o)->door);
     ((freefunc)PyType_GetSlot(t, Py_tp_free))(o);
     Py_DECREF((PyObject*)t);
@@ -3773,9 +3927,11 @@ static PyType_Slot door_slots[] = { { Py_tp_new, (void*)Door_new },
 static PyType_Spec door_spec
     = { "_aerie.Door", sizeof(Door), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE, door_slots };
 static PyType_Slot handle_slots[]
-    = { { Py_tp_dealloc, (void*)Handle_dealloc }, { Py_tp_getset, handle_getset }, { 0, 0 } };
+    = { { Py_tp_dealloc, (void*)Handle_dealloc }, { Py_tp_traverse, (void*)Handle_traverse },
+          { Py_tp_clear, (void*)Handle_clear }, { Py_tp_getset, handle_getset }, { 0, 0 } };
 static PyType_Spec handle_spec = { "_aerie.Handle", sizeof(Handle), 0,
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION
+        | Py_TPFLAGS_HAVE_GC,
     handle_slots };
 
 /* ---- the doors of a library ---------------------------------------------------------------- */
