@@ -67,7 +67,7 @@
     "libraries": ["libnvrtc.so", "libnvrtc.so.12"],
     "ok_status": 0,
     "include": {
-      "cccl": {"marker": "cuda/std/version", "beside": ["../include", "../include/cccl", "../../include", "../../include/cccl", "../../../include", "../../../include/cccl"]}
+      "cccl": {"marker": "cuda/std/version", "beside": ["../include", "../include/cccl", "../../include", "../../include/cccl", "../../../include", "../../../include/cccl", "../../cuda_cccl/include"]}
     },
     "force": {"env": "HAWK_DEVICE_COMPILER", "tool": "nvcc", "runtime": "nvrtc"},
     "calls": {
