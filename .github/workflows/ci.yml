@@ -5,7 +5,7 @@
 # there is no GPU job: the cuda library is built without the device runtime here, and the exports leg prints that mode.
 #
 # Legs of ci/gate.sh that run here:
-#   fmt clippy test exports binding floor abi wheels ruff tidy words folders
+#   fmt clippy test exports conformance binding floor abi wheels ruff tidy words folders
 # and, in the job gate-free-threaded, binding floor wheels with a free-threaded interpreter, which builds the module without the stable ABI
 # Leg that does not run here:
 #   cformat   it pins clang-format major version 23 and skips on any other, and no hosted image carries that version; a skip proves
@@ -105,7 +105,7 @@ jobs:
           PYTHON=$(command -v python)
           PYTHON_FLOOR=$(command -v python3.12)
           export PYTHON PYTHON_FLOOR
-          sh ci/gate.sh fmt clippy test exports binding floor abi wheels ruff tidy words folders
+          sh ci/gate.sh fmt clippy test exports conformance binding floor abi wheels ruff tidy words folders
 
   # the binding built without the stable ABI, for a free-threaded interpreter; the floor leg is independent of it (Python 3.12)
   gate-free-threaded:

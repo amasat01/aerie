@@ -1,6 +1,6 @@
 #!/bin/sh
 # The gate of the AERIE libraries (components/lowering and every folder of backends/) and the tools that prove them. Usage: sh ci/gate.sh [leg ...]   (no argument: every leg, in this order)
-#   fmt clippy test exports binding floor abi wheels ruff cformat tidy words folders
+#   fmt clippy test exports conformance binding floor abi wheels ruff cformat tidy words folders
 # Environment: PYTHON (the interpreter the binding is built for; the binding leg is red without it), AERIE_EAGLE_SRC (the eagle source root; every leg that builds is red without it), CXX (the C++ compiler of the cpu library's runtime), CLANG_TIDY (the clang-tidy
 # program; the tidy leg is RED without it), the cformat leg skips, saying so, unless clang-format is major version 23, PYTHON_FLOOR and FLOOR_INCLUDE (a Python 3.12 interpreter with NumPy and its headers; the floor leg
 # skips, saying so, when the interpreter is absent; the default is the macOS command line tools' one). The siblings ../raptor and ../aether are inputs (RAPTOR names the first);
@@ -203,6 +203,18 @@ leg_wheels() {
   rm -rf "$scratch" dist/wheels_next
 }
 
+# Every backend folder is built into dist/ and checked against the one door contract (ci/conformance.sh): a failed check is RED, a check
+# that needs the backend's own machine is printed as NOT RUN with its reason and is never counted as a pass.
+leg_conformance() {
+  build_env || return 1
+  JOBS=$JOBS sh ci/dist.sh >"$out" 2>&1 || { tail -3 "$out"; echo "RED: ci/dist.sh"; return 1; }
+  sh ci/conformance.sh >"$out" 2>&1; rc=$?
+  cat "$out"
+  n=$(grep -c ' passed, ' "$out"); want=$(backend_ids | grep -c .)
+  [ "$n" -eq "$want" ] || { echo "RED: expected one summary line for each of the $want backends, got $n"; return 1; }
+  return $rc
+}
+
 leg_ruff() {
   command -v ruff >/dev/null 2>&1 || { echo "RED: ruff is not on PATH"; return 1; }
   n=$(git ls-files | grep -c '\.py$'); echo "examined: $n python files"; need ruff "$n" || return 1
@@ -274,7 +286,7 @@ leg_folders() {
   [ ! -s "$out.hits" ] || { head -8 "$out.hits"; echo "RED: a backend names a path of another backend"; return 1; }
 }
 
-legs=${*:-fmt clippy test exports binding floor abi wheels ruff cformat tidy words folders}
+legs=${*:-fmt clippy test exports conformance binding floor abi wheels ruff cformat tidy words folders}
 # a leg that skipped has proven nothing: it is listed as SKIPPED, never as green
 green=; red=; skipped=
 for l in $legs; do

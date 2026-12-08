@@ -40,6 +40,7 @@ The build reads three sibling checkouts beside this folder: `raptor` (the IR and
 sh ci/dist.sh                 # every backend into dist/
 sh binding/build.sh           # the binding and its checks
 python ci/wheels.py build     # the wheels into dist/wheels/
+sh ci/conformance.sh          # every backend of dist/ against the one door contract
 sh ci/gate.sh                 # the whole gate
 ```
 

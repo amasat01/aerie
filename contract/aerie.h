@@ -144,10 +144,11 @@ int ob_card(rx_ctx* ctx, ob_backend* lib,
    bad_request, tool_absent, over_budget, timed_out, out_of_memory, tool_failed, io. */
 
 /* The machine the library's tools run on, for the build a caller makes. ask is JSON: {"target":
-   <the library's target name, as its manifest row spells the request>, "options": {<the target's
-   own options>}, "opt_level": <text>, "root": <cache root folder>?}. The answer is {"key":
-   <opaque>, "stated": {...}, "tools_absent": null | "<reason>"}; the machine is always stated, and
-   a missing tool is the reason, not another shape. stated.asked repeats the options and the level.
+   <the library's target id, the canonical form of its manifest row's request>, "options":
+   {<the target's own options>}, "opt_level": <text>, "root": <cache root folder>?}. The answer is
+   {"key": <opaque>, "stated": {...}, "tools_absent": null | "<reason>"}; the machine is always
+   stated, and a missing tool is the reason, not another shape. stated.asked repeats the options
+   and the level.
    A caller hands the answer, as given, to ob_lower (the request's "machine": {<target name>:
    answer}) and to ob_build (the request's "machine"). With a root the answer also states the names
    a unit must not take (the host library) and the verdicts of its witnesses. */
