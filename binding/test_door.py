@@ -2075,6 +2075,16 @@ def check_device(door, done, raises):
     """
     rng = np.random.default_rng(11)
 
+    # an image the device cannot run is refused naming the unit, the file it came from and the device
+    e = raises(
+        o.BadRequest,
+        lambda: door.unit_load(DEVICE_FIXTURE, "sass70", digest(0xE3)),
+        "unit_load: an image with no code for this device",
+    )
+    text = refusal_text(door, e)
+    assert "no machine code" in text and DEVICE_FIXTURE in text and "CUDA device 0" in text, text
+    done.append("unit_load: a device image the device cannot run is refused naming its file and the device")
+
     unit = door.unit_load(DEVICE_FIXTURE, "banded", digest(0xC4))
     plan = door.plan_new(unit, o.EG_STRUCTURE_DEVICE, o.EG_REDUCE_COMPENSATED, N)
     packed = door.plane_new([N], 1, 64, kind=o.EG_MEM_DEVICE)
