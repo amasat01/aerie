@@ -2590,17 +2590,20 @@ static void host_release_trampoline(void* user)
     free(node);
 }
 
-/* host_node(name, fn, vjp=None): a node that runs the Python callable `fn(views)` where a launch
- * would run (`views`: a list with one view per plane declared at host_call), and, when `vjp` is
- * given, reverses through it as `vjp(primals, adjoints_in, adjoints_out)` (three such lists, an
- * entry None where the door gives none). A view is a DLPack producer valid only during the call. */
+/* host_node(name, fn, vjp=None, flags=0): a node that runs the Python callable `fn(views)` where a
+ * launch would run (`views`: a list with one view per plane declared at host_call), and, when `vjp`
+ * is given, reverses through it as `vjp(primals, adjoints_in, adjoints_out)` (three such lists, an
+ * entry None where the door gives none). `flags` is the door's own: EG_HOST_NODE_NOT_BITWISE says
+ * the reverse is not bit-reproducible. A view is a DLPack producer valid only during the call. */
 static PyObject* m_host_node(PyObject* self, PyObject* args, PyObject* kw)
 {
-    static char* names[] = { "name", "fn", "vjp", NULL };
+    static char* names[] = { "name", "fn", "vjp", "flags", NULL };
     Door* d              = (Door*)self;
     const char* text;
     PyObject *fn, *vjp = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|O", names, &text, &fn, &vjp) || !door_ready(d))
+    unsigned int flags = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|OI", names, &text, &fn, &vjp, &flags)
+        || !door_ready(d))
         return NULL;
     if (!PyCallable_Check(fn) || (vjp != Py_None && !PyCallable_Check(vjp))) {
         PyErr_SetString(PyExc_TypeError, "host_node: fn and vjp must be callable");
@@ -2619,6 +2622,7 @@ static PyObject* m_host_node(PyObject* self, PyObject* args, PyObject* kw)
     node->name                    = name;
     node->door                    = d;
     struct eg_host_node_desc desc = { .struct_size = sizeof desc,
+        .flags                                     = flags,
         .name                                      = text,
         .fn                                        = host_fn_trampoline,
         .vjp                                       = node->vjp ? host_vjp_trampoline : NULL,
@@ -4091,6 +4095,7 @@ static PyMethodDef module_functions[] = { { "launch_target", m_launch_target, ME
     X(EG_COND_SWITCH)                                                                              \
     X(EG_COND_NEGATE)                                                                              \
     X(EG_REVERSE_STRICT)                                                                           \
+    X(EG_HOST_NODE_NOT_BITWISE)                                                                    \
     X(EG_RECORD_DIFF)                                                                              \
     X(EG_GNODE_LAUNCH)                                                                             \
     X(EG_GNODE_RUN)                                                                                \

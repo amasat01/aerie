@@ -1882,8 +1882,28 @@ def check_host_nodes(door, backend, done, raises):
     assert np.allclose(arrays["gw"], 6.0 * w * np.sum(x0 * x0), rtol=1e-12)
     done.append("graph_reverse: a host node's vjp is a leaf: dJ/dx and dJ/dw equal the closed form")
 
+    # a node declared not bit-reproducible taints every gradient fed through it; unset, the report is unchanged
+    wanted = [(planes["x"], planes["gx"]), (planes["w"], planes["gw"])]
+    assert door.graph_reverse(graph_d, [(planes["z"], planes["ones"])], wanted)[0] == (True, True)
+    flagged = door.host_node(
+        "triple_square_unordered", triple_square, triple_square_vjp, o.EG_HOST_NODE_NOT_BITWISE
+    )
+    arrays, planes, graph_f = rig(flagged)
+    door.graph_launch(graph_f)
+    wanted = [(planes["x"], planes["gx"]), (planes["w"], planes["gw"])]
+    seeds = [(planes["z"], planes["ones"])]
+    assert door.graph_reverse(graph_f, seeds, wanted)[0] == (False, False)
+    assert np.allclose(arrays["gx"], 6.0 * w * w * x0, rtol=1e-12), "the values are the closed form either way"
+    e = raises(
+        o.BadRequest,
+        lambda: door.graph_reverse(graph_f, seeds, wanted, strict=True),
+        "graph_reverse: strict through a node that is not bit-reproducible",
+    )
+    assert "triple_square_unordered" in str(e) + refusal_text(door, e), str(e)
+    done.append("graph_reverse: a host node declared not bit-reproducible taints its gradients, strict refuses it")
+
     # no vjp and a gradient flowing through it: refused by name at the reverse
-    plain = door.host_node("triple_square_no_vjp", triple_square)
+    plain =door.host_node("triple_square_no_vjp", triple_square)
     arrays, planes, graph_n = rig(plain)
     door.graph_launch(graph_n)
     e = raises(
