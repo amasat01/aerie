@@ -65,6 +65,8 @@
   "runtime_compile": {
     "replaces": "compiler",
     "libraries": ["libnvrtc.so", "libnvrtc.so.12"],
+    "library_folders": ["../nvidia/*/lib"],
+    "install_hint": "the cuda12 and cuda13 extras of raptor-hawk bring nvidia-cuda-nvrtc",
     "ok_status": 0,
     "include": {
       "cccl": {"marker": "cuda/std/version", "beside": ["../include", "../include/cccl", "../../include", "../../include/cccl", "../../../include", "../../../include/cccl", "../../cuda_cccl/include"]}

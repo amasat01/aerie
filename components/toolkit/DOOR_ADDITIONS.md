@@ -174,7 +174,7 @@ Each backend's own `facts/tools.json` is the worked example of a table: its comp
              "version_decode": [major divisor, minor divisor], "attributes": {"major": <n>, "minor": <n>}, "arch_format": "sm_{major}{minor}"},
   "arch":   {"pin_env": "VAR", "fallback": "compute_61", "portable_min": 60, "toolkit": {"tool": "compiler", "probe": "archs"}}},
 "reserved_names": {"tool": "compiler", "args": [argv after the tool: places {source}, {include:<tree>}], "system_headers": [names]},
-"runtime_compile": {"replaces": "compiler", "libraries": [names], "ok_status": 0, "force": {"env": "VAR", "tool": <word>, "runtime": <word>},
+"runtime_compile": {"replaces": "compiler", "libraries": [names], "library_folders": [patterns read beside the backend library, `..` up and `*` every sub-folder: tried first, in order, before the loader], "install_hint": "<text the refusal ends with>", "ok_status": 0, "force": {"env": "VAR", "tool": <word>, "runtime": <word>},
   "calls": {"version", "arch_count", "arch_list", "create", "compile", "log_size", "log", "destroy",
             "images": {<kind>: {"size": fn, "get": fn, "text": bool}}}}
 ```

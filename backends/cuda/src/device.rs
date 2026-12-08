@@ -114,7 +114,7 @@ fn call_name<'a>(calls: &'a J, key: &str) -> Done<&'a str> {
 /// Refuses a table whose `driver` record lacks a member.
 pub fn probe_driver(spec: &J) -> Done<Result<Driver, String>> {
     let names = wire::texts(spec, "libraries", "device.driver")?;
-    let Some(lib) = Library::open_first(&names) else {
+    let Some(lib) = Library::open_first(&names, &[]) else {
         return Ok(Err(format!(
             "no driver library found (looked for {})",
             names.join(", ")

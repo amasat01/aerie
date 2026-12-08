@@ -38,24 +38,40 @@ pub struct Library {
     pub name: String,
 }
 
-/// The `nvidia/<package>/lib` folders of the vendor wheels installed beside the library file `own`: the folder holding `own` has a
-/// parent (the site-packages of a wheel install), and a vendor wheel puts its libraries in `<parent>/nvidia/<package>/lib`. The
-/// packages come in sorted order, so there is no table to keep; a parent without `nvidia` (a source build) gives none.
-fn wheel_folders_beside(own: &Path) -> Vec<PathBuf> {
-    let Some(nvidia) = own
-        .parent()
-        .and_then(Path::parent)
-        .map(|parent| parent.join("nvidia"))
-    else {
+/// The folders `patterns` name, each read relative to the folder that holds the library file `own`. A pattern is a path of segments;
+/// a segment `..` goes up, a segment `*` stands for every sub-folder at that place, in sorted order (so a table of packages is not
+/// kept), and any other segment is a folder name. Only existing folders are returned, in the order of the patterns.
+fn folders_beside(own: &Path, patterns: &[String]) -> Vec<PathBuf> {
+    let Some(home) = own.parent() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(nvidia) else {
+    let mut found = Vec::new();
+    for pattern in patterns {
+        let mut level = vec![home.to_path_buf()];
+        for segment in pattern.split('/') {
+            level = level
+                .into_iter()
+                .flat_map(|folder| match segment {
+                    ".." => folder.parent().map(Path::to_path_buf).into_iter().collect(),
+                    "*" => sub_folders(&folder),
+                    name => vec![folder.join(name)],
+                })
+                .collect();
+        }
+        found.extend(level.into_iter().filter(|folder| folder.is_dir()));
+    }
+    found
+}
+
+/// The folders directly inside `folder`, sorted; none when it cannot be read.
+fn sub_folders(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
     let mut folders: Vec<PathBuf> = entries
         .filter_map(Result::ok)
-        .map(|package| package.path().join("lib"))
-        .filter(|lib| lib.is_dir())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
         .collect();
     folders.sort();
     folders
@@ -94,14 +110,14 @@ fn open_as(path: &str, name: &str) -> Option<Library> {
 }
 
 impl Library {
-    /// The first of `names` the loader can open, or `None`. The rule for a vendor library, stated identically in the door's
-    /// `device/VendorLibrary.h`: first each name from the vendor wheels installed beside this library
-    /// (`<site-packages>/nvidia/<package>/lib/<name>`, packages in sorted order), then each name bare through the loader's search
-    /// of the system's library paths. With the vendor wheels installed they are used; without them the system toolkit's are.
+    /// The first of `names` the loader can open, or `None`. The rule for a library a package may bring along: first each name from the
+    /// `folders` (patterns read beside this library, see `folders_beside`; none for a library only the system provides), in order,
+    /// then each name bare through the loader's search of the system's library paths. With the package installed its library is
+    /// used; without it the system's is. The door's `device/VendorLibrary.h` states the same rule.
     #[must_use]
-    pub fn open_first(names: &[String]) -> Option<Library> {
-        let wheels = own_file().map(|own| wheel_folders_beside(&own));
-        wheels
+    pub fn open_first(names: &[String], folders: &[String]) -> Option<Library> {
+        let beside = own_file().map(|own| folders_beside(&own, folders));
+        beside
             .iter()
             .flatten()
             .flat_map(|folder| names.iter().map(move |name| (folder.join(name), name)))
@@ -158,7 +174,7 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
-    use super::wheel_folders_beside;
+    use super::folders_beside;
     use std::path::PathBuf;
 
     /// A fresh empty folder under the system's temporary folder.
@@ -169,17 +185,21 @@ mod tests {
         dir
     }
 
+    fn pattern() -> Vec<String> {
+        vec!["../extras/*/lib".to_string()]
+    }
+
     #[test]
-    fn the_vendor_wheels_beside_a_backend_come_in_sorted_package_order() {
-        let site = scratch("wheels");
-        for package in ["cufft", "cuda_nvrtc", "cublas"] {
-            std::fs::create_dir_all(site.join("nvidia").join(package).join("lib"))
+    fn the_packages_beside_a_library_come_in_sorted_order() {
+        let site = scratch("packages");
+        for package in ["gamma", "alpha", "beta"] {
+            std::fs::create_dir_all(site.join("extras").join(package).join("lib"))
                 .expect("a package");
         }
-        std::fs::create_dir_all(site.join("nvidia").join("cuda_cccl").join("include"))
+        std::fs::create_dir_all(site.join("extras").join("delta").join("include"))
             .expect("a package without lib");
-        std::fs::create_dir_all(site.join("aerie_cuda")).expect("the backend folder");
-        let found = wheel_folders_beside(&site.join("aerie_cuda").join("libaerie_cuda.so"));
+        std::fs::create_dir_all(site.join("backend")).expect("the library's folder");
+        let found = folders_beside(&site.join("backend").join("libbackend.so"), &pattern());
         let names: Vec<_> = found
             .iter()
             .map(|lib| {
@@ -189,15 +209,19 @@ mod tests {
                     .unwrap_or("")
             })
             .collect();
-        assert_eq!(names, ["cublas", "cuda_nvrtc", "cufft"]);
+        assert_eq!(names, ["alpha", "beta", "gamma"]);
     }
 
     #[test]
-    fn a_backend_with_no_nvidia_folder_beside_it_looks_nowhere_but_the_loader() {
+    fn a_library_with_no_such_folder_beside_it_looks_nowhere_but_the_loader() {
         let dist = scratch("source");
-        std::fs::create_dir_all(dist.join("aerie_cuda")).expect("the backend folder");
+        std::fs::create_dir_all(dist.join("backend")).expect("the library's folder");
         assert_eq!(
-            wheel_folders_beside(&dist.join("aerie_cuda").join("libaerie_cuda.so")),
+            folders_beside(&dist.join("backend").join("libbackend.so"), &pattern()),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            folders_beside(&dist.join("backend").join("libbackend.so"), &[]),
             Vec::<PathBuf>::new()
         );
     }

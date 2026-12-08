@@ -1882,7 +1882,7 @@ def check_host_nodes(door, backend, done, raises):
     assert np.allclose(arrays["gw"], 6.0 * w * np.sum(x0 * x0), rtol=1e-12)
     done.append("graph_reverse: a host node's vjp is a leaf: dJ/dx and dJ/dw equal the closed form")
 
-    # a node declared not bit-reproducible taints every gradient fed through it; unset, the report is unchanged
+    # a node declared not bit-reproducible taints the gradients through it; unset, nothing changes
     wanted = [(planes["x"], planes["gx"]), (planes["w"], planes["gw"])]
     assert door.graph_reverse(graph_d, [(planes["z"], planes["ones"])], wanted)[0] == (True, True)
     flagged = door.host_node(
@@ -1893,17 +1893,21 @@ def check_host_nodes(door, backend, done, raises):
     wanted = [(planes["x"], planes["gx"]), (planes["w"], planes["gw"])]
     seeds = [(planes["z"], planes["ones"])]
     assert door.graph_reverse(graph_f, seeds, wanted)[0] == (False, False)
-    assert np.allclose(arrays["gx"], 6.0 * w * w * x0, rtol=1e-12), "the values are the closed form either way"
+    assert np.allclose(arrays["gx"], 6.0 * w * w * x0, rtol=1e-12), (
+        "the values are the closed form either way"
+    )
     e = raises(
         o.BadRequest,
         lambda: door.graph_reverse(graph_f, seeds, wanted, strict=True),
         "graph_reverse: strict through a node that is not bit-reproducible",
     )
     assert "triple_square_unordered" in str(e) + refusal_text(door, e), str(e)
-    done.append("graph_reverse: a host node declared not bit-reproducible taints its gradients, strict refuses it")
+    done.append(
+        "graph_reverse: a node declared not bit-reproducible taints its gradients, strict refuses"
+    )
 
     # no vjp and a gradient flowing through it: refused by name at the reverse
-    plain =door.host_node("triple_square_no_vjp", triple_square)
+    plain = door.host_node("triple_square_no_vjp", triple_square)
     arrays, planes, graph_n = rig(plain)
     door.graph_launch(graph_n)
     e = raises(
@@ -1953,7 +1957,7 @@ def check_host_nodes(door, backend, done, raises):
     assert collected == ["kept", "free_only", "left"] and ref_left() is None, collected
     done.append("host_node_free, graph_free, ctx_free: the callables are released once, at the end")
 
-    # a callable that reaches back to the object holding its node or its graph is a cycle the collector frees
+    # a callable that reaches back to the holder of its node or graph is a cycle the collector frees
     class Owner:
         """Stands for a graph object of a caller: it holds a handle of the door."""
 
@@ -1975,7 +1979,9 @@ def check_host_nodes(door, backend, done, raises):
         alive = weakref.ref(make())
         gc.collect()
         assert alive() is None, f"{make.__name__}: the cycle was not collected"
-    done.append("host_node, record_end: a callable that reaches the object holding its node or graph is collected")
+    done.append(
+        "host_node, record_end: a callable that reaches the holder of its node or graph is freed"
+    )
 
     # device_props answers or refuses as the header states, on this context
     check_device_props(door, done, raises)
@@ -2075,7 +2081,7 @@ def check_device(door, done, raises):
     """
     rng = np.random.default_rng(11)
 
-    # an image the device cannot run is refused naming the unit, the file it came from and the device
+    # an image the device cannot run is refused naming the unit, its file and the device
     e = raises(
         o.BadRequest,
         lambda: door.unit_load(DEVICE_FIXTURE, "sass70", digest(0xE3)),
@@ -2083,7 +2089,9 @@ def check_device(door, done, raises):
     )
     text = refusal_text(door, e)
     assert "no machine code" in text and DEVICE_FIXTURE in text and "CUDA device 0" in text, text
-    done.append("unit_load: a device image the device cannot run is refused naming its file and the device")
+    done.append(
+        "unit_load: a device image the device cannot run is refused naming its file and the device"
+    )
 
     unit = door.unit_load(DEVICE_FIXTURE, "banded", digest(0xC4))
     plan = door.plan_new(unit, o.EG_STRUCTURE_DEVICE, o.EG_REDUCE_COMPENSATED, N)

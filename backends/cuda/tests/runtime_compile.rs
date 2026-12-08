@@ -57,7 +57,7 @@ int fakeArchList(int* out) {{ out[0] = 61; out[1] = 75; out[2] = 80; return 0; }
 fn table(library: &str) -> String {
     format!(
         r#"{{"tools":{{"compiler":{{"rules":[{{"env":"FAKE_NVCC","required":false}},{{"path":"no-such-offline-compiler"}}],"fix":"install the toolkit"}}}},
-          "runtime_compile":{{"replaces":"compiler","libraries":["{library}"],"force":{{"env":"FORCE","tool":"offline","runtime":"runtime"}},
+          "runtime_compile":{{"replaces":"compiler","libraries":["{library}"],"library_folders":[],"install_hint":"install the runtime library","force":{{"env":"FORCE","tool":"offline","runtime":"runtime"}},
             "calls":{{"version":"fakeVersion","arch_count":"fakeArchCount","arch_list":"fakeArchList","create":"fakeCreate","compile":"fakeCompile",
               "log_size":"fakeLogSize","log":"fakeLog","destroy":"fakeDestroy",
               "images":{{"ptx":{{"size":"fakePtxSize","get":"fakePtx","text":true}},"cubin":{{"size":"fakeCubinSize","get":"fakeCubin"}}}}}}}}}}"#
