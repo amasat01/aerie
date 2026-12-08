@@ -78,12 +78,21 @@ static PyType_Spec node_spec = { "_aerie.Node", sizeof(Node), 0,
 static struct PyModuleDef aerie_module
     = { PyModuleDef_HEAD_INIT, "_aerie", NULL, -1, NULL, NULL, NULL, NULL, NULL };
 
-/* The module: the Ctx and Node types and the abi version of the door. */
+/* The module: the Ctx and Node types and the abi version of the door. It runs without the
+ * interpreter lock on a free-threaded interpreter (the build with no stable ABI): its tables are
+ * guarded by their own locks, and a context and its handles may be used from any thread, as the
+ * door's contract says (calls on one context run one at a time inside the door). */
 PyMODINIT_FUNC PyInit__aerie(void)
 {
     PyObject* m = PyModule_Create(&aerie_module);
     if (!m)
         return NULL;
+#ifdef Py_GIL_DISABLED
+    if (PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED) < 0) {
+        Py_DECREF(m);
+        return NULL;
+    }
+#endif
     PyObject* ct = PyType_FromSpec(&ctx_spec);
     PyObject* nt = PyType_FromSpec(&node_spec);
     if (!ct || !nt) {

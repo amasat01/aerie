@@ -6,6 +6,7 @@
 #
 # Legs of ci/gate.sh that run here:
 #   fmt clippy test exports binding floor abi wheels ruff tidy words folders
+# and, in the job gate-free-threaded, binding floor wheels with a free-threaded interpreter, which builds the module without the stable ABI
 # Leg that does not run here:
 #   cformat   it pins clang-format major version 23 and skips on any other, and no hosted image carries that version; a skip proves
 #             nothing, so the leg is left out until an image does.
@@ -105,3 +106,67 @@ jobs:
           PYTHON_FLOOR=$(command -v python3.12)
           export PYTHON PYTHON_FLOOR
           sh ci/gate.sh fmt clippy test exports binding floor abi wheels ruff tidy words folders
+
+  # the binding built without the stable ABI, for a free-threaded interpreter; the floor leg is independent of it (Python 3.12)
+  gate-free-threaded:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: aerie
+          fetch-depth: 0
+
+      - id: refs
+        shell: bash
+        run: |
+          for name in aether raptor eagle; do
+            ref=$(awk -v r="$name" '$1 == r {print $2}' aerie/.github/companions)
+            [ -n "$ref" ] || { echo "aerie/.github/companions has no line for $name"; exit 1; }
+            echo "$name=$ref" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/checkout@v7
+        with:
+          repository: amasat01/aether
+          ref: ${{ steps.refs.outputs.aether }}
+          path: aether
+      - uses: actions/checkout@v7
+        with:
+          repository: amasat01/raptor
+          ref: ${{ steps.refs.outputs.raptor }}
+          path: raptor
+      - uses: actions/checkout@v7
+        with:
+          repository: amasat01/eagle
+          ref: ${{ steps.refs.outputs.eagle }}
+          path: eagle
+
+      # the floor leg wants Python 3.12 beside the free-threaded interpreter, which comes first on PATH
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --quiet "numpy>=2.2.5"
+      - run: echo "PYTHON_FLOOR=$(command -v python)" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14t"
+      - run: python -m pip install --quiet --prefer-binary numpy
+
+      - name: Rust stable
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 llvm
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "NM=$(ls /usr/lib/llvm-*/bin/llvm-nm | tail -n 1)" >> "$GITHUB_ENV"
+
+      - name: Gate
+        working-directory: aerie
+        env:
+          AERIE_AETHER_SRC: ${{ github.workspace }}/aether
+          AERIE_EAGLE_SRC: ${{ github.workspace }}/eagle
+          JOBS: "4"
+        run: |
+          PYTHON=$(command -v python)
+          export PYTHON PYTHON_FLOOR
+          sh ci/gate.sh binding floor wheels

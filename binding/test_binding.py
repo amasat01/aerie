@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 
 import _aerie as o
 
@@ -582,6 +583,24 @@ plain = c.new("Assign", "(('name', 'o'), ('value', #0))", [x])
 finish = c.new("Finish", "(('name', 'done'), ('value', #0))", [c.make_op("gt", [x, x], "")])
 assert not c.walk_binds(c.cells_walk([plain], "()", None), "lookup", "finished_count")
 assert c.walk_binds(c.cells_walk([plain, finish], "()", None), "lookup", "finished_count")
+# the reduction query: a store does not reduce; a sample sum and a reduction read in the body do;
+# a keyed scatter-add does not, and a keyed update that holds a reduction does
+body_total = c.new("Assign", "(('name', 'o'), ('value', #0))", [total])
+scatter = c.new("Update", "(('name', 'u'), ('op', 'add'), ('value', #0), ('reduced', None))", [x])
+keyed_card = "(('name', 'u'), ('op', 'add'), ('value', #0), ('reduced', #1))"
+keyed = c.new("Update", keyed_card, [x, total])
+whole_sum = c.new("SampleSum", "(('name', 's'), ('value', #0), ('op', 'sum'))", [x])
+reduction_rows = [
+    (plain, False),
+    (whole_sum, True),
+    (body_total, True),
+    (scatter, False),
+    (keyed, True),
+]
+for sink, reduces in reduction_rows:
+    walk = c.cells_walk([sink], "()", None)
+    assert c.walk_reduces_over_samples(walk) is reduces, sink.cls
+done.append("walk_reduces_over_samples: store, sample sum, reduction in the body, two keyed forms")
 sum_a = c.new("SampleSum", "(('name', 's'), ('value', #0), ('op', 'sum'))", [x])
 sum_b = c.new("SampleSum", "(('name', 's_comp'), ('value', #0), ('op', 'sum'))", [x])
 e = raises(ValueError, lambda: c.cells_walk([sum_a, sum_b], "()", None), "cells_walk: a collision")
@@ -1038,6 +1057,71 @@ ROW = {
 }
 
 
+def recipe_versus_free(done, library):
+    """A recipe made on a plan while another thread frees it: one of the two is refused, always.
+
+    The oracle is the rule the module states: a plan that serves a recipe is not freed, and a freed
+    plan serves none. Two threads race on a free-threaded interpreter (where the interpreter lock
+    does not order them); on a regular one the same steps run one after the other.
+    """
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    fixture = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "build", f"libfixture_unit.{ext}"
+    )
+    door = o.Door(library)
+    unit = door.unit_load(fixture, "axpb", bytes([0xA1]) * o.EG_DIGEST_BYTES)
+    slot = {name: i for i, name in enumerate(door.unit_slot_names(unit))}
+    racing = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+    rounds = 200 if racing else 1
+    for _ in range(rounds):
+        plan = door.plan_new(unit, o.EG_STRUCTURE_HOST_TEAM, o.EG_REDUCE_COMPENSATED, 16)
+        door.bind(plan, [], [], [slot["a"], slot["b"]], [bytes(8), bytes(8)])
+        made, freed = [], []
+
+        def make():
+            """Make and drop recipes on the plan until the plan is freed."""
+            while not freed:
+                try:
+                    number = door.launch_recipe(plan, [slot["x"]], [slot["y"]])
+                except ValueError as refusal:
+                    assert "freed" in str(refusal), str(refusal)
+                    return
+                made.append(number)
+                door.launch_recipe_free(number)
+
+        def free():
+            """Free the plan, retrying while a recipe is served."""
+            while not freed:
+                try:
+                    door.plan_free(plan)
+                except ValueError as refusal:
+                    assert "free the recipe first" in str(refusal), str(refusal)
+                else:
+                    freed.append(True)
+
+        if racing:
+            workers = [threading.Thread(target=make), threading.Thread(target=free)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+        else:
+            number = door.launch_recipe(plan, [slot["x"]], [slot["y"]])
+            raises(ValueError, lambda: door.plan_free(plan), "plan_free: a plan a recipe runs")
+            door.launch_recipe_free(number)
+            free()
+        raises(
+            ValueError, lambda: door.launch_recipe(plan, [slot["x"]], [slot["y"]]), "a freed plan"
+        )
+    door.unit_free(unit)
+    door.ctx_free()  # accepted only when every recipe made above was counted out again
+    done.append(
+        "launch_recipe: making a recipe and freeing its plan from two threads refuses one of them"
+        if racing
+        else "launch_recipe: a plan that serves a recipe is not freed, a freed plan serves none"
+    )
+
+
 def aerie_folder(root, name, rows, **extra):
     """A folder under root holding a manifest of the AERIE name."""
     folder = os.path.join(root, name)
@@ -1097,6 +1181,7 @@ else:
     import test_door_serving
 
     test_door_serving.run(done, raises, not_run, backends)
+    recipe_versus_free(done, backends["second"])
     try:
         import jax  # noqa: F401
     except ImportError:

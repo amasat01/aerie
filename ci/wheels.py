@@ -2,13 +2,16 @@
 
 ``python ci/wheels.py build``: after ``ci/dist.sh`` and ``binding/build.sh``, writes into
 ``dist/wheels/`` ``raptor-backend`` (the binding module ``_aerie`` with the base AERIE inside,
-tagged for the stable ABI) and one ``raptor-backend-<name>`` per backend folder of ``dist/``, where
+tagged for the stable ABI, or for the interpreter when it is free-threaded: that build has no
+stable ABI) and one ``raptor-backend-<name>`` per backend folder of ``dist/``, where
 ``<name>`` is the manifest's ``name`` with ``_`` written ``-``. A backend wheel holds its folder as
 package data and an entry point of the group ``hawk.backends``, named by the manifest's ``name``,
 whose value is that folder; it holds no importable module. A backend library may carry a runtime
 beside its entry (the cpu library carries the host runtime): its manifest then states it as
 ``runtime`` (``"eagle-door/1"``), the library exports that door's functions, and the binding's
 ``Door`` is made from the opened backend; a library whose manifest states none carries none.
+``python ci/wheels.py extension``: prints the file name of the module built for the running
+interpreter.
 ``python ci/wheels.py names``: prints the distribution names ``build`` writes, one per line.
 ``python ci/wheels.py check <version>``: run by the interpreter of an environment holding only
 these wheels, from outside the tree; asserts that each is installed once, at ``<version>``, and
@@ -42,6 +45,28 @@ STAMP = (1980, 1, 1, 0, 0, 0)
 def platform_tag() -> str:
     """Return the platform tag of this machine in wheel spelling."""
     return re.sub(r"[-.]", "_", sysconfig.get_platform())
+
+
+def free_threaded() -> bool:
+    """Return whether the running interpreter is a free-threaded build."""
+    return bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+
+
+def extension_name() -> str:
+    """Return the file name of the module ``binding/build.sh`` builds for this interpreter.
+
+    The stable-ABI build of a regular interpreter is ``_aerie.abi3.so``; a free-threaded
+    interpreter has no stable ABI and gets the file name it imports, ``_aerie.cpython-314t-*``.
+    """
+    return "_aerie" + (sysconfig.get_config_var("EXT_SUFFIX") if free_threaded() else ".abi3.so")
+
+
+def binding_tag() -> str:
+    """Return the wheel tag of the binding: ``cp312-abi3`` or, free-threaded, ``cp314-cp314t``."""
+    if not free_threaded():
+        return f"cp312-abi3-{platform_tag()}"
+    version = f"{sys.version_info.major}{sys.version_info.minor}"
+    return f"cp{version}-cp{version}t-{platform_tag()}"
 
 
 def backend_folders() -> list:
@@ -135,7 +160,7 @@ def folder_files(folder: Path) -> dict:
 def build(out_dir: Path) -> None:
     """Write the binding wheel and one wheel per backend into ``out_dir``."""
     version = manifest_version()
-    binding = ROOT / "binding" / "build" / "_aerie.abi3.so"
+    binding = ROOT / "binding" / "build" / extension_name()
     if not binding.is_file():
         raise SystemExit(f"{binding} does not exist; run binding/build.sh first")
     platform = platform_tag()
@@ -144,8 +169,8 @@ def build(out_dir: Path) -> None:
             out_dir,
             BINDING,
             version,
-            f"cp312-abi3-{platform}",
-            {"_aerie.abi3.so": binding},
+            binding_tag(),
+            {extension_name(): binding},
         )
     ]
     for folder in backend_folders():
@@ -171,7 +196,7 @@ def check_installed(version: str, folders: list) -> None:
     A wheel's files are its RECORD: the binding is one extension file, a backend is a folder of
     data, and nothing ends in ``.py`` or ``.pyc``.
     """
-    allowed = {"_aerie.abi3.so", *(folder.name for folder in folders)}
+    allowed = {extension_name(), *(folder.name for folder in folders)}
     names = [BINDING, *(distribution_of(manifest_of(folder)) for folder in folders)]
     for name in names:
         installed = [d for d in importlib.metadata.distributions() if d.metadata["Name"] == name]
@@ -217,9 +242,12 @@ def check(version: str) -> None:
 if __name__ == "__main__":
     if len(sys.argv) in (2, 3) and sys.argv[1] == "build":
         build(Path(sys.argv[2]) if len(sys.argv) == 3 else WHEELS)
+    elif sys.argv[1:] == ["extension"]:
+        print(extension_name())
     elif sys.argv[1:] == ["names"]:
         print("\n".join([BINDING, *(distribution_of(manifest_of(f)) for f in backend_folders())]))
     elif len(sys.argv) == 3 and sys.argv[1] == "check":
         check(sys.argv[2])
     else:
-        raise SystemExit("usage: python ci/wheels.py build [out_dir] | names | check <version>")
+        usage = "python ci/wheels.py build [out_dir] | extension | names | check <version>"
+        raise SystemExit(f"usage: {usage}")

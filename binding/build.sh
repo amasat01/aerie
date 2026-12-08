@@ -1,7 +1,8 @@
 #!/bin/sh
-# generated C + template + loader + libraptor_ir.a -> build/_aerie.abi3.so ; then the gate.
+# generated C + template + loader + libraptor_ir.a -> build/<module file> ; then the gate. The file is _aerie.abi3.so, or the
+# interpreter's own extension name when it is free-threaded (ci/wheels.py extension names it; template/module.h picks the API).
 # Needs PYTHON (an interpreter whose headers the extension is built against; PY_INCLUDE names another header directory, e.g. of an
-# interpreter whose sysconfig points nowhere) and cargo on PATH. The extension is built for the stable ABI of Python 3.9 and later.
+# interpreter whose sysconfig points nowhere) and cargo on PATH. A regular interpreter gets the stable-ABI module (Python 3.12 and later); a free-threaded one gets the same sources built against its own API.
 # RAPTOR is the raptor checkout (default: the sibling folder of this repository); RX_LIB and RX_INC override its library and header.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -25,6 +26,7 @@ gen=$repo/target/release/gen
 # the manifest checks the loader answers three calls with (components/manifest)
 cargo build -j 2 --release --manifest-path "$repo/Cargo.toml" -p aerie_manifest 2>&1 | tail -1
 manifest_lib=$repo/target/release/libaerie_manifest.a
+module=$here/build/$("$PYTHON" "$repo/ci/wheels.py" extension)
 mkdir -p "$here/build"
 "$gen" $hdrs --header "$repo/contract/aerie.h" --generated "$here/build/_aerie.c"
 for f in "$here/build/_aerie.c" "$here/template/types.c" "$here/template/door.c" "$repo/loader/loader.c"; do
@@ -54,12 +56,12 @@ case $(uname -s) in
   *) shared=-shared; ext=so ;;
 esac
 if [ "$ext" = dylib ]; then
-  clang $shared -o "$here/build/_aerie.abi3.so" "$here/build/_aerie.o" "$here/build/types.o" "$here/build/door.o" "$here/build/loader.o" "$manifest_lib" "$lib" \
+  clang $shared -o "$module" "$here/build/_aerie.o" "$here/build/types.o" "$here/build/door.o" "$here/build/loader.o" "$manifest_lib" "$lib" \
     -Wl,-exported_symbol,_PyInit__aerie -Wl,-dead_strip -Wl,-undefined,dynamic_lookup
-  codesign -v "$here/build/_aerie.abi3.so" && echo "codesign -v ok"
+  codesign -v "$module" && echo "codesign -v ok"
 else
   printf '{\n  global:\n    PyInit__aerie;\n  local:\n    *;\n};\n' > "$here/build/aerie.map"
-  clang $shared -o "$here/build/_aerie.abi3.so" "$here/build/_aerie.o" "$here/build/types.o" "$here/build/door.o" "$here/build/loader.o" "$manifest_lib" "$lib" \
+  clang $shared -o "$module" "$here/build/_aerie.o" "$here/build/types.o" "$here/build/door.o" "$here/build/loader.o" "$manifest_lib" "$lib" \
     -Wl,--version-script="$here/build/aerie.map" -Wl,--gc-sections -lm -ldl
 fi
 # a library with the wrong abi number, for the entry's refusal test
@@ -86,6 +88,6 @@ else
   clang $shared -fPIC -std=c11 -I"$eagle" -o "$here/build/libfixture_gemm.$ext" "$eagle/eagle/door/test/fixture_gemm.c"
 fi
 "$gen" --check $hdrs --header "$repo/contract/aerie.h" --door-header "$eagle/eagle/door/eg_door.h" --door-source "$here/template/door.c" \
-  --template "$here/template" --generated "$here/build/_aerie.c" --ext "$here/build/_aerie.abi3.so"
+  --template "$here/template" --generated "$here/build/_aerie.c" --ext "$module"
 # the module must load: a link gap fails here, not in a later caller
 PYTHONPATH="$here/build" "$PYTHON" -c "import _aerie"

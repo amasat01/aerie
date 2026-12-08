@@ -22,6 +22,7 @@
 #include "../vendor/xla_ffi/xla/ffi/api/c_api.h"
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,10 +131,17 @@ typedef struct {
      * the stream scope and a plan's bindings belong to the context, so two calls must not
      * interleave on it. */
     pthread_mutex_t launch_lock;
-    Py_ssize_t
-        recipes; /* launch recipes registered on this Door; the context is not freed under them */
+    /* launch recipes registered on this Door; the context is not freed under them. Atomic: recipes
+     * are made and freed from any thread, and the free methods read the count. */
+    _Atomic Py_ssize_t recipes;
     /* The exception a host node's Python callable raised (type, value, traceback), kept for the
-     * FAULT the door answers for it; all NULL when none is kept. */
+     * FAULT the door answers for it; all NULL when none is kept. The door runs calls on one context
+     * one at a time but not the code between a call's callback and the raise that follows it, so
+     * another thread's failing call can reach the stash in between: kept_lock guards the three
+     * pointers, and kept_thread names the thread whose call stored them, which alone takes them
+     * back. */
+    pthread_mutex_t kept_lock;
+    unsigned long kept_thread;
     PyObject *kept_type, *kept_value, *kept_traceback;
 } Door;
 
@@ -156,7 +164,7 @@ typedef struct {
     PyObject_HEAD Door* door;
     void* ptr;
     Kind kind;
-    Py_ssize_t recipes; /* launch recipes that run this plan; it is not freed under them */
+    _Atomic Py_ssize_t recipes; /* launch recipes that run this plan; it is not freed under them */
 } Handle;
 
 static PyTypeObject* handle_type = NULL;
@@ -188,20 +196,58 @@ static char* door_reason(Door* d)
     return text;
 }
 
+/* Takes back the exception this thread's failed host node stored on `d` (all NULL when there is
+ * none, or when the stash holds another thread's). The caller owns the three references. */
+static void kept_take(Door* d, PyObject** type, PyObject** value, PyObject** traceback)
+{
+    *type = *value = *traceback = NULL;
+    pthread_mutex_lock(&d->kept_lock);
+    if (d->kept_type && d->kept_thread == PyThread_get_thread_ident()) {
+        *type        = d->kept_type;
+        *value       = d->kept_value;
+        *traceback   = d->kept_traceback;
+        d->kept_type = d->kept_value = d->kept_traceback = NULL;
+    }
+    pthread_mutex_unlock(&d->kept_lock);
+}
+
+/* Stores the exception being handled by this thread's failed host node on `d`, replacing what was
+ * stored. The old references are dropped after the lock is released: dropping one may run code. */
+static void kept_store(Door* d)
+{
+    PyObject *type, *value, *traceback;
+    /* PyErr_Fetch is deprecated from 3.12 and its replacement is not in the stable ABI of
+     * 3.12, the floor of this extension; the triple is restored unchanged by door_raise. */
+    PyErr_Fetch(&type, &value, &traceback);
+    pthread_mutex_lock(&d->kept_lock);
+    PyObject* old_type      = d->kept_type;
+    PyObject* old_value     = d->kept_value;
+    PyObject* old_traceback = d->kept_traceback;
+    d->kept_type            = type;
+    d->kept_value           = value;
+    d->kept_traceback       = traceback;
+    d->kept_thread          = PyThread_get_thread_ident();
+    pthread_mutex_unlock(&d->kept_lock);
+    Py_XDECREF(old_type);
+    Py_XDECREF(old_value);
+    Py_XDECREF(old_traceback);
+}
+
 /* Raises the exception of a non-OK status, carrying the reason the door stored in the context
  * (or, for the FAULT of a failed host node, the exception its callable raised). */
 static void door_raise(Door* d, eg_status st)
 {
-    if (st == EG_FAULT && d->kept_type) {
+    PyObject *type, *value, *traceback;
+    kept_take(d, &type, &value, &traceback);
+    if (st == EG_FAULT && type) {
         /* the FAULT is a host node's callable failing: the caller gets the callable's own exception
          */
-        PyErr_Restore(d->kept_type, d->kept_value, d->kept_traceback);
-        d->kept_type = d->kept_value = d->kept_traceback = NULL;
+        PyErr_Restore(type, value, traceback);
         return;
     }
-    Py_CLEAR(d->kept_type);
-    Py_CLEAR(d->kept_value);
-    Py_CLEAR(d->kept_traceback);
+    Py_XDECREF(type);
+    Py_XDECREF(value);
+    Py_XDECREF(traceback);
     char* text = door_reason(d);
     if (st >= EG_NOT_WRITTEN && st <= EG_FAULT)
         PyErr_SetString(door_errors[st - 1], text ? text : "the door stored no reason");
@@ -297,6 +343,33 @@ static eg_status handle_release(Door* d, Kind kind, void* ptr)
     }
 }
 
+/* The count of launch recipes a Door or a plan serves is also the gate of its release: the count
+ * is -1 once the Door's context or the plan has been closed to new recipes. Taking a recipe and
+ * closing are each one compare-exchange on the count, so a recipe is never created on a plan that
+ * a thread is freeing, and a plan or context that serves a recipe is never freed: of the two
+ * threads, one is refused. */
+#define COUNT_CLOSED (-1)
+
+/* Counts one more recipe on `count`; 0 with the refusal raised when it is closed. */
+static int count_take(_Atomic Py_ssize_t* count, const char* what)
+{
+    Py_ssize_t seen = atomic_load(count);
+    while (seen != COUNT_CLOSED) {
+        if (atomic_compare_exchange_weak(count, &seen, seen + 1))
+            return 1;
+    }
+    PyErr_Format(PyExc_ValueError, "the %s is freed; no launch recipe can use it", what);
+    return 0;
+}
+
+/* Closes `count` to new recipes when it holds none, or when it is closed already (a second free of
+ * a context is accepted); 0 when a recipe is served. */
+static int count_close(_Atomic Py_ssize_t* count)
+{
+    Py_ssize_t none = 0;
+    return atomic_compare_exchange_strong(count, &none, COUNT_CLOSED) || none == COUNT_CLOSED;
+}
+
 /* The free methods: free(handle) releases it; a second free of the same handle is refused. */
 static PyObject* handle_free(PyObject* self, PyObject* args, Kind kind)
 {
@@ -305,12 +378,14 @@ static PyObject* handle_free(PyObject* self, PyObject* args, Kind kind)
     void* ptr;
     if (!PyArg_ParseTuple(args, "O", &o) || !door_ready(d) || handle_ptr(d, o, kind, &ptr) < 0)
         return NULL;
-    if (((Handle*)o)->recipes) {
+    if (!count_close(&((Handle*)o)->recipes)) {
         PyErr_SetString(PyExc_ValueError, "the plan serves a launch recipe; free the recipe first");
         return NULL;
     }
-    if (door_check(d, handle_release(d, kind, ptr)) < 0)
+    if (door_check(d, handle_release(d, kind, ptr)) < 0) {
+        atomic_store(&((Handle*)o)->recipes, 0); /* the release was refused: the handle lives on */
         return NULL;
+    }
     ((Handle*)o)->ptr = NULL;
     Py_RETURN_NONE;
 }
@@ -547,6 +622,7 @@ static PyObject* Door_new(PyTypeObject* type, PyObject* args, PyObject* kw)
         return NULL;
     /* before any refusal: Door_dealloc destroys it */
     pthread_mutex_init(&d->launch_lock, NULL);
+    pthread_mutex_init(&d->kept_lock, NULL);
 #define X(name)                                                                                    \
     d->fn.name = (__typeof__(&name))ob_runtime_symbol(lib, #name);                                 \
     if (!d->fn.name) {                                                                             \
@@ -589,6 +665,7 @@ static void Door_dealloc(PyObject* o)
     if (d->ctx)
         d->fn.eg_ctx_free(d->ctx);
     pthread_mutex_destroy(&d->launch_lock);
+    pthread_mutex_destroy(&d->kept_lock);
     Py_XDECREF(d->kept_type);
     Py_XDECREF(d->kept_value);
     Py_XDECREF(d->kept_traceback);
@@ -601,7 +678,7 @@ static PyObject* m_ctx_free(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, ""))
         return NULL;
-    if (d->recipes) {
+    if (!count_close(&d->recipes)) {
         PyErr_SetString(PyExc_ValueError, "the context serves launch recipes; free them first");
         return NULL;
     }
@@ -2475,13 +2552,7 @@ static int32_t host_call_python(HostNode* node, PyObject* callable, int32_t n,
     Py_XDECREF(call_args);
     int32_t status = 0;
     if (!result) {
-        Door* d = node->door;
-        Py_CLEAR(d->kept_type);
-        Py_CLEAR(d->kept_value);
-        Py_CLEAR(d->kept_traceback);
-        /* PyErr_Fetch is deprecated from 3.12 and its replacement is not in the stable ABI of
-         * 3.9, the floor of this extension; the triple is restored unchanged by door_raise. */
-        PyErr_Fetch(&d->kept_type, &d->kept_value, &d->kept_traceback);
+        kept_store(node->door);
         status = 1;
     }
     Py_XDECREF(result);
@@ -3362,10 +3433,17 @@ static Recipe* recipe_new(Door* d, Handle* plan, int32_t n_args, int32_t n_rets,
     r->alias_to   = r->alias_from + n_alias;
     r->door       = d;
     r->plan       = plan;
+    if (!count_take(&d->recipes, "context")) {
+        recipe_release_memory(r);
+        return NULL;
+    }
+    if (!count_take(&plan->recipes, "plan")) {
+        d->recipes--;
+        recipe_release_memory(r);
+        return NULL;
+    }
     Py_INCREF((PyObject*)d);
     Py_INCREF((PyObject*)plan);
-    d->recipes++;
-    plan->recipes++;
     return r;
 }
 
@@ -3744,22 +3822,38 @@ static PyObject* m_library_info(PyObject* self, PyObject* args)
 
 /* The doors made so far, {(library handle, device ordinal or None): Door}, in the order made. A
  * door is kept for as long as the module lives, which is as long as the library it was made from
- * stays open: a caller that closes a library has no further use for its doors. The interpreter lock
- * guards the table: nothing between a lookup and the store that follows it releases it. */
-static PyObject* doors_by_place = NULL;
+ * stays open: a caller that closes a library has no further use for its doors. doors_lock guards
+ * the table, and every access to it is made with the lock held, so the borrowed references the
+ * lookups return stay valid while it is. The keys are tuples of integers and None, whose hash and
+ * comparison run no Python code, so holding the lock never waits on the interpreter. */
+static PyObject* doors_by_place   = NULL;
+static pthread_mutex_t doors_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Takes doors_lock; a thread that has to wait gives the interpreter lock up meanwhile, so the
+ * holder, which may need it, can finish. */
+static void doors_acquire(void)
+{
+    if (pthread_mutex_trylock(&doors_lock) == 0)
+        return;
+    Py_BEGIN_ALLOW_THREADS pthread_mutex_lock(&doors_lock);
+    Py_END_ALLOW_THREADS
+}
 
 /* The door of `library` (the handle backend_open answered) for device ordinal `device`, or for the
  * host when it is None; made on the first ask and the same object after. New reference. */
 static PyObject* door_at(PyObject* library, PyObject* device)
 {
-    if (!doors_by_place && !(doors_by_place = PyDict_New()))
-        return NULL;
     PyObject* key = PyTuple_Pack(2, library, device);
     if (!key)
         return NULL;
-    PyObject* door = PyDict_GetItemWithError(doors_by_place, key);
-    if (door || PyErr_Occurred()) {
-        Py_XINCREF(door);
+    doors_acquire();
+    if (!doors_by_place)
+        doors_by_place = PyDict_New();
+    PyObject* door = doors_by_place ? PyDict_GetItemWithError(doors_by_place, key) : NULL;
+    int failed     = !doors_by_place || (!door && PyErr_Occurred());
+    Py_XINCREF(door);
+    pthread_mutex_unlock(&doors_lock);
+    if (door || failed) {
         Py_DECREF(key);
         return door;
     }
@@ -3769,8 +3863,20 @@ static PyObject* door_at(PyObject* library, PyObject* device)
         door = Door_new(door_type, args, kw);
     Py_XDECREF(args);
     Py_XDECREF(kw);
-    if (door && PyDict_SetItem(doors_by_place, key, door) < 0)
-        Py_CLEAR(door);
+    if (door) {
+        /* two threads may have made a door for one place at once (the lock is not held across the
+         * door's creation, which can take long): the first stored wins, the other is dropped */
+        doors_acquire();
+        PyObject* first = PyDict_GetItemWithError(doors_by_place, key);
+        if (first) {
+            Py_INCREF(first);
+            Py_DECREF(door);
+            door = first;
+        } else if (PyErr_Occurred() || PyDict_SetItem(doors_by_place, key, door) < 0) {
+            Py_CLEAR(door);
+        }
+        pthread_mutex_unlock(&doors_lock);
+    }
     Py_DECREF(key);
     return door;
 }
@@ -3916,11 +4022,13 @@ static PyObject* m_doors_made(PyObject* self, PyObject* args)
     PyObject* made = PyList_New(0);
     PyObject *key, *door;
     Py_ssize_t at = 0;
+    doors_acquire();
     while (made && doors_by_place && PyDict_Next(doors_by_place, &at, &key, &door)) {
         int same = PyObject_RichCompareBool(PyTuple_GetItem(key, 0), library, Py_EQ);
         if (same < 0 || (same && PyList_Append(made, door) < 0))
             Py_CLEAR(made);
     }
+    pthread_mutex_unlock(&doors_lock);
     PyObject* result = made ? PyList_AsTuple(made) : NULL;
     Py_XDECREF(made);
     return result;

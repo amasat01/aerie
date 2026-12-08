@@ -2,10 +2,17 @@
 #ifndef AERIE_MODULE_H
 #define AERIE_MODULE_H
 #define PY_SSIZE_T_CLEAN
-/* The floor is Python 3.12: the stable ABI of that version, nothing newer. */
+/* The one place that decides the build form. A regular interpreter gets the stable ABI of Python
+ * 3.12, the floor, nothing newer. A free-threaded interpreter has no stable ABI (its object header
+ * differs), so there the same sources are built against its full API; pyconfig.h, which Python.h
+ * itself reads first, is what says which interpreter this is. */
+#include <pyconfig.h>
+#ifndef Py_GIL_DISABLED
 #define Py_LIMITED_API 0x030C0000
-/* Python.h comes first and alone: it states the system feature level, which the first standard
- * header fixes. The empty line keeps the formatter from sorting it below the others. */
+#endif
+/* Python.h comes first among the includes that follow: it states the system feature level, which
+ * the first standard header fixes. The empty line keeps the formatter from sorting it below the
+ * others. */
 #include <Python.h>
 
 #include "aerie.h"

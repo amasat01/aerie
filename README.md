@@ -49,6 +49,11 @@ All wheels of this repository carry one version, from the tag `vX.Y.Z` (`ci/vers
 and states the range of backend versions it works with. A backend's manifest states the door number it speaks, and
 the binding refuses a number it does not know.
 
+The binding wheel is `cp312-abi3`: one file for every regular Python from 3.12. A free-threaded interpreter has no
+stable ABI, so `sh binding/build.sh` run with one builds the same sources against its own API, and `python ci/wheels.py
+build` run by it writes a `cp314-cp314t` wheel (the tag of that interpreter). The module declares itself safe without the
+interpreter lock, so importing it leaves a free-threaded interpreter's lock off.
+
 ## Licence
 
 Apache-2.0.
