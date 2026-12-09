@@ -2452,10 +2452,10 @@ static PyObject* m_plane_dlpack(PyObject* self, PyObject* args, PyObject* kw)
  * drops the node, so runs `release`, on any thread. Plain malloc memory: `release` may run
  * where PyMem is not usable until the lock is taken. */
 typedef struct HostNode {
-    PyObject* fn;   /* fn(views); NULL once the garbage collector cleared the node */
-    PyObject* vjp;  /* vjp(primals, adjoints_in, adjoints_out), or NULL */
-    PyObject* name; /* the node's name, for the refusal of a stale view */
-    Door* door;     /* where a failure of a callable is kept; not owned */
+    PyObject* fn;     /* fn(views); NULL once the garbage collector cleared the node */
+    PyObject* vjp;    /* vjp(primals, adjoints_in, adjoints_out), or NULL */
+    PyObject* name;   /* the node's name, for the refusal of a stale view */
+    Door* door;       /* where a failure of a callable is kept; not owned */
     Handle* gc_owner; /* the one handle that shows fn and vjp to the garbage collector, or NULL */
 } HostNode;
 
@@ -2651,8 +2651,8 @@ static int32_t host_call_python(HostNode* node, PyObject* callable, int32_t n,
         return 1;
     }
     Py_INCREF(callable);
-    PyObject* made       = PyList_New(0);
-    PyObject* call_args  = PyTuple_New(n_lists);
+    PyObject* made      = PyList_New(0);
+    PyObject* call_args = PyTuple_New(n_lists);
     for (int i = 0; made && call_args && i < n_lists; i++) {
         PyObject* list = host_view_list(node, n, lists[i], made);
         if (!list)
