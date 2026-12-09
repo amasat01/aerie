@@ -3,9 +3,16 @@
 # interpreter's own extension name when it is free-threaded (ci/wheels.py extension names it; template/module.h picks the API).
 # Needs PYTHON (an interpreter whose headers the extension is built against; PY_INCLUDE names another header directory, e.g. of an
 # interpreter whose sysconfig points nowhere) and cargo on PATH. A regular interpreter gets the stable-ABI module (Python 3.12 and later); a free-threaded one gets the same sources built against its own API.
+# AERIE_SANITIZE=thread builds the module with ThreadSanitizer (the race gate of hawk loads it into a ThreadSanitizer interpreter; the
+# libraries of ci/dist.sh read the same variable); any other value is refused. The Rust static library stays uninstrumented.
 # RAPTOR is the raptor checkout (default: the sibling folder of this repository); RX_LIB and RX_INC override its library and header.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
+case ${AERIE_SANITIZE:-} in
+  '') san= ;;
+  thread) san="-fsanitize=thread -g" ;;
+  *) echo "build.sh: AERIE_SANITIZE is ${AERIE_SANITIZE}: the one sanitizer built in is thread" >&2; exit 1 ;;
+esac
 repo=$(cd "$here/.." && pwd)
 : "${PYTHON:?set PYTHON to the interpreter the extension is built for}"
 # AERIE_EAGLE_SRC is the eagle source root, the one input of the runtime: door.c is compiled against its door header
@@ -30,7 +37,8 @@ module=$here/build/$("$PYTHON" "$repo/ci/wheels.py" extension)
 mkdir -p "$here/build"
 "$gen" $hdrs --header "$repo/contract/aerie.h" --generated "$here/build/_aerie.c"
 for f in "$here/build/_aerie.c" "$here/template/types.c" "$here/template/door.c" "$repo/loader/loader.c"; do
-  clang -std=c11 -O2 -fPIC -Wall -Wextra -Werror -I"$here/template" -I"$inc" -I"$wings_inc" -I"$repo/contract" -I"$eagle" -I"$shim" -I"$py" -c "$f" -o "$here/build/$(basename "$f" .c).o"
+  # shellcheck disable=SC2086
+  clang $san -std=c11 -O2 -fPIC -Wall -Wextra -Werror -I"$here/template" -I"$inc" -I"$wings_inc" -I"$repo/contract" -I"$eagle" -I"$shim" -I"$py" -c "$f" -o "$here/build/$(basename "$f" .c).o"
 done
 # The link leaves unresolved symbols to the import (dynamic lookup, a version script), so a static library older than the headers the
 # wrappers were generated from would only fail when the module loads. Every rx_ / rw_ function the objects call must be defined by it.
@@ -56,12 +64,14 @@ case $(uname -s) in
   *) shared=-shared; ext=so ;;
 esac
 if [ "$ext" = dylib ]; then
-  clang $shared -o "$module" "$here/build/_aerie.o" "$here/build/types.o" "$here/build/door.o" "$here/build/loader.o" "$manifest_lib" "$lib" \
+  # shellcheck disable=SC2086
+  clang $san $shared -o "$module" "$here/build/_aerie.o" "$here/build/types.o" "$here/build/door.o" "$here/build/loader.o" "$manifest_lib" "$lib" \
     -Wl,-exported_symbol,_PyInit__aerie -Wl,-dead_strip -Wl,-undefined,dynamic_lookup
   codesign -v "$module" && echo "codesign -v ok"
 else
   printf '{\n  global:\n    PyInit__aerie;\n  local:\n    *;\n};\n' > "$here/build/aerie.map"
-  clang $shared -o "$module" "$here/build/_aerie.o" "$here/build/types.o" "$here/build/door.o" "$here/build/loader.o" "$manifest_lib" "$lib" \
+  # shellcheck disable=SC2086
+  clang $san $shared -o "$module" "$here/build/_aerie.o" "$here/build/types.o" "$here/build/door.o" "$here/build/loader.o" "$manifest_lib" "$lib" \
     -Wl,--version-script="$here/build/aerie.map" -Wl,--gc-sections -lm -ldl
 fi
 # a library with the wrong abi number, for the entry's refusal test

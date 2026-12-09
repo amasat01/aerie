@@ -167,15 +167,27 @@ static const char* const kind_names[]
     = { "unit", "plane", "plan", "runner", "graph", "fft", "gemm", "host_node", "event" };
 
 /* A handle the door made, with the Door that made it; ptr is NULL once the handle is freed.
- * The garbage collector sees the callables of the host nodes the handle owns: the door keeps their
- * references, so exactly one handle at a time answers for a node's (see HostNode::gc_owner). */
+ *
+ * Threads: on a free-threaded interpreter two calls can reach one handle at once, so the two fields
+ * a free changes, ptr and node, are atomic and every access to them is an atomic load, store or
+ * exchange. The invariant: the door's pointer leaves the handle through ONE exchange, in
+ * handle_free, so a handle is released once however many threads free it, and the loser is refused
+ * as freed. A plan serves launch recipes, and the count `recipes` orders them against its free: a
+ * recipe takes the count before it uses the plan's pointer, and the free closes the count (which
+ * only succeeds at zero) before it takes the pointer away, so a pointer read after the count is
+ * taken is live until the recipe is dropped. Any other call on a handle that another thread frees
+ * at the same moment reads the pointer without a data race but is not promised the plan outlives
+ * it: the door runs the calls of one context one at a time, and freeing what a call uses is the
+ * caller's error. The garbage collector sees the callables of the host nodes the handle owns: the
+ * door keeps their references, so exactly one handle at a time answers for a node's (see
+ * HostNode::gc_owner). */
 typedef struct {
     PyObject_HEAD Door* door;
-    void* ptr;
+    _Atomic(void*) ptr;
     Kind kind;
     _Atomic Py_ssize_t recipes; /* launch recipes that run this plan; it is not freed under them */
-    struct HostNode* node;      /* a host node handle: the node's callables */
-    struct HostNode** owned;    /* the host nodes whose callables this handle answers for */
+    _Atomic(struct HostNode*) node; /* a host node handle: the node's callables */
+    struct HostNode** owned;        /* the host nodes whose callables this handle answers for */
     Py_ssize_t n_owned;
 } Handle;
 
@@ -316,7 +328,7 @@ static PyObject* handle_make(Door* d, Kind kind, void* ptr)
         return NULL;
     Py_INCREF((PyObject*)d);
     h->door = d;
-    h->ptr  = ptr;
+    atomic_store(&h->ptr, ptr);
     h->kind = kind;
     return (PyObject*)h;
 }
@@ -334,11 +346,12 @@ static int handle_ptr(Door* d, PyObject* o, Kind kind, void** ptr)
         PyErr_Format(PyExc_TypeError, "a %s handle of another Door", kind_names[kind]);
         return -1;
     }
-    if (!h->ptr) {
+    void* live = atomic_load(&h->ptr);
+    if (!live) {
         PyErr_Format(PyExc_ValueError, "the %s handle is freed", kind_names[kind]);
         return -1;
     }
-    *ptr = h->ptr;
+    *ptr = live;
     return 0;
 }
 
@@ -416,13 +429,21 @@ static PyObject* handle_free(PyObject* self, PyObject* args, Kind kind)
         PyErr_SetString(PyExc_ValueError, "the plan serves a launch recipe; free the recipe first");
         return NULL;
     }
-    if (door_check(d, handle_release(d, kind, ptr)) < 0) {
-        atomic_store(&((Handle*)o)->recipes, 0); /* the release was refused: the handle lives on */
+    Handle* h = (Handle*)o;
+    /* the one exchange that takes the pointer away: of two threads that free the handle, one gets
+     * it */
+    ptr = atomic_exchange(&h->ptr, NULL);
+    if (!ptr) {
+        PyErr_Format(PyExc_ValueError, "the %s handle is freed", kind_names[kind]);
         return NULL;
     }
-    Handle* h = (Handle*)o;
-    h->ptr    = NULL;
-    h->node   = NULL;
+    if (door_check(d, handle_release(d, kind, ptr)) < 0) {
+        /* the release was refused: the handle lives on */
+        atomic_store(&h->ptr, ptr);
+        atomic_store(&h->recipes, 0);
+        return NULL;
+    }
+    atomic_store(&h->node, NULL);
     /* the nodes that outlive this handle (another graph holds them) are shown by the next graph
      * that records them, or by none */
     while (h->n_owned)
@@ -1333,7 +1354,8 @@ done:
     return res;
 }
 
-/* run(runner): runs to done or max_steps; the report as a dict of eg_run_report's fields. */
+/* run(runner): runs to done or max_steps; the report as a dict of eg_run_report's fields;
+ * launches_by_k is the list of its EG_K_BINS counts. */
 static PyObject* m_run(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
@@ -1345,11 +1367,23 @@ static PyObject* m_run(PyObject* self, PyObject* args)
         return NULL;
     if (door_check(d, d->fn.eg_run(d->ctx, runner, &r)) < 0)
         return NULL;
-    return Py_BuildValue("{s:I,s:i,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:d,s:d}", "flags", r.flags, "mode",
-        r.mode, "n", (long long)r.n, "finished", (long long)r.finished, "launches",
+    /* the launches by steps per launch, as the door counts them: bin i holds 2^i <= k < 2^(i+1) */
+    PyObject* by_k = PyList_New(EG_K_BINS);
+    if (!by_k)
+        return NULL;
+    for (int i = 0; i < EG_K_BINS; i++) {
+        /* PyList_SetItem steals the count, also when it refuses */
+        PyObject* count = PyLong_FromLongLong((long long)r.launches_by_k[i]);
+        if (!count || PyList_SetItem(by_k, i, count) < 0) {
+            Py_DECREF(by_k);
+            return NULL;
+        }
+    }
+    return Py_BuildValue("{s:I,s:i,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:d,s:d,s:N}", "flags", r.flags,
+        "mode", r.mode, "n", (long long)r.n, "finished", (long long)r.finished, "launches",
         (long long)r.launches, "steps", (long long)r.steps, "compactions", (long long)r.compactions,
         "reorders", (long long)r.reorders, "mapped", (long long)r.mapped, "build_s", r.build_s,
-        "slot_fill", r.slot_fill);
+        "slot_fill", r.slot_fill, "launches_by_k", by_k);
 }
 
 /* run_events(runner, t_stop=None, status=None): the last refine run's per-sample results. */
@@ -2755,7 +2789,7 @@ static PyObject* m_host_node(PyObject* self, PyObject* args, PyObject* kw)
     Py_XINCREF(node->vjp);
     PyObject* handle = handle_make(d, KIND_HOST_NODE, made);
     if (handle) {
-        ((Handle*)handle)->node = node;
+        atomic_store(&((Handle*)handle)->node, node);
         if (handle_owns((Handle*)handle, node) < 0)
             Py_CLEAR(handle);
     }
@@ -2789,7 +2823,7 @@ static PyObject* m_host_call(PyObject* self, PyObject* args)
             d->fn.eg_host_call(
                 d->ctx, node, (int32_t)n_planes, (eg_plane* const*)planes, (const uint32_t*)access))
         == 0) {
-        if (d->recording && recorded_add(d, ((Handle*)onode)->node) < 0)
+        if (d->recording && recorded_add(d, atomic_load(&((Handle*)onode)->node)) < 0)
             goto done;
         Py_INCREF(Py_None);
         res = Py_None;
@@ -3734,7 +3768,9 @@ static PyObject* m_launch_recipe(PyObject* self, PyObject* args, PyObject* kw)
     Recipe* r = recipe_parse(d, (Handle*)oplan, operands, results, zero, aliases);
     if (!r)
         return NULL;
-    r->plan_ptr    = plan;
+    /* the recipe holds the plan's count now, so the plan is not freed: the pointer is read after
+     * the take */
+    r->plan_ptr    = atomic_load(&((Handle*)oplan)->ptr);
     r->device_type = info.device_type != 0 ? info.device_type : kDLCPU;
     if (!recipe_register(r, key_object != Py_None ? &key : NULL)) {
         recipe_destroy(r);
@@ -3874,7 +3910,7 @@ static PyObject* Handle_kind(PyObject* self, void* closure)
 static PyObject* Handle_live(PyObject* self, void* closure)
 {
     (void)closure;
-    return PyBool_FromLong(((Handle*)self)->ptr != NULL);
+    return PyBool_FromLong(atomic_load(&((Handle*)self)->ptr) != NULL);
 }
 
 static PyGetSetDef handle_getset[] = {

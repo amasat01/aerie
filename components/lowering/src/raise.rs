@@ -140,8 +140,9 @@ fn library_arguments<B: Backend>(
     Ok(arguments)
 }
 
-/// The answer: per kernel, in the order asked, its name, its IR document and its plane report.
-fn answer(documents: &[Document]) -> String {
+/// The answer: per kernel, in the order asked, its name, its IR document and its plane report, and the project files the
+/// translation unit read.
+fn answer(documents: &[Document], project: &[PathBuf]) -> String {
     let kernels = documents
         .iter()
         .map(|document| {
@@ -152,11 +153,19 @@ fn answer(documents: &[Document]) -> String {
             ])
         })
         .collect();
-    wire::render(&wire::obj(vec![("kernels", J::Arr(kernels))]))
+    let files = project
+        .iter()
+        .map(|file| wire::s(&file.display().to_string()))
+        .collect();
+    wire::render(&wire::obj(vec![
+        ("kernels", J::Arr(kernels)),
+        ("project", J::Arr(files)),
+    ]))
 }
 
 /// Raises the kernels `request` names (JSON, see the members of [`AUTHOR_MEMBERS`]; `out` is required and is where the raise works
-/// and where the embedded trees are written) and answers `{"kernels": [{"name", "ir", "planes"}, ...]}`.
+/// and where the embedded trees are written) and answers `{"kernels": [{"name", "ir", "planes"}, ...], "project": [files]}`:
+/// `project` lists the files under the roots and the include folders that the translation unit read, absolute and sorted.
 ///
 /// # Errors
 /// Refuses a request that is not JSON, names a member outside the author's, or names what the library supplies (also through a
@@ -185,7 +194,7 @@ pub fn raise<B: Backend>(backend: &B, request: &str) -> Result<String, toolkit::
     let raised = read_request(&arguments)
         .and_then(|request| run(&request))
         .map_err(failed)?;
-    Ok(answer(&raised.documents))
+    Ok(answer(&raised.documents, &raised.project_files))
 }
 
 #[cfg(test)]
@@ -193,6 +202,22 @@ mod tests {
     //! The refusals that need no compiler.
     use super::*;
     use crate::testing::TestHost;
+
+    /// Oracle: the member order and quoting of the reply as the contract states them.
+    #[test]
+    fn the_answer_lists_the_project_files_after_the_kernels() {
+        let document = Document {
+            kernel: "a::k".into(),
+            ir: "ir".into(),
+            planes: "planes".into(),
+        };
+        let files = [PathBuf::from("/p/a.h"), PathBuf::from("/p/b.h")];
+        let text = answer(&[document], &files);
+        assert!(
+            text.ends_with(r#""project":["/p/a.h","/p/b.h"]}"#),
+            "{text}"
+        );
+    }
 
     /// Oracle: the test backend states no host compiler, so the refusal comes before the request is read.
     #[test]

@@ -130,6 +130,44 @@ static void check_runtime(rx_ctx* ctx, ob_backend* lib, const char* name, int de
     verdict(ctx, info.device_type == (device ? 2 : 1), "the runtime door states the DLPack device type of the library's target");
 }
 
+/* A caller built for another door major (the next one, or the unset 0) is refused BAD_REQUEST by the library itself, and the
+   context it leaves holds the reason: the text names the field and the door this library speaks. */
+static void check_runtime_door_version(ob_backend* lib)
+{
+    typedef eg_status (*ctx_new)(const struct eg_ctx_settings*, eg_ctx**);
+    typedef eg_status (*ctx_error)(eg_ctx*, char*, size_t, size_t*);
+    typedef eg_status (*ctx_free)(eg_ctx*);
+    ctx_new make = (ctx_new)ob_runtime_symbol(lib, "eg_ctx_new");
+    ctx_error error_of = (ctx_error)ob_runtime_symbol(lib, "eg_error");
+    ctx_free release = (ctx_free)ob_runtime_symbol(lib, "eg_ctx_free");
+    const char* check = "the runtime door refuses a caller of another door major by name";
+    if (!make || !error_of || !release) {
+        fail(check, "the library exports no context entry");
+        return;
+    }
+    const uint32_t majors[] = { EG_DOOR_VERSION_MAJOR + 1u, 0u };
+    char text[256], why[512];
+    for (size_t i = 0; i < sizeof majors / sizeof *majors; i++) {
+        struct eg_ctx_settings settings;
+        memset(&settings, 0, sizeof settings);
+        settings.struct_size = sizeof settings;
+        settings.abi_major = majors[i];
+        eg_ctx* made = NULL;
+        size_t len = 0;
+        memset(text, 0, sizeof text);
+        eg_status status = make(&settings, &made);
+        int named = made && error_of(made, text, sizeof text, &len) == EG_OK && strstr(text, "abi_major") && strstr(text, "eagle-door/");
+        if (made)
+            release(made);
+        if (status != EG_BAD_REQUEST || !named) {
+            snprintf(why, sizeof why, "abi_major %u: status %d, text \"%s\"", (unsigned)majors[i], (int)status, text);
+            fail(check, why);
+            return;
+        }
+    }
+    pass(check);
+}
+
 int main(int argc, char** argv)
 {
     if (argc != 7) {
@@ -170,8 +208,10 @@ int main(int argc, char** argv)
     check_targets(ctx, lib, name, own);
     check_cards(ctx, lib);
     check_machine(ctx, lib, own);
-    if (argv[3][0] == '1')
+    if (argv[3][0] == '1') {
         check_runtime(ctx, lib, name, argv[4][0] == '1');
+        check_runtime_door_version(lib);
+    }
     ob_close(ctx, lib);
     rx_ctx_free(ctx);
     return failures ? 1 : 0;

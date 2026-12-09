@@ -528,6 +528,8 @@ def check_segmented(door, done, raises):
         assert report["steps"] == want and report["finished"] == samples and report["mode"] == 0
         assert report["flags"] == o.EG_REPORT_DONE | o.EG_REPORT_EXACT_STEPS
         assert report["mapped"] == want * samples
+        # the launches by steps per launch: one count per power-of-two bin, summing to the launches
+        assert len(report["launches_by_k"]) == 32 and sum(report["launches_by_k"]) == want, report
         fused_report = door.run(door.runner_new([fus.plan], 1000))
         # the fused unit is a different computation of k: the one rule is |k_fused - k_group| <=
         # n * eps * M. In the fixture (door test folder, fixture_unit.c) every launch adds one step

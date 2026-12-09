@@ -12,6 +12,8 @@
 # and the raptor sibling's cpu facts and host door rows (RAPTOR);
 # no prebuilt door library is an input. The cuda library also embeds the door's device group when the machine has a CUDA toolkit (nvcc: HAWK_NVCC or PATH; see the header of
 # backends/cuda/build.rs); without one it is built without the door, and the exports leg prints which mode it checked.
+# AERIE_SANITIZE=thread builds the binding and the cpu library's C and C++ objects with ThreadSanitizer (the binding and wheels legs, run
+# by a ThreadSanitizer interpreter: hawk's tests/sanitize/tsan_ft.sh); the Rust code stays uninstrumented, and no other value is accepted.
 # Each leg prints what it examined and is RED when it examined nothing. The exit status is non-zero when any leg is red.
 cd "$(dirname "$0")/.." || exit 2
 . ./ci/backends.sh

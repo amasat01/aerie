@@ -874,6 +874,8 @@ fn canonical(ctx: *mut Ctx, member: &Member) -> Result<(u32, String), Refusal> {
             .iter()
             .filter_map(|slot| Some((slot.name.clone(), slot.winner_of.clone()?)))
             .collect(),
+        // the companion planes are made by the wing, which states each with the sum it belongs to
+        companions: vec![],
     };
     let force = member.force.map(|a| a.name());
     // SAFETY: `ctx` is the live context the caller holds; nothing else reads it during the call.

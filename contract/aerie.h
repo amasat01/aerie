@@ -192,9 +192,13 @@ int ob_merge(rx_ctx* ctx, ob_backend* lib, const char* answers, size_t n_answers
    --cxx in a response file), the trace headers, the IR folder or a link argument is refused by
    name, and so is a library whose facts state no host C++ compiler. The answer is {"kernels":
    [{"name", "ir": <the canonical dump text of the kernel's IR>, "planes": <its plane report>},
-   ...]} in the order the kernels were asked for; a kernel the raise refuses (an unbounded loop on a
-   traced value, a name that is not defined) refuses the call, naming the step and the source line.
-   A refusal carries a code as ob_machine's do. */
+   ...], "project": [<the files under the roots and the include folders that the translation unit
+   read, absolute and sorted>]}, the kernels in the order they were asked for (the library's own
+   headers and the compiler's are not in "project": it is what a build watches to know the raised
+   kernels are current). The library's headers come before the request's include folders, so a
+   folder of the request that holds a copy of them is not searched for them. A kernel the raise
+   refuses (an unbounded loop on a traced value, a name that is not defined) refuses the call,
+   naming the step and the source line. A refusal carries a code as ob_machine's do. */
 int ob_raise(rx_ctx* ctx, ob_backend* lib, const char* request, size_t n_request, char* buf,
     size_t cap, size_t* len);
 

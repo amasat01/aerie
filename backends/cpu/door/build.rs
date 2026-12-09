@@ -6,6 +6,10 @@
 //! `plugin/`), `AERIE_AETHER_SRC` (the aether source root, whose headers the door includes), `CXX` (a C++23
 //! compiler) and the raptor sibling (`RAPTOR`, default the sibling folder), which holds the cpu wing's facts header and the door's
 //! row header for a host-only door.
+//!
+//! `AERIE_SANITIZE=thread` builds the door's objects with ThreadSanitizer (`-fsanitize=thread`, with debug info so that a report
+//! names file and line): the race gate of hawk loads the library into a ThreadSanitizer interpreter. The Rust code of the library
+//! stays uninstrumented. Any other value is refused.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,6 +17,16 @@ use std::process::Command;
 fn input(name: &str, holds: &str) -> String {
     println!("cargo:rerun-if-env-changed={name}");
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: it names {holds}"))
+}
+
+/// The compiler flags `AERIE_SANITIZE` asks for: none when it is unset, the ThreadSanitizer flags for `thread`.
+fn sanitizer_flags() -> Vec<String> {
+    println!("cargo:rerun-if-env-changed=AERIE_SANITIZE");
+    match std::env::var("AERIE_SANITIZE").as_deref() {
+        Err(_) | Ok("") => Vec::new(),
+        Ok("thread") => vec!["-fsanitize=thread".to_string(), "-g".to_string()],
+        Ok(other) => panic!("AERIE_SANITIZE is {other}: the one sanitizer built in is `thread`"),
+    }
 }
 
 /// The path `path`, or a refusal naming the missing entry and the variable that locates it.
@@ -135,6 +149,7 @@ fn main() {
     ]
     .iter()
     .map(ToString::to_string)
+    .chain(sanitizer_flags())
     .chain([
         "-include".to_string(),
         facts.display().to_string(),
@@ -177,6 +192,11 @@ fn main() {
     }
     if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos") {
         println!("cargo:rustc-link-arg-cdylib=-lc++");
+        // the instrumented objects call the sanitizer's runtime, which the interpreter that loads the library carries: the link leaves
+        // those calls to the load (rustc links without the compiler's default libraries, so the driver would not add the runtime)
+        if !sanitizer_flags().is_empty() {
+            println!("cargo:rustc-link-arg-cdylib=-Wl,-undefined,dynamic_lookup");
+        }
         return;
     }
     // The objects need the C++ runtime of the compiler that made them, which may be newer than the
