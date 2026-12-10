@@ -328,6 +328,10 @@ fn link(inputs: &Inputs, objects: &[PathBuf]) {
     // the Rust link names only the shared half of that runtime: the archive of the compiler that made the objects is linked too.
     let support = compiler_runtime(&inputs.cxx, "libgcc.a");
     println!("cargo::rustc-link-arg-cdylib={}", support.display());
+    // These archives follow the C library on the Rust link line, and an archive is searched once, where it stands: a call of
+    // theirs into the part of the C library that is linked statically into every object (`atexit` on aarch64) would stay
+    // unresolved until the library is opened. The C library is named again after them.
+    println!("cargo::rustc-link-arg-cdylib=-lc");
 }
 
 fn main() {
