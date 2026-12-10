@@ -920,7 +920,7 @@ if lib_path:
             "cpu": os.path.join(dist, "aerie_cpu"),
             "cuda": os.path.join(dist, "aerie_cuda"),
         }
-        test_end_to_end.run(done, o, raises, folders, header_abi(), make_nodes)
+        test_end_to_end.run(done, not_run, o, raises, folders, header_abi(), make_nodes)
     assert c.backend_close(lib) is None
     done.append("backend_close")
 # ---- the fold threshold: the rule is the library's ----

@@ -30,6 +30,11 @@ REQUEST = {
 }
 
 
+# The one backend a platform has no wheel for: the cuda wheel is built with a CUDA toolkit, on
+# Linux only (ci/wheels.py). Its folder may be absent there and nowhere else; cpu is never optional.
+NO_WHEEL = {"darwin": {"cuda"}}
+
+
 def library_of(folder):
     """Return the manifest of an AERIE folder and the path of the library it holds."""
     with open(os.path.join(folder, "aerie.json")) as manifest_file:
@@ -178,8 +183,13 @@ def raise_through_the_binding(o, c, lib, root, done, raises):
     done.append("end to end: raise refuses a request that names a compiler, by name")
 
 
-def run(done, o, raises, folders, header_abi, make_nodes):
-    """Check the cpu folder end to end and the cuda folder's refusals; folders maps name to path."""
+def run(done, not_run, o, raises, folders, header_abi, make_nodes):
+    """Check the cpu folder end to end and the cuda folder's refusals; folders maps name to path.
+
+    A cuda folder that is absent where the platform has no cuda wheel (``NO_WHEEL``) makes the
+    cuda rows ones that do not apply: they are listed in ``not_run`` by name. Any other missing
+    folder fails.
+    """
     work = tempfile.mkdtemp(prefix="aerie_e2e_")
     root = os.path.join(work, "store")
     c = o.Ctx()
@@ -285,6 +295,15 @@ def run(done, o, raises, folders, header_abi, make_nodes):
     c.backend_close(lib)
     # the cuda folder: with no device tool, machine says why and build refuses by name;
     # with one, machine states the tool that was found
+    if not os.path.isdir(folders["cuda"]):
+        assert "cuda" in NO_WHEEL.get(sys.platform, ()), (
+            f"{folders['cuda']} is missing, and {sys.platform} has a cuda wheel"
+        )
+        not_run.append(
+            "end to end: the cuda rows (machine, build, lower) do not apply: no cuda wheel for "
+            + sys.platform
+        )
+        return
     _, cuda_path = library_of(folders["cuda"])
     cuda = c.backend_open(cuda_path)
     answered = json.loads(

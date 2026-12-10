@@ -1,0 +1,395 @@
+# Copyright 2026 Alessandro Masat
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build, repair and test every wheel a release ships, on the pull request to main and weekly. The artifact is named by git tree
+# hash, so publish.yml finds and uploads exactly what was tested here and never rebuilds.
+#
+# Unlike the branch CI (ci.yml, which follows .github/companions), a release builds from the sibling TAGS named in
+# ci/siblings.lock and from nothing else; `plan` stops by name on a tag that does not exist. The one exception is a manual run
+# (workflow_dispatch) on a branch other than main, which exists to try the whole build before a release: there the siblings are the
+# refs of .github/companions, as in ci.yml. A manual run never tags and never uploads: tag.yml starts only on a push to main, and
+# publish.yml uploads only on a tag `v*`, after it has matched every wheel's version to the tag.
+#
+# The set: raptor-backend (the binding, once per Python tag: abi3 for 3.12 and later, one wheel per free-threaded interpreter),
+# raptor-backend-cpu and raptor-backend-embedded-c on manylinux_2_28 x86-64, manylinux_2_28 arm64 and macOS arm64, and the cuda
+# wheel (one for both CUDA majors, built with the toolkit ci/cuda_redist.sh pins) on the two Linux platforms. `wheels.py verify` in `build` fails unless exactly that set
+# was built (ci/wheels.py holds the table). Linux wheels are built inside the manylinux_2_28 image and repaired with auditwheel
+# (glibc 2.28 is also hawk's floor); macOS wheels are built for macOS 14 and repaired with delocate.
+#
+# Each wheel is then INSTALLED, alone with its siblings, into a fresh environment, and the binding's own tests run against the
+# installed module and libraries (ci/installed_test.sh). hawk is not part of this release: its own release gate installs the
+# published backends.
+
+name: Release
+
+# Pull requests (and a manual run): main receives the tested tree, nothing re-runs there.
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "23 4 * * 1"   # weekly on main: every remembered pass runs again
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The version, the sibling tags of the lock file (refused by name when one does not exist) and the matrices that follow.
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      raptor: ${{ steps.plan.outputs.raptor }}
+      aether: ${{ steps.plan.outputs.aether }}
+      eagle: ${{ steps.plan.outputs.eagle }}
+      tests: ${{ steps.plan.outputs.tests }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: aerie
+          fetch-depth: 0
+      - uses: ./aerie/.github/actions/tag-version
+        with:
+          path: aerie
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - id: plan
+        working-directory: aerie
+        env:
+          TRY: ${{ github.event_name == 'workflow_dispatch' && github.ref_name != 'main' }}
+        run: |
+          set -euo pipefail
+          if [ "$TRY" = true ]; then
+            echo "manual run on ${GITHUB_REF_NAME}: siblings from .github/companions"
+            for name in raptor aether eagle; do echo "$name=$(awk -v r="$name" '$1 == r {print $2}' .github/companions)" >> "$GITHUB_OUTPUT"; done
+          else
+            sh ci/siblings.sh check
+            for name in raptor aether eagle; do echo "$name=$(sh ci/siblings.sh get $name)" >> "$GITHUB_OUTPUT"; done
+          fi
+          echo "version=$(sh ci/version.sh)" >> "$GITHUB_OUTPUT"
+          # One installed test per platform and Python: the floor, the newest regular interpreter and both free-threaded ones. Linux
+          # also installs the cuda wheel, which macOS has none of.
+          python - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+
+          base = "raptor-backend raptor-backend-cpu raptor-backend-embedded-c"
+          rows = []
+          for runner, arch, projects in (
+              ("ubuntu-24.04", "linux-x86_64", f"{base} raptor-backend-cuda"),
+              ("ubuntu-24.04-arm", "linux-aarch64", f"{base} raptor-backend-cuda"),
+              ("macos-15", "macos-arm64", base),
+          ):
+              rows += [
+                  {"runner": runner, "arch": arch, "python": py, "projects": projects}
+                  for py in ("3.12", "3.15", "3.14t", "3.15t")
+              ]
+          print("tests=" + json.dumps(rows))
+          PY
+
+  # One leg per platform. Linux builds inside the manylinux image with the workspace mounted; macOS builds on the runner itself.
+  wheels:
+    needs: plan
+    name: wheels (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: linux-x86_64, runner: ubuntu-24.04}
+          - {arch: linux-aarch64, runner: ubuntu-24.04-arm}
+          - {arch: macos-arm64, runner: macos-15}
+    env:
+      # the oldest macOS the wheels run on; the libraries are compiled for it and the wheel tag follows it (ci/wheels.py)
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: aerie
+          fetch-depth: 0
+      - uses: ./aerie/.github/actions/tag-version
+        with:
+          path: aerie
+      - uses: actions/checkout@v7
+        with: {repository: amasat01/raptor, ref: "${{ needs.plan.outputs.raptor }}", path: raptor}
+      - uses: actions/checkout@v7
+        with: {repository: amasat01/aether, ref: "${{ needs.plan.outputs.aether }}", path: aether}
+      - uses: actions/checkout@v7
+        with: {repository: amasat01/eagle, ref: "${{ needs.plan.outputs.eagle }}", path: eagle}
+
+      # The finished wheels are remembered under a digest of everything that goes into them: the four trees, the version, this
+      # workflow and the platform (with the manylinux image on Linux). A hit skips the build; the checks downstream run on what
+      # is restored.
+      - id: wk
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          args=(--tree aerie --skip docs/ --skip .github/ --skip CHANGELOG.md --skip README.md --tree raptor --tree aether --tree eagle
+                --tag aerie --file aerie/.github/workflows/release.yml --str "$ARCH $RUNNER_OS $RUNNER_ARCH")
+          if [ "$RUNNER_OS" = Linux ]; then
+            args+=(--str "manylinux_2_28 $(docker buildx imagetools inspect "quay.io/pypa/manylinux_2_28_$(uname -m)" --format '{{.Manifest.Digest}}' 2>/dev/null || true)")
+          fi
+          digest=$(aerie/.github/ci_digest.sh "${args[@]}") || exit 1
+          [ -n "$digest" ] || { echo "::error::empty digest"; exit 1; }
+          echo "key=wheels-v1-$ARCH-$digest" >> "$GITHUB_OUTPUT"
+      - id: cached
+        uses: actions/cache@v6
+        with:
+          path: |
+            out
+            fixtures
+          key: ${{ steps.wk.outputs.key }}
+
+      - name: Build and repair in the manylinux image
+        if: runner.os == 'Linux' && steps.cached.outputs.cache-hit != 'true'
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w/aerie \
+            -e AERIE_AETHER_SRC=/w/aether -e AERIE_EAGLE_SRC=/w/eagle \
+            "quay.io/pypa/manylinux_2_28_$(uname -m)" sh -c '
+              . ci/manylinux_toolchain.sh
+              sh ci/release_build.sh /w/out base /opt/python/cp312-cp312/bin/python /opt/python/cp314-cp314t/bin/python /opt/python/cp315-cp315t/bin/python'
+          mkdir -p fixtures
+          cp aerie/binding/build/lib* fixtures/
+
+      - name: Toolchain on macOS
+        if: runner.os == 'macOS' && steps.cached.outputs.cache-hit != 'true'
+        run: |
+          brew install llvm
+          echo "CXX=$(brew --prefix llvm)/bin/clang++" >> "$GITHUB_ENV"
+          echo "NM=$(brew --prefix llvm)/bin/llvm-nm" >> "$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - id: py312
+        if: runner.os == 'macOS' && steps.cached.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - id: py314t
+        if: runner.os == 'macOS' && steps.cached.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14t"
+      - id: py315t
+        if: runner.os == 'macOS' && steps.cached.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.15t"
+      - name: Build and repair on macOS
+        if: runner.os == 'macOS' && steps.cached.outputs.cache-hit != 'true'
+        env:
+          AERIE_AETHER_SRC: ${{ github.workspace }}/aether
+          AERIE_EAGLE_SRC: ${{ github.workspace }}/eagle
+          PY312: ${{ steps.py312.outputs.python-path }}
+          PY314T: ${{ steps.py314t.outputs.python-path }}
+          PY315T: ${{ steps.py315t.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          for py in "$PY312" "$PY314T" "$PY315T"; do "$py" -m pip install --quiet --prefer-binary "numpy>=2.2.5"; done
+          "$PY312" -m pip install --quiet delocate
+          export PATH="$(dirname "$PY312"):$PATH"
+          cd aerie
+          sh ci/release_build.sh "$GITHUB_WORKSPACE/out" base "$PY312" "$PY314T" "$PY315T"
+          mkdir -p "$GITHUB_WORKSPACE/fixtures"
+          cp binding/build/lib* "$GITHUB_WORKSPACE/fixtures/"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.arch }}
+          retention-days: 7
+          path: out/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fixtures-${{ matrix.arch }}
+          retention-days: 7
+          path: fixtures/
+
+  # The cuda wheel, on both Linux platforms: the library is built with the toolkit ci/cuda_redist.sh pins, inside the manylinux
+  # image like the rest. The library asks the process for the driver alone and
+  # opens cuBLAS and cuFFT at use, so building needs the toolkit and no GPU; the device rows are proven on a card before a release.
+  cuda:
+    needs: plan
+    name: cuda (${{ matrix.target.arch }})
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - {arch: linux-x86_64, runner: ubuntu-24.04, machine: x86_64}
+          - {arch: linux-aarch64, runner: ubuntu-24.04-arm, machine: aarch64}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: aerie
+          fetch-depth: 0
+      - uses: ./aerie/.github/actions/tag-version
+        with:
+          path: aerie
+      - uses: actions/checkout@v7
+        with: {repository: amasat01/raptor, ref: "${{ needs.plan.outputs.raptor }}", path: raptor}
+      - uses: actions/checkout@v7
+        with: {repository: amasat01/aether, ref: "${{ needs.plan.outputs.aether }}", path: aether}
+      - uses: actions/checkout@v7
+        with: {repository: amasat01/eagle, ref: "${{ needs.plan.outputs.eagle }}", path: eagle}
+
+      - id: key
+        env:
+          MACHINE: ${{ matrix.target.machine }}
+        run: echo "key=$(sh aerie/ci/cuda_redist.sh key "$MACHINE")" >> "$GITHUB_OUTPUT"
+      # the downloaded archives, keyed by their pinned sums; each is verified again before it is unpacked
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cuda-redist
+          key: cuda-redist-${{ steps.key.outputs.key }}
+
+      - id: wk
+        env:
+          ARCH: ${{ matrix.target.arch }}
+          TOOLKIT: ${{ steps.key.outputs.key }}
+        run: |
+          args=(--tree aerie --skip docs/ --skip .github/ --skip CHANGELOG.md --skip README.md --tree raptor --tree aether --tree eagle
+                --tag aerie --file aerie/.github/workflows/release.yml --str "$ARCH $TOOLKIT $RUNNER_OS $RUNNER_ARCH"
+                --str "manylinux_2_28 $(docker buildx imagetools inspect "quay.io/pypa/manylinux_2_28_$(uname -m)" --format '{{.Manifest.Digest}}' 2>/dev/null || true)")
+          digest=$(aerie/.github/ci_digest.sh "${args[@]}") || exit 1
+          [ -n "$digest" ] || { echo "::error::empty digest"; exit 1; }
+          echo "key=cuda-wheels-v1-$ARCH-$digest" >> "$GITHUB_OUTPUT"
+      - id: cached
+        uses: actions/cache@v6
+        with:
+          path: out
+          key: ${{ steps.wk.outputs.key }}
+
+      - name: Build and repair in the manylinux image
+        if: steps.cached.outputs.cache-hit != 'true'
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/cuda-redist:/cache" -w /w/aerie \
+            -e AERIE_AETHER_SRC=/w/aether -e AERIE_EAGLE_SRC=/w/eagle \
+            -e CUDA_CACHE=/cache \
+            "quay.io/pypa/manylinux_2_28_$(uname -m)" sh -c '
+              . ci/manylinux_toolchain.sh
+              sh ci/release_build.sh /w/out cuda /opt/python/cp312-cp312/bin/python'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cuda-${{ matrix.target.arch }}
+          retention-days: 7
+          path: out/
+
+  # Assembles what the legs built into the one artifact the tests and publish.yml use, and fails unless it is exactly the set.
+  build:
+    needs: [plan, wheels, cuda]
+    runs-on: ubuntu-24.04
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+      sums: ${{ steps.sums.outputs.sums }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: aerie
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --quiet "twine>=6"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "{wheels,cuda}-*"
+          merge-multiple: true
+          path: dist
+      - name: Exactly the release set, nothing else
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: python aerie/ci/wheels.py verify "$VERSION" dist
+      - run: python -m twine check --strict dist/*.whl
+      - id: sums
+        run: |
+          cd dist && sha256sum -- *.whl > SHA256SUMS
+          echo "sums=$(sha256sum SHA256SUMS | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - id: tree
+        run: echo "tree=$(git -C aerie rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ steps.tree.outputs.tree }}
+          retention-days: 90
+          path: dist/
+
+  # Each wheel installed alone in a fresh environment, the binding's own tests run against it. The sibling checkouts are the tests'
+  # inputs (the door header, the numerics headers); the host compiler is the one the cpu library calls at run time.
+  test-wheels:
+    needs: [plan, build]
+    name: test (${{ matrix.arch }}, ${{ matrix.python }}, ${{ matrix.projects }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.tests) }}
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: aerie
+          fetch-depth: 0
+      - uses: ./aerie/.github/actions/tag-version
+        with:
+          path: aerie
+      - uses: actions/checkout@v7
+        with: {repository: amasat01/raptor, ref: "${{ needs.plan.outputs.raptor }}", path: raptor}
+      - uses: actions/checkout@v7
+        with: {repository: amasat01/aether, ref: "${{ needs.plan.outputs.aether }}", path: aether}
+      - uses: actions/checkout@v7
+        with: {repository: amasat01/eagle, ref: "${{ needs.plan.outputs.eagle }}", path: eagle}
+      - id: memo
+        uses: ./aerie/.github/actions/memo
+        with:
+          name: release-test-wheels
+          args: >-
+            --tree aerie --skip docs/ --skip .github/ --skip CHANGELOG.md --skip README.md --tree raptor --tree aether --tree eagle
+            --tag aerie --file aerie/.github/workflows/release.yml
+          extra: ${{ toJSON(matrix) }} ${{ needs.build.outputs.sums }}
+      - uses: actions/download-artifact@v8
+        if: steps.memo.outputs.run == 'true'
+        with:
+          name: dist-${{ needs.build.outputs.tree }}
+          path: dist
+      - uses: actions/download-artifact@v8
+        if: steps.memo.outputs.run == 'true'
+        with:
+          name: fixtures-${{ matrix.arch }}
+          path: fixtures
+      - uses: actions/setup-python@v7
+        if: steps.memo.outputs.run == 'true'
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true  # 3.15 until its release is on the runner image
+      - name: Host compiler of the cpu library
+        if: steps.memo.outputs.run == 'true'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y g++-13
+            echo "CXX=g++-13" >> "$GITHUB_ENV"
+          else
+            brew install llvm
+            echo "CXX=$(brew --prefix llvm)/bin/clang++" >> "$GITHUB_ENV"
+          fi
+      - name: Install the wheels into a fresh environment and run the binding's tests
+        if: steps.memo.outputs.run == 'true'
+        env:
+          AERIE_AETHER_SRC: ${{ github.workspace }}/aether
+          AERIE_EAGLE_SRC: ${{ github.workspace }}/eagle
+          PROJECTS: ${{ matrix.projects }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          cd aerie
+          # shellcheck disable=SC2086
+          sh ci/installed_test.sh "$(command -v python)" ../dist ../fixtures "$VERSION" $PROJECTS
+      - if: success() && steps.memo.outputs.run == 'true'
+        uses: ./aerie/.github/actions/memo-save
+        with:
+          name: release-test-wheels
+          digest: ${{ steps.memo.outputs.digest }}

@@ -1,0 +1,92 @@
+# Copyright 2026 Alessandro Masat
+# SPDX-License-Identifier: Apache-2.0
+#
+# Publish raptor-backend, raptor-backend-cpu, raptor-backend-cuda and raptor-backend-embedded-c to PyPI through Trusted Publishers
+# (one pending publisher per project: this repository and its owner, workflow publish.yml, GitHub environment "pypi"). No
+# tokens, no secrets: the `publish` job authenticates with the environment's OIDC token (`permissions: id-token: write`).
+#
+# Nothing is built here. release.yml built, repaired and tested the wheels on the pull request and stored them under the git tree
+# hash; this workflow fetches that artifact for the tagged tree, verifies its checksums and that it is exactly the release set at the
+# tag's version, and uploads it: all four projects at one version from one tag. A tag `v*` publishes: pushed by hand, or
+# dispatched on the tag by tag.yml. A dispatch on a branch runs the same fetch and verification but never uploads (a dry run).
+
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch the artifact built for this tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci_fetch_artifact.sh dist "$(git rev-parse 'HEAD^{tree}')" dist
+      - name: Verify checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: tag == version guard (every wheel of the set, and nothing else)
+        if: github.ref_type == 'tag'
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          [ "${GITHUB_REF_NAME}" != "${want}" ] || { echo "::error::tag ${GITHUB_REF_NAME} does not start with 'v'"; exit 1; }
+          python3 ci/wheels.py verify "$want" dist
+          echo "OK: tag ${GITHUB_REF_NAME} == version ${want} of every wheel"
+      - run: rm dist/SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: raptor-backend-dist
+          retention-days: 7
+          path: dist/
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: fetch
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/raptor-backend/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: raptor-backend-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@v1.14.2
+        with:
+          packages-dir: dist/
+
+  github-release:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: raptor-backend-dist
+          path: dist
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*
+      - name: GitHub Release, notes from the merged pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].body' > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --title "aerie ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md --verify-tag

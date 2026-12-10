@@ -1,5 +1,7 @@
 line-length = 100
 target-version = "py312"
+# a shared tool kept byte-identical with its copies in the sibling repositories, which format it differently
+extend-exclude = ["tools/next_version.py"]
 
 [lint]
 select = ["F", "E", "D"]

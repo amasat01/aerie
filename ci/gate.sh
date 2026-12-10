@@ -190,7 +190,7 @@ leg_wheels() {
   # shellcheck disable=SC2086
   "$scratch/venv/bin/python" -m pip install --quiet --no-index --find-links "$wheels_dir" $names >"$out" 2>&1 \
     || { tail -3 "$out"; echo "RED: pip install of the wheels"; return 1; }
-  (cd "$scratch" && PYTHONPATH= "$scratch/venv/bin/python" -I "$OLDPWD/ci/wheels.py" check "$version") >"$out" 2>&1 \
+  (cd "$scratch" && PYTHONPATH= "$scratch/venv/bin/python" -I "$OLDPWD/ci/wheels.py" check "$version" $names) >"$out" 2>&1 \
     || { tail -3 "$out"; echo "RED: wheels check"; return 1; }
   echo "examined: $(cat "$out")"
   AERIE_TEST_DEV_NUMBER=$dev JOBS=$JOBS sh ci/dist.sh >"$out" 2>&1 || { tail -3 "$out"; echo "RED: ci/dist.sh for the newer version"; return 1; }
@@ -199,7 +199,7 @@ leg_wheels() {
   # shellcheck disable=SC2086
   "$scratch/venv/bin/python" -m pip install --quiet --upgrade --no-index --find-links "$next_dir" $names >"$out" 2>&1 \
     || { tail -3 "$out"; echo "RED: pip install of the newer wheels"; return 1; }
-  (cd "$scratch" && PYTHONPATH= "$scratch/venv/bin/python" -I "$OLDPWD/ci/wheels.py" check "$newer") >"$out" 2>&1 \
+  (cd "$scratch" && PYTHONPATH= "$scratch/venv/bin/python" -I "$OLDPWD/ci/wheels.py" check "$newer" $names) >"$out" 2>&1 \
     || { tail -3 "$out"; echo "RED: the newer wheels did not replace the older ones"; return 1; }
   echo "examined: $version replaced by $newer: $(cat "$out")"
   rm -rf "$scratch" dist/wheels_next
