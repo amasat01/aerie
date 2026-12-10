@@ -7,7 +7,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Numbers the scratch folders of this process.
+/// Numbers the scratch folders of this copy of the crate. Every backend library carries its own copy and several are loaded into
+/// one process, each counting from 0, so a scratch name also holds the address of this counter, which differs per copy.
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
 /// The file that marks a served folder as whole.
 const WHOLE: &str = ".whole";
@@ -38,8 +39,9 @@ impl HeaderTree {
         sha256::hex(&data)
     }
 
-    /// The folder of the tree under `root`, written on first use. Two processes serving the same tree at once both write a
-    /// private copy and one rename wins; the loser's copy is removed.
+    /// The folder of the tree under `root`, written on first use. Two askers serving the same tree at once (threads, processes,
+    /// or the copies of this crate in different libraries) both write a private copy and one rename wins; the loser removes its own
+    /// copy only and takes the folder the winner published.
     ///
     /// # Errors
     /// Refuses with a [`Refusal`](crate::refusal::Refusal) that names what is wrong with the request or the tool.
@@ -51,8 +53,9 @@ impl HeaderTree {
         let parent = root.join("headers");
         fs::create_dir_all(&parent).map_err(|e| Refusal::io("cannot create", &parent, &e))?;
         let scratch = parent.join(format!(
-            ".tmp.{}.{}",
+            ".tmp.{}.{:x}.{}",
             std::process::id(),
+            std::ptr::addr_of!(SCRATCH) as usize,
             SCRATCH.fetch_add(1, Ordering::Relaxed)
         ));
         let written = self.write(&scratch).and_then(|()| {
@@ -120,6 +123,33 @@ mod tests {
             b"#define B 2\n"
         );
         assert_eq!(TREE.serve(&r).unwrap(), folder);
+    }
+
+    #[test]
+    fn many_threads_serving_one_tree_at_once_all_get_the_whole_folder() {
+        // Threads of one copy of the crate exercise the per-call counter and the lost rename; the per-copy part of the name
+        // needs several libraries and cannot be run inside one crate.
+        let r = root("threads");
+        let folders: Vec<PathBuf> = std::thread::scope(|scope| {
+            let running: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| TREE.serve(&r).unwrap()))
+                .collect();
+            running.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for folder in &folders {
+            assert_eq!(folder, &folders[0]);
+            assert_eq!(
+                fs::read(folder.join("aether/a.h")).unwrap(),
+                b"#define A 1\n"
+            );
+            assert!(folder.join(WHOLE).is_file());
+        }
+        let left: Vec<_> = fs::read_dir(r.join("headers"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+            .collect();
+        assert!(left.is_empty(), "scratch folders left behind: {left:?}");
     }
 
     #[test]
