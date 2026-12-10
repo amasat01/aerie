@@ -305,6 +305,16 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: python aerie/ci/wheels.py verify "$VERSION" dist
       - run: python -m twine check --strict dist/*.whl
+      # The loader's fixture libraries, one bundle per platform, for hawk's release gate (which tests hawk against the published
+      # backends and needs them). They are not wheels, so they get an artifact of their own, named by the same tree hash.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: fixtures-*
+          path: fixtures
+      - name: Fixture bundles
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: sh aerie/ci/fixture_bundle.sh "$VERSION" fixtures bundles
       - id: sums
         run: |
           cd dist && sha256sum -- *.whl > SHA256SUMS
@@ -316,6 +326,11 @@ jobs:
           name: dist-${{ steps.tree.outputs.tree }}
           retention-days: 90
           path: dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aerie-fixtures-${{ steps.tree.outputs.tree }}
+          retention-days: 90
+          path: bundles/
 
   # Each wheel installed alone in a fresh environment, the binding's own tests run against it. The sibling checkouts are the tests'
   # inputs (the door header, the numerics headers); the host compiler is the one the cpu library calls at run time.

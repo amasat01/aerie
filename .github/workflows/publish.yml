@@ -8,7 +8,8 @@
 # Nothing is built here. release.yml built, repaired and tested the wheels on the pull request and stored them under the git tree
 # hash; this workflow fetches that artifact for the tagged tree, verifies its checksums and that it is exactly the release set at the
 # tag's version, and uploads it: all four projects at one version from one tag. A tag `v*` publishes: pushed by hand, or
-# dispatched on the tag by tag.yml. A dispatch on a branch runs the same fetch and verification but never uploads (a dry run).
+# dispatched on the tag by tag.yml. The fixture bundles of the release (hawk's release gate needs them) travel the same way but are
+# attached to the GitHub release only, never uploaded to PyPI. A dispatch on a branch runs the same fetch and verification but never uploads (a dry run).
 
 name: Publish
 
@@ -33,14 +34,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash tools/ci_fetch_artifact.sh dist "$(git rev-parse 'HEAD^{tree}')" dist
+      - name: Fetch the fixture bundles built for this tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci_fetch_artifact.sh aerie-fixtures "$(git rev-parse 'HEAD^{tree}')" fixtures
       - name: Verify checksums
-        run: cd dist && sha256sum -c SHA256SUMS
+        run: |
+          cd dist && sha256sum -c SHA256SUMS
+          cd ../fixtures && sha256sum -c aerie-fixtures-*-sums.txt
       - name: tag == version guard (every wheel of the set, and nothing else)
         if: github.ref_type == 'tag'
         run: |
           want="${GITHUB_REF_NAME#v}"
           [ "${GITHUB_REF_NAME}" != "${want}" ] || { echo "::error::tag ${GITHUB_REF_NAME} does not start with 'v'"; exit 1; }
           python3 ci/wheels.py verify "$want" dist
+          [ "$(ls fixtures/aerie-fixtures-"$want"-*.tar.gz | wc -l)" -eq 3 ] || { echo "::error::the fixture bundles are not the three of version ${want}"; exit 1; }
           echo "OK: tag ${GITHUB_REF_NAME} == version ${want} of every wheel"
       - run: rm dist/SHA256SUMS
       - uses: actions/upload-artifact@v7
@@ -48,6 +56,11 @@ jobs:
           name: raptor-backend-dist
           retention-days: 7
           path: dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: raptor-backend-fixtures
+          retention-days: 7
+          path: fixtures/
 
   publish:
     if: github.ref_type == 'tag'
@@ -80,13 +93,19 @@ jobs:
         with:
           name: raptor-backend-dist
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: raptor-backend-fixtures
+          path: fixtures
       - uses: actions/attest-build-provenance@v4
         with:
-          subject-path: dist/*
+          subject-path: |
+            dist/*
+            fixtures/*
       - name: GitHub Release, notes from the merged pull request
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].body' > notes.md
-          gh release create "$GITHUB_REF_NAME" dist/* --title "aerie ${GITHUB_REF_NAME#v}" \
+          gh release create "$GITHUB_REF_NAME" dist/* fixtures/* --title "aerie ${GITHUB_REF_NAME#v}" \
             --notes-file notes.md --verify-tag
