@@ -10,13 +10,22 @@
 # tag's version, and uploads it: all four projects at one version from one tag. A tag `v*` publishes: pushed by hand, or
 # dispatched on the tag by tag.yml. The fixture bundles of the release (hawk's release gate needs them) travel the same way but are
 # attached to the GitHub release only, never uploaded to PyPI. A dispatch on a branch runs the same fetch and verification but never uploads (a dry run).
+#
+# A dispatch on a branch with `prerelease` ticked also offers the fetched wheels and fixture bundles as a GitHub pre-release
+# named `try-<commit>`: a public place a machine without credentials can install the unpublished wheels from, to prove them on
+# hardware the hosted runners lack. It never reaches PyPI, and its page and tag can be deleted once the proof is done.
 
 name: Publish
 
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: "On a branch: offer the fetched wheels as a GitHub pre-release (never PyPI)"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -61,6 +70,30 @@ jobs:
           name: raptor-backend-fixtures
           retention-days: 7
           path: fixtures/
+
+  prerelease:
+    if: github.ref_type == 'branch' && inputs.prerelease
+    needs: fetch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: raptor-backend-dist
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: raptor-backend-fixtures
+          path: fixtures
+      - name: GitHub pre-release of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # `try-`, never `v`: a tag that starts with `v` is a release and would publish
+          gh release create "try-${GITHUB_SHA::8}" dist/* fixtures/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "Unpublished build of ${GITHUB_REF_NAME} at ${GITHUB_SHA::8}" \
+            --notes "Wheels and fixture bundles built and tested by the Release workflow for this commit. Not on PyPI."
 
   publish:
     if: github.ref_type == 'tag'
