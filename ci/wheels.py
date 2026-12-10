@@ -55,7 +55,7 @@ STAMP = (1980, 1, 1, 0, 0, 0)
 # What a release publishes: every project on each platform, the binding once per Python tag.
 # The abi3 wheel serves Python 3.12 and later; a free-threaded interpreter has no stable ABI and
 # gets a wheel of its own tag.
-PLATFORMS = ("manylinux_2_28_x86_64", "manylinux_2_28_aarch64", "macosx_11_0_arm64")
+PLATFORMS = ("manylinux_2_28_x86_64", "manylinux_2_28_aarch64", "macosx_14_0_arm64")
 FREE_THREADED = ("314", "315")
 # the backend built with a CUDA toolkit (ci/cuda_redist.sh): Linux only, one wheel
 CUDA = "cuda"

@@ -14,7 +14,7 @@
 # raptor-backend-cpu and raptor-backend-embedded-c on manylinux_2_28 x86-64, manylinux_2_28 arm64 and macOS arm64, and the cuda
 # wheel (one for both CUDA majors, built with the toolkit ci/cuda_redist.sh pins) on the two Linux platforms. `wheels.py verify` in `build` fails unless exactly that set
 # was built (ci/wheels.py holds the table). Linux wheels are built inside the manylinux_2_28 image and repaired with auditwheel
-# (glibc 2.28 is also hawk's floor); macOS wheels are built for macOS 11, the floor of the wheels of hawk, and repaired with delocate.
+# (glibc 2.28 is also hawk's floor); macOS wheels are built for macOS 14 and repaired with delocate.
 #
 # Each wheel is then INSTALLED, alone with its siblings, into a fresh environment, and the binding's own tests run against the
 # installed module and libraries (ci/installed_test.sh). hawk is not part of this release: its own release gate installs the
@@ -106,8 +106,10 @@ jobs:
           - {arch: linux-aarch64, runner: ubuntu-24.04-arm}
           - {arch: macos-arm64, runner: macos-15}
     env:
-      # the oldest macOS the wheels run on; the libraries are compiled for it and the wheel tag follows it (ci/wheels.py)
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # the oldest macOS the wheels run on; the libraries are compiled for it and the wheel tag follows it (ci/wheels.py).
+      # 14: the headers a backend compiles on the user's machine use the floating-point std::to_chars, which the system C++
+      # library has from macOS 13.3, and a wheel tag names whole releases only.
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@v7
         with:
