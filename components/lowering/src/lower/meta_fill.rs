@@ -195,20 +195,21 @@ fn is_written(role: Role, name: &str, finish_mask: Option<&str>) -> bool {
 /// The prefix of the name of the tangent of a plane.
 const TANGENT_PREFIX: &str = "dot_";
 
-/// The request's broadcast pattern, checked against the unit: each plane is one the unit binds (or the primal of a tangent plane it
-/// binds) and states one flag for each lane axis.
+/// The request's broadcast pattern, checked against the unit: each plane states one flag for each lane axis. A kernel cut into
+/// stages has units that read only some of its planes, so a plane a unit does not bind (nor the primal of a tangent plane it binds)
+/// is no fault of that unit; the plane must still be one the kernel's request declares as a plane.
 fn patterns<'a>(
     request: &'a KernelRequest,
     typed: &Walk,
 ) -> Result<&'a [(String, Vec<bool>)], Refusal> {
     let axes = request.lane_space.len().max(1);
     for (plane, flags) in &request.broadcast {
-        let tangent = format!("{TANGENT_PREFIX}{plane}");
+        let declared = request.planes.iter().any(|p| p == plane);
         let bound = typed
             .slots
             .iter()
-            .any(|s| s.name == *plane || s.name == tangent);
-        if !bound || flags.len() != axes {
+            .any(|s| s.name == *plane || s.name == format!("{TANGENT_PREFIX}{plane}"));
+        if !(bound || declared) || flags.len() != axes {
             return Err(bad(format!(
                 "request key broadcast: the plane {plane:?} is not a plane of the kernel, or its flags are not one per lane axis ({axes})"
             )));

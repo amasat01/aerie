@@ -1354,8 +1354,26 @@ done:
     return res;
 }
 
+/* The @p n counts as a list of Python ints; NULL with the exception set on failure. */
+static PyObject* counts_list(const int64_t* counts, int n)
+{
+    PyObject* list = PyList_New(n);
+    if (!list)
+        return NULL;
+    for (int i = 0; i < n; i++) {
+        /* PyList_SetItem steals the count, also when it refuses */
+        PyObject* count = PyLong_FromLongLong((long long)counts[i]);
+        if (!count || PyList_SetItem(list, i, count) < 0) {
+            Py_DECREF(list);
+            return NULL;
+        }
+    }
+    return list;
+}
+
 /* run(runner): runs to done or max_steps; the report as a dict of eg_run_report's fields;
- * launches_by_k is the list of its EG_K_BINS counts. */
+ * launches_by_k and dispatch_mix are the lists of its EG_K_BINS and EG_DISPATCH_MAX_BRANCHES
+ * counts. */
 static PyObject* m_run(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
@@ -1367,23 +1385,22 @@ static PyObject* m_run(PyObject* self, PyObject* args)
         return NULL;
     if (door_check(d, d->fn.eg_run(d->ctx, runner, &r)) < 0)
         return NULL;
-    /* the launches by steps per launch, as the door counts them: bin i holds 2^i <= k < 2^(i+1) */
-    PyObject* by_k = PyList_New(EG_K_BINS);
-    if (!by_k)
+    /* the launches by steps per launch and the live samples per branch at the last look, as the
+     * door counts them: bin i of the first holds 2^i <= k < 2^(i+1) */
+    PyObject* by_k = counts_list(r.launches_by_k, EG_K_BINS);
+    PyObject* mix  = counts_list(r.dispatch_mix, EG_DISPATCH_MAX_BRANCHES);
+    if (!by_k || !mix) {
+        Py_XDECREF(by_k);
+        Py_XDECREF(mix);
         return NULL;
-    for (int i = 0; i < EG_K_BINS; i++) {
-        /* PyList_SetItem steals the count, also when it refuses */
-        PyObject* count = PyLong_FromLongLong((long long)r.launches_by_k[i]);
-        if (!count || PyList_SetItem(by_k, i, count) < 0) {
-            Py_DECREF(by_k);
-            return NULL;
-        }
     }
-    return Py_BuildValue("{s:I,s:i,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:d,s:d,s:N}", "flags", r.flags,
-        "mode", r.mode, "n", (long long)r.n, "finished", (long long)r.finished, "launches",
-        (long long)r.launches, "steps", (long long)r.steps, "compactions", (long long)r.compactions,
-        "reorders", (long long)r.reorders, "mapped", (long long)r.mapped, "build_s", r.build_s,
-        "slot_fill", r.slot_fill, "launches_by_k", by_k);
+    return Py_BuildValue("{s:I,s:i,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:d,s:d,s:N,s:i,s:d,s:L,s:N}",
+        "flags", r.flags, "mode", r.mode, "n", (long long)r.n, "finished", (long long)r.finished,
+        "launches", (long long)r.launches, "steps", (long long)r.steps, "compactions",
+        (long long)r.compactions, "reorders", (long long)r.reorders, "mapped", (long long)r.mapped,
+        "build_s", r.build_s, "slot_fill", r.slot_fill, "launches_by_k", by_k, "dispatch_policy",
+        r.dispatch_policy, "dispatch_gain", r.dispatch_gain, "class_sorts",
+        (long long)r.class_sorts, "dispatch_mix", mix);
 }
 
 /* run_events(runner, t_stop=None, status=None): the last refine run's per-sample results. */
@@ -4323,6 +4340,8 @@ static PyMethodDef module_functions[] = { { "launch_target", m_launch_target, ME
     X(EG_REPORT_DONE)                                                                              \
     X(EG_REPORT_EXACT_STEPS)                                                                       \
     X(EG_REPORT_SLOT_FILL)                                                                         \
+    X(EG_REPORT_DISPATCH)                                                                          \
+    X(EG_DISPATCH_POLICY_SEGMENTED)                                                                \
     X(EG_CAP_HOST)                                                                                 \
     X(EG_CAP_DEVICE)                                                                               \
     X(EG_CAP_COND_IF_ELSE)                                                                         \
