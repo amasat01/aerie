@@ -25,6 +25,8 @@ pub(crate) struct StageRecord {
     pub(crate) cells_in: Vec<String>,
     /// The cells it stores.
     pub(crate) cells_out: Vec<String>,
+    /// Whether the stage runs once per run, over no samples: it has no lanes, active set, box or team.
+    pub(crate) once: bool,
     /// The team the stage runs on, when it runs on one.
     pub(crate) team: Option<TeamRecord>,
 }

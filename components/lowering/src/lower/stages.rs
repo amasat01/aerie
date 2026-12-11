@@ -175,6 +175,7 @@ fn whole_note(ctx: *mut Ctx, unit: &Pending) -> Result<Note, Refusal> {
             kernel: unit.member.name.clone(),
             cells_in: vec![],
             cells_out: vec![],
+            once: false,
             team: None,
         },
         cells: cell_records(
@@ -429,7 +430,7 @@ fn staged(
         };
         let mut sinks = stage.sinks.clone();
         let mut planes = team_planes(stage.team.as_ref(), request.scalar == Scalar::Banded);
-        if wide && stage.team.is_none() {
+        if wide && stage.team.is_none() && !stage.once {
             if let Some(placed) = place_sinks(ctx, request, card, &sinks, &taken)? {
                 // SAFETY: `ctx` is the live context the caller holds; it is only read here.
                 planes = planes_under(unsafe { &*ctx }, &placed)?;
@@ -462,15 +463,17 @@ fn staged(
             },
             segment: None,
             one_step: None,
-            active: unit.active.clone(),
-            lanes: unit.lanes.clone(),
-            boxable: unit.boxable && team.is_none(),
+            // a stage that runs once has no samples to range over
+            active: unit.active.clone().filter(|_| !stage.once),
+            lanes: unit.lanes.clone().filter(|_| !stage.once),
+            boxable: unit.boxable && team.is_none() && !stage.once,
             team: team.clone(),
             note: Some(Note {
                 stage: StageRecord {
                     kernel: name,
                     cells_in: stage.cells_in.clone(),
                     cells_out: stage.cells_out.clone(),
+                    once: stage.once,
                     team: team.as_ref().map(team_record),
                 },
                 cells: if first { cells.clone() } else { vec![] },

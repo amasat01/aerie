@@ -156,6 +156,7 @@ pub(super) fn expand(
                 kernel: member.name.clone(),
                 cells_in: vec![],
                 cells_out: vec![],
+                once: false,
                 team: None,
             },
             cells: vec![],

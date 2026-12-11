@@ -257,6 +257,7 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
             unit: reference,
             cells_in: vec!["c".into()],
             cells_out: vec!["d".into(), "e".into()],
+            once: false,
             team: Some(team),
         }],
         body,

@@ -788,6 +788,8 @@ record! {
         pub cells_in: Vec<String>,
         /// The cells it stores.
         pub cells_out: Vec<String>,
+        /// Whether it runs once per run, over no samples, after the cells it reads are folded.
+        pub once: bool,
         /// The team it runs on.
         pub team: Option<Team>,
     }

@@ -218,6 +218,7 @@ fn note(ctx: *mut Ctx, member: &Member, warp: &Warp) -> Result<Note, Refusal> {
             kernel: member.name.clone(),
             cells_in: vec![],
             cells_out: vec![],
+            once: false,
             team: Some(TeamRecord {
                 threads: warp.threads(),
                 lanes: warp.rows,

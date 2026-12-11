@@ -554,7 +554,7 @@ fn stages(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
         let members = [
             ("n_cells_in", s.cells_in.len().to_string()),
             ("n_cells_out", s.cells_out.len().to_string()),
-            ("reserved0", "0".into()),
+            ("once", flag(s.once).into()),
             ("unit", format!("&{unit_ref}")),
             ("cells_in", out.names(&format!("st{at}_in"), &s.cells_in)),
             ("cells_out", out.names(&format!("st{at}_out"), &s.cells_out)),

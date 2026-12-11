@@ -1100,6 +1100,7 @@ pub(super) fn stages(
             },
             cells_in: stage.cells_in.clone(),
             cells_out: stage.cells_out.clone(),
+            once: stage.once,
             team: stage
                 .team
                 .as_ref()
@@ -1227,6 +1228,7 @@ mod tests {
             kernel: kernel.into(),
             cells_in: vec![],
             cells_out: vec![],
+            once: false,
             team: Some(team(keys)),
         };
         let scratch = crate::lower::stage_block::PlaneRecord {

@@ -698,6 +698,9 @@ fn write_target(
     if let Some(lanes) = &pending.lanes {
         unit.form = Form::Fused(lanes.clone());
     }
+    if pending.note.as_ref().is_some_and(|note| note.stage.once) {
+        unit.form = Form::Once;
+    }
     if let Some(warp) = &pending.warp {
         warp.shape(&mut unit);
     }
