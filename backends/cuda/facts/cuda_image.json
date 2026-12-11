@@ -1,6 +1,6 @@
 {
   "text_compiler": "nvcc || Cuda compilation tools, release 12.6, V12.6.77 || 0",
-  "ptx_isa": {"12.6": 85, "12.9": 88},
+  "ptx_isa": {"12.6": 85, "12.7": 86, "12.8": 87, "12.9": 88, "13.0": 90, "13.1": 91, "13.2": 92, "13.3": 93, "13.4": 94, "13.5": 95},
   "opt_levels": ["O0", "O1", "O2", "O3"],
   "default_opt_level": "O3",
   "local_limit_B": 524288,

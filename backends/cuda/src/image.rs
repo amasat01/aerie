@@ -115,7 +115,21 @@ mod tests {
         let line =
             |release: &str| format!("Cuda compilation tools, release {release}, V{release}.77");
         let common = "-O3 -Xptxas -O3 -Wno-deprecated-gpu-targets";
-        for (release, name, isa) in [("12.6", "nvcc 12.6", 85), ("12.9", "nvcc 12.9", 88)] {
+        // the PTX version of each release, as the release table of the vendor's PTX reference states it
+        let rows = [
+            ("12.6", 85),
+            ("12.7", 86),
+            ("12.8", 87),
+            ("12.9", 88),
+            ("13.0", 90),
+            ("13.1", 91),
+            ("13.2", 92),
+            ("13.3", 93),
+            ("13.4", 94),
+            ("13.5", 95),
+        ];
+        for (release, isa) in rows {
+            let name = format!("nvcc {release}");
             for (arch, cc) in [("sm_61", "61"), ("sm_80", "80")] {
                 let flags = |format: Form| {
                     let got = command(&line(release), arch, format).unwrap();
@@ -137,14 +151,14 @@ mod tests {
     #[test]
     fn a_release_without_a_row_is_refused_by_name() {
         let why = command(
-            "Cuda compilation tools, release 13.0, V13.0.1",
+            "Cuda compilation tools, release 11.8, V11.8.89",
             "sm_61",
             Form::Ptx,
         )
         .unwrap_err();
         assert!(why.starts_with("facts"), "{why}");
         assert!(
-            why.contains("13.0") && why.contains("cuda_image.json"),
+            why.contains("11.8") && why.contains("cuda_image.json"),
             "{why}"
         );
     }

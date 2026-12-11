@@ -366,10 +366,10 @@ fn a_device_answer_states_the_compile_command_as_data() {
 
 #[test]
 fn an_unknown_release_is_refused_naming_the_release_and_the_file() {
-    let why = stated("cuda", &line("13.0"), "{}").unwrap_err();
+    let why = stated("cuda", &line("11.8"), "{}").unwrap_err();
     assert!(why.starts_with("facts"), "{why}");
     assert!(
-        why.contains("13.0") && why.contains("cuda_image.json"),
+        why.contains("11.8") && why.contains("cuda_image.json"),
         "{why}"
     );
 }
