@@ -10,12 +10,12 @@
 
 #include "aerie.h"
 
-/* The library, its table, and the bytes of its last render (the parts point into them). */
+/* The library and its table. Both are written once, by ob_open, before the handle is returned and
+   never again, so any number of threads may call through one handle: every answer and every
+   failure of a call goes to buffers and contexts the caller owns. */
 struct ob_backend {
     void* handle;
     const ob_table* table;
-    char* bytes;
-    char code[40];
 };
 
 /* Records "<stage>: <message>" as the last error of ctx and returns status. */
@@ -28,11 +28,18 @@ static int fail(rx_ctx* ctx, int status, const char* stage, const char* message)
     return status;
 }
 
-/* Copies a message the library keeps for its own context into the caller's context, tagged with
-   the stage; a status of OK with a message becomes a refusal. */
+/* Copies the message and the code the library keeps for its own context into the caller's context,
+   tagged with the stage; a status of OK with a message becomes a refusal. Both belong to the call
+   and go to the caller's context only: the handle keeps nothing, so calls on one handle from
+   several threads never see each other's refusals. The code is set after the text, which clears
+   it. */
 static int forward(rx_ctx* ctx, const ob_table* table, rx_ctx* inner, int status, const char* stage)
 {
-    return fail(ctx, status == RX_OK ? RX_REFUSED : status, stage, table->last_error(inner));
+    int refused = fail(ctx, status == RX_OK ? RX_REFUSED : status, stage, table->last_error(inner));
+    const char* code = table->last_code(inner);
+    if (code && *code)
+        rx_set_code(ctx, code, strlen(code));
+    return refused;
 }
 
 int ob_open(rx_ctx* ctx, const char* path, ob_backend** out)
@@ -169,62 +176,24 @@ static int prepare_unit(rx_ctx* ctx, const ob_table* table, rx_ctx* inner, const
     return status;
 }
 
-/* Asks the library for the unit's parts into a buffer of its own that grows only when the parts
-   are longer than it; on success *bytes holds them one after the other and lens their lengths. */
-static int render_parts(rx_ctx* ctx, const ob_table* table, rx_ctx* inner, rx_walk walk,
-    const char* contract, size_t n_contract, char** bytes, size_t lens[4])
-{
-    size_t cap = (size_t)1 << 20;
-    int status = RX_OK;
-    *bytes     = NULL;
-    while (status == RX_OK) {
-        char* grown = realloc(*bytes, cap);
-        if (!grown)
-            return fail(ctx, RX_REFUSED, "render", "out of memory");
-        *bytes = grown;
-        status = table->render(inner, walk, contract, n_contract, *bytes, cap, lens);
-        if (status != RX_TRUNC)
-            break;
-        cap    = lens[0] + lens[1] + lens[2] + lens[3] + 1;
-        status = RX_OK;
-    }
-    if (status != RX_OK)
-        status = forward(ctx, table, inner, status, "render");
-    return status;
-}
-
 int ob_render(rx_ctx* ctx, ob_backend* lib, const char* dump, size_t n_dump, const char* dialects,
     const char* declared, const char* force, const char* exempt, const int64_t* sinks,
-    size_t nsinks, const char* contract, size_t n_contract, ob_parts* out)
+    size_t nsinks, const char* contract, size_t n_contract, char* buf, size_t cap, size_t lens[4])
 {
     const ob_table* table = lib->table;
-    free(lib->bytes);
-    lib->bytes    = NULL;
-    rx_ctx* inner = table->ctx_new();
+    rx_ctx* inner         = table->ctx_new();
     if (!inner)
         return fail(ctx, RX_REFUSED, "load", "the library cannot create a context");
-    rx_walk walk   = 0;
-    size_t lens[4] = { 0, 0, 0, 0 };
-    int status     = prepare_unit(
+    rx_walk walk = 0;
+    int status   = prepare_unit(
         ctx, table, inner, dump, n_dump, dialects, declared, force, exempt, sinks, nsinks, &walk);
     if (status == RX_OK) {
-        status = render_parts(ctx, table, inner, walk, contract, n_contract, &lib->bytes, lens);
+        status = table->render(inner, walk, contract, n_contract, buf, cap, lens);
+        if (status != RX_OK && status != RX_TRUNC)
+            status = forward(ctx, table, inner, status, "render");
     }
     table->ctx_free(inner);
-    if (status != RX_OK) {
-        free(lib->bytes);
-        lib->bytes = NULL;
-        return status;
-    }
-    out->text      = lib->bytes;
-    out->text_len  = lens[0];
-    out->body      = out->text + lens[0];
-    out->body_len  = lens[1];
-    out->entry     = out->body + lens[1];
-    out->entry_len = lens[2];
-    out->meta      = out->entry + lens[2];
-    out->meta_len  = lens[3];
-    return RX_OK;
+    return status;
 }
 
 int ob_facts(rx_ctx* ctx, ob_backend* lib, const char* facts_dir, const char* target,
@@ -286,23 +255,14 @@ int ob_card(rx_ctx* ctx, ob_backend* lib, const char* facts_dir, const char* nam
     return status;
 }
 
-/* Records the failure of a tool-side entry: the stage, the library's message and its code. */
-static int forward_tool(rx_ctx* ctx, ob_backend* lib, rx_ctx* inner, int status, const char* stage)
-{
-    const char* code = lib->table->last_code(inner);
-    snprintf(lib->code, sizeof lib->code, "%s", code ? code : "");
-    return forward(ctx, lib->table, inner, status, stage);
-}
-
 int ob_machine(rx_ctx* ctx, ob_backend* lib, const char* ask, char* buf, size_t cap, size_t* len)
 {
     rx_ctx* inner = lib->table->ctx_new();
     if (!inner)
         return fail(ctx, RX_REFUSED, "machine", "the library cannot create a context");
-    lib->code[0] = '\0';
-    int status   = lib->table->machine(inner, ask, buf, cap, len);
+    int status = lib->table->machine(inner, ask, buf, cap, len);
     if (status != RX_OK && status != RX_TRUNC)
-        status = forward_tool(ctx, lib, inner, status, "machine");
+        status = forward(ctx, lib->table, inner, status, "machine");
     lib->table->ctx_free(inner);
     return status;
 }
@@ -313,10 +273,9 @@ int ob_build(rx_ctx* ctx, ob_backend* lib, const char* unit, size_t n_unit, cons
     rx_ctx* inner = lib->table->ctx_new();
     if (!inner)
         return fail(ctx, RX_REFUSED, "build", "the library cannot create a context");
-    lib->code[0] = '\0';
-    int status   = lib->table->build(inner, unit, n_unit, root, buf, cap, len);
+    int status = lib->table->build(inner, unit, n_unit, root, buf, cap, len);
     if (status != RX_OK && status != RX_TRUNC)
-        status = forward_tool(ctx, lib, inner, status, "build");
+        status = forward(ctx, lib->table, inner, status, "build");
     lib->table->ctx_free(inner);
     return status;
 }
@@ -327,10 +286,9 @@ int ob_link(rx_ctx* ctx, ob_backend* lib, const char* parts, size_t n_parts, con
     rx_ctx* inner = lib->table->ctx_new();
     if (!inner)
         return fail(ctx, RX_REFUSED, "link", "the library cannot create a context");
-    lib->code[0] = '\0';
-    int status   = lib->table->link(inner, parts, n_parts, set_text, name, root, buf, cap, len);
+    int status = lib->table->link(inner, parts, n_parts, set_text, name, root, buf, cap, len);
     if (status != RX_OK && status != RX_TRUNC)
-        status = forward_tool(ctx, lib, inner, status, "link");
+        status = forward(ctx, lib->table, inner, status, "link");
     lib->table->ctx_free(inner);
     return status;
 }
@@ -341,10 +299,9 @@ int ob_state(rx_ctx* ctx, ob_backend* lib, const char* op, const char* root, cha
     rx_ctx* inner = lib->table->ctx_new();
     if (!inner)
         return fail(ctx, RX_REFUSED, "state", "the library cannot create a context");
-    lib->code[0] = '\0';
-    int status   = lib->table->state(inner, op, root, buf, cap, len);
+    int status = lib->table->state(inner, op, root, buf, cap, len);
     if (status != RX_OK && status != RX_TRUNC)
-        status = forward_tool(ctx, lib, inner, status, "state");
+        status = forward(ctx, lib->table, inner, status, "state");
     lib->table->ctx_free(inner);
     return status;
 }
@@ -355,10 +312,9 @@ int ob_raise(rx_ctx* ctx, ob_backend* lib, const char* request, size_t n_request
     rx_ctx* inner = lib->table->ctx_new();
     if (!inner)
         return fail(ctx, RX_REFUSED, "raise", "the library cannot create a context");
-    lib->code[0] = '\0';
-    int status   = lib->table->raise(inner, request, n_request, buf, cap, len);
+    int status = lib->table->raise(inner, request, n_request, buf, cap, len);
     if (status != RX_OK && status != RX_TRUNC)
-        status = forward_tool(ctx, lib, inner, status, "raise");
+        status = forward(ctx, lib->table, inner, status, "raise");
     lib->table->ctx_free(inner);
     return status;
 }
@@ -453,11 +409,6 @@ int ob_serving(
     return manifest_status(ctx, omf_serving(roster, target, buf, cap, len), buf, *len);
 }
 
-const char* ob_last_code(ob_backend* lib)
-{
-    return lib->code;
-}
-
 void* ob_runtime_symbol(ob_backend* lib, const char* name)
 {
     if (strncmp(name, "eg_", 3) != 0)
@@ -468,7 +419,6 @@ void* ob_runtime_symbol(ob_backend* lib, const char* name)
 int ob_close(rx_ctx* ctx, ob_backend* lib)
 {
     (void)ctx;
-    free(lib->bytes);
     dlclose(lib->handle);
     free(lib);
     return RX_OK;

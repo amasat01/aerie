@@ -7,8 +7,8 @@
 //! its 32 bytes. The device image is named by its bytes symbol and its size symbol; its content is never part of the source.
 use super::unit_meta::{
     BranchCost, Derived, Dispatch, DispatchStrategy, Gemm, Group, LibraryMeta, StepsTable,
-    ThreadBox, UnitMeta, BRANCH_FLAGS, BRANCH_HAS_STORES, FINISH_FLAGS, GEMM_FLAGS, GEMM_PER_LANE,
-    LIBRARY_META_SYMBOL, SCHEMA_MAJOR, SLOT_FLAGS, UNIT_FLAGS,
+    ThreadBox, UnitMeta, BRANCH_FLAGS, BRANCH_HAS_STORES, BRANCH_UNPRICED, FINISH_FLAGS,
+    GEMM_FLAGS, GEMM_PER_LANE, LIBRARY_META_SYMBOL, SCHEMA_MAJOR, SLOT_FLAGS, UNIT_FLAGS,
 };
 use aether_writers::refuse::{fault, Refusal};
 use std::fmt::Write;
@@ -269,11 +269,13 @@ fn branch_costs(out: &mut Out, at: usize, costs: &[BranchCost]) -> Result<String
                 "the branch cost {j} of dispatch group {at}: a count is not a finite number"
             )));
         }
-        let word = if c.stores.is_some() {
-            BRANCH_HAS_STORES
-        } else {
-            0
-        };
+        let mut word = 0;
+        if c.stores.is_some() {
+            word |= BRANCH_HAS_STORES;
+        }
+        if c.unpriced {
+            word |= BRANCH_UNPRICED;
+        }
         // the vectorisation bits stay unstated: their verdict is another writer's, not the cost model's
         let mut members = vec![("flags", flags(word, &BRANCH_FLAGS))];
         members.extend(counts.map(|(member, n)| (member, format!("{n:?}"))));
@@ -930,5 +932,39 @@ mod tests {
             let why = check_dispatch(record).expect_err("an automatic record that disagrees");
             assert_eq!(why.kind, aether_writers::refuse::RefusalKind::Fault);
         }
+    }
+
+    #[test]
+    fn an_unpriced_branch_cost_states_its_bit_and_a_priced_one_does_not() {
+        let costs = [
+            BranchCost::default(),
+            BranchCost {
+                unpriced: true,
+                ..BranchCost::default()
+            },
+            BranchCost {
+                unpriced: true,
+                stores: Some(1.0),
+                ..BranchCost::default()
+            },
+        ];
+        let mut out = Out {
+            text: String::new(),
+            unit: "u".into(),
+        };
+        branch_costs(&mut out, 0, &costs).unwrap();
+        // oracle: the header's own names, one member list per record, the flags first
+        let flags_of = |j: usize| {
+            let record = out
+                .text
+                .lines()
+                .find(|l| l.contains(&format!("u_d0_cost{j} =")))
+                .unwrap();
+            let after = record.split("M(flags, ").nth(1).unwrap();
+            after.split("), M(arith32").next().unwrap().to_string()
+        };
+        assert_eq!(flags_of(0), "0u");
+        assert_eq!(flags_of(1), "EG_BRANCH_UNPRICED");
+        assert_eq!(flags_of(2), "EG_BRANCH_HAS_STORES | EG_BRANCH_UNPRICED");
     }
 }

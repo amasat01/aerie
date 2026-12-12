@@ -459,7 +459,7 @@ fn by_name(name: &str) -> m::UnitRef {
     }
 }
 
-/// The record of one branch's cost: the model's counts, its stores when it states them.
+/// The record of one branch's cost: the model's counts, its stores when it states them, and whether the model could price it.
 fn branch_cost(cost: &BranchCost) -> m::BranchCost {
     m::BranchCost {
         arith32: cost.arith32,
@@ -473,6 +473,7 @@ fn branch_cost(cost: &BranchCost) -> m::BranchCost {
         chain_special32: cost.chain_special32,
         chain_special64: cost.chain_special64,
         stores: cost.stores,
+        unpriced: !cost.priced,
     }
 }
 
@@ -1323,8 +1324,9 @@ mod tests {
     const TWO_GROUPS: &str = include_str!("../../tests/data/two_groups.dump");
     const TWO_GROUPS_ORDER: [usize; 10] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10];
 
-    /// Runs `check` on the context of the two-group kernel and its walk order; the context is freed after.
-    fn with_two_groups(check: impl FnOnce(&Ctx, &[u32])) {
+    /// Runs `check` on the context of the IR dump `text`, with the walk order `positions` (dump positions); the context is freed
+    /// after.
+    fn with_kernel(text: &str, positions: &[usize], check: impl FnOnce(&Ctx, &[u32])) {
         let c = rx_ctx_new();
         let mut roots = vec![0u32; 4096];
         let mut n = 0;
@@ -1332,19 +1334,24 @@ mod tests {
         let status = unsafe {
             rx_load(
                 c,
-                TWO_GROUPS.as_ptr().cast(),
-                TWO_GROUPS.len(),
+                text.as_ptr().cast(),
+                text.len(),
                 roots.as_mut_ptr(),
                 roots.len(),
                 &mut n,
             )
         };
         assert_eq!(status, RX_OK);
-        let order: Vec<u32> = TWO_GROUPS_ORDER.iter().map(|&p| roots[p]).collect();
+        let order: Vec<u32> = positions.iter().map(|&p| roots[p]).collect();
         // SAFETY: `c` is the live context; nothing else holds it.
         check(unsafe { &*c }, &order);
         // SAFETY: `c` is the live context made above and is not used after.
         unsafe { rx_ctx_free(c) };
+    }
+
+    /// Runs `check` on the context of the two-group kernel and its walk order; the context is freed after.
+    fn with_two_groups(check: impl FnOnce(&Ctx, &[u32])) {
+        with_kernel(TWO_GROUPS, &TWO_GROUPS_ORDER, check);
     }
 
     #[test]
@@ -1365,6 +1372,37 @@ mod tests {
             assert_eq!(counts(first), [(1.0, 0.0, 2.0, 0.0), (0.0, 1.0, 1.0, 1.0)]);
             assert_eq!(counts(second), [(0.0, 0.0, 1.0, 0.0), (0.0, 1.0, 1.0, 1.0)]);
             assert!(first.iter().chain(second).all(|b| b.stores.is_none()));
+        });
+    }
+
+    /// The kernel whose automatic group has a loop in its first branch, bounded by the plane `n` with no maximum, as an IR dump
+    /// (the group's other branch is the plane `x` alone), and its walk order as dump positions.
+    const OPEN_LOOP: &str = include_str!("../../tests/data/open_loop.dump");
+    const OPEN_LOOP_ORDER: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15];
+
+    #[test]
+    fn a_branch_holding_a_loop_with_no_maximum_states_itself_unpriced_and_its_sibling_does_not() {
+        let found = [("g".to_string(), Strategy::Auto)];
+        with_kernel(OPEN_LOOP, &OPEN_LOOP_ORDER, |ctx, order| {
+            let costs = group_costs(ctx, order, &found).unwrap();
+            let unpriced: Vec<bool> = costs[0].iter().map(|b| b.unpriced).collect();
+            assert_eq!(unpriced, [true, false]);
+        });
+    }
+
+    #[test]
+    fn the_same_loop_with_a_stated_maximum_leaves_both_branches_priced() {
+        // the recorded loop as hawk records `range(n, max=5)`: the word `max`, five trips
+        let stated = OPEN_LOOP
+            .replace("('dynamic', 'open')", "('dynamic', 'max')")
+            .replace("2147483647", "5")
+            .replace("2147483646", "5");
+        let found = [("g".to_string(), Strategy::Auto)];
+        with_kernel(&stated, &OPEN_LOOP_ORDER, |ctx, order| {
+            let costs = group_costs(ctx, order, &found).unwrap();
+            assert!(costs[0].iter().all(|b| !b.unpriced));
+            // the body is two 64-bit operations (a multiply and an add) a trip: priced at the five trips
+            assert_eq!(costs[0][0].arith64, 5.0 * 2.0);
         });
     }
 

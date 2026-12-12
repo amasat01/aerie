@@ -492,6 +492,7 @@ impl DeviceCard {
             block_run: self.block_run,
             tile_min: self.tile_min,
             tile_max: self.tile_max,
+            interchanges_loops: true,
             linalg_max_dim: self.linalg_max_dim,
             linalg_team_max_dim: self.linalg_team_max_dim,
             warp_entries: self

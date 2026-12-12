@@ -82,6 +82,9 @@ pub struct BuildNumbers {
     pub tile_min: i64,
     /// The largest tile of an interchanged loop, in samples.
     pub tile_max: i64,
+    /// Whether the target runs the loops of a kernel interchanged across lanes (the lane loop inside each trip); a target that
+    /// runs one sample at a time states false, and its wide values are never placed in scratch planes for the sake of the lanes.
+    pub interchanges_loops: bool,
     /// The widest matrix one thread holds.
     pub linalg_max_dim: i64,
     /// The largest extent a team of threads works on.

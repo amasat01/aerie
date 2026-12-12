@@ -455,34 +455,33 @@ fn derived_units(
     docs: &CardSet,
     primal: &[UnitAnswer],
 ) -> Result<Vec<UnitAnswer>, Refusal> {
-    let single = |units: &[UnitAnswer], name: &str| match units {
-        [_] => Ok(()),
-        _ => Err(not_written(format!(
-            "derived kernel {name}: a set over a kernel that lowers to {} units",
-            units.len()
-        ))),
-    };
-    single(primal, &request.name)?;
+    let planned_primal = segment::planned(primal, &request.name)?;
     let mut all: Vec<UnitAnswer> = vec![];
     let mut twin_at: Option<usize> = None;
     for kernel in &request.derived {
         let sub = kernel.request.clone();
         let mut units = kernel_units(ctx, &sub, cards, docs, false)?;
-        if !is_cut(&units, kernel.role) {
-            single(&units, kernel.name())?;
+        if (primal.len() > 1 || units.len() > 1) && kernel.role != unit_meta::DerivedRole::StepVjp {
+            return Err(not_written(format!(
+                "derived kernel {}: the role {:?} over a kernel that lowers to several units; only a step vjp is written",
+                kernel.name(),
+                kernel.role
+            )));
         }
         let at = primal.len() + all.len();
         let twin = twin_at.map(|i| &all[i - primal.len()].meta);
         let context = derived::Context {
-            primal: &primal[0].meta,
+            primal: &planned_primal,
             of_unit: 0,
             twin,
         };
-        units[0].meta.derived = Some(derived::resolve(
-            &kernel.stated(),
-            &units[0].meta,
-            &context,
-        )?);
+        // a reverse cut into stages is stated against its lister, any other kernel against the unit its plan runs
+        let own = match is_cut(&units, kernel.role) {
+            true => std::borrow::Cow::Borrowed(&units[0].meta),
+            false => segment::planned(&units, kernel.name())?,
+        };
+        let resolved = derived::resolve(&kernel.stated(), &own, &context)?;
+        units[0].meta.derived = Some(resolved);
         if matches!(
             kernel.role,
             unit_meta::DerivedRole::Tape | unit_meta::DerivedRole::TapeFused

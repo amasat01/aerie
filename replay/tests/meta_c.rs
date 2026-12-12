@@ -214,7 +214,10 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
                         stores: Some(2.0),
                         ..BranchCost::default()
                     },
-                    BranchCost::default(),
+                    BranchCost {
+                        unpriced: true,
+                        ..BranchCost::default()
+                    },
                 ],
                 ..Dispatch::default()
             },
@@ -561,7 +564,7 @@ fn a_c_reader_of_the_compiled_record_sees_the_branch_costs_and_the_products_that
         "group h k 2 costs no cost_flags 0 branches yes classify none sweep yes\n",
         "group m k 2 costs yes cost_flags 0 branches no classify none sweep no\n",
         "branch m 0 flags 2 1.5 0 0 0 0 0 0 0 0 0 stores 2\n",
-        "branch m 1 flags 0 0 0 0 0 0 0 0 0 0 0 stores 0\n",
+        "branch m 1 flags 8 0 0 0 0 0 0 0 0 0 0 stores 0\n",
         // an automatic group that names the segmented set built beside it keeps its costs and has no sweep
         "group n k 2 costs yes cost_flags 0 branches yes classify stage sweep no\n",
         "branch n 0 flags 0 0 0 0 0 0 0 0 0 0 0 stores 0\n",

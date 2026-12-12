@@ -2,7 +2,9 @@
 //! over one run of the segmented input, and (for a selector the kernel never writes) a last unit that writes each sample's class.
 //! The IR of the units comes from the wing analysis; this module turns each branch into a pending unit for the write step. A kernel
 //! with one automatic dispatch whose selector no sink writes gets the same units beside its fused unit when its request asks.
-use super::request::{Body, DeclaredSlot, KernelRequest, Member};
+//! The units of a group are planned as one, so a derived kernel of them is stated against the slot table of that plan (`planned`).
+use super::request::{Body, DeclaredSlot, KernelRequest, Member, UnitAnswer};
+use super::unit_meta::{DispatchStrategy, Slot as MetaSlot, SlotRole, UnitMeta};
 use super::{canonical, finished_slot, walk_of, wing, Cards, Pending};
 use aether_writers::contract::types::{Access, Dtype, Segment};
 use aether_writers::refuse::{fault, not_written, Refusal};
@@ -13,6 +15,7 @@ use raptor_wings::segment::{
     auto_dispatch, branch_sinks, class_sinks, group_name, offsets_name, segmented_dispatch,
     SegmentedDispatch,
 };
+use std::borrow::Cow;
 
 /// The plane of the fused-steps word, which the access class does not read.
 pub(super) const FUSED_STEPS_PLANE: &str = raptor_wings::cells::FUSED_STEPS_PLANE;
@@ -191,6 +194,91 @@ fn branches(
     Ok(Some((units, ours)))
 }
 
+/// The unit a kernel's units are planned as, which is the unit its derived units are stated against: for a kernel of one unit that
+/// unit; for the units of one segmented group with a static selector the first branch unit with the slots the runtime joins to it
+/// when it loads the group (its own slots, then each other member's slot that no earlier slot names, the group's own planes left
+/// out), so that the slot indices of a derived record are those of the plan the caller binds. Any other kernel of several units
+/// has no such table and is refused by name, as is a group whose selector the kernel writes (its sweep unit joins more planes).
+pub(super) fn planned<'a>(
+    units: &'a [UnitAnswer],
+    kernel: &str,
+) -> Result<Cow<'a, UnitMeta>, Refusal> {
+    let first = &units[0].meta;
+    let group = first
+        .body
+        .dispatches
+        .iter()
+        .find(|d| d.strategy == DispatchStrategy::Segmented && !d.branches.is_empty());
+    let Some(group) = group else {
+        return match units {
+            [_] => Ok(Cow::Borrowed(first)),
+            _ => Err(not_written(format!(
+                "derived kernel {kernel}: a set over a kernel that lowers to {} units that are no dispatch group's",
+                units.len()
+            ))),
+        };
+    };
+    let Some(classify) = &group.classify else {
+        return Err(not_written(format!(
+            "derived kernel {kernel}: a set over the dispatch group {}, whose selector the kernel writes",
+            group.name
+        )));
+    };
+    let find = |name: &str| {
+        units
+            .iter()
+            .map(|u| &u.meta)
+            .find(|m| m.name == name)
+            .ok_or_else(|| {
+                fault(format!(
+                    "the unit {name} of the group {} is not in the answer",
+                    group.name
+                ))
+            })
+    };
+    let mut members = group
+        .branches
+        .iter()
+        .map(|r| find(&r.name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let branch_count = members.len();
+    members.push(find(&classify.name)?);
+    let mut slots = first.body.slots.clone();
+    let mut class_slot = group.class_slot;
+    for (at, member) in members.into_iter().enumerate() {
+        if member.name == first.name {
+            continue;
+        }
+        let record = member.body.dispatches.iter().find(|d| d.name == group.name);
+        let is_branch = at < branch_count;
+        for (j, slot) in member.body.slots.iter().enumerate() {
+            if is_branch && record.and_then(|d| d.offsets_slot) == Some(j) {
+                continue;
+            }
+            if !is_branch && record.and_then(|d| d.class_slot) == Some(j) {
+                // the classify unit's class plane is the group's one, which the runtime makes if no branch holds it
+                if class_slot.is_none() {
+                    slots.push(slot.clone());
+                    class_slot = Some(slots.len() - 1);
+                }
+                continue;
+            }
+            if !slots.iter().any(|held| named_like(held, slot)) {
+                slots.push(slot.clone());
+            }
+        }
+    }
+    let mut grown = first.clone();
+    grown.body.slots = slots;
+    Ok(Cow::Owned(grown))
+}
+
+/// Whether the slot `held` of a group's table is the one `slot` of another member names: the same name, except that the sample
+/// count of a member is not a plane of that name.
+fn named_like(held: &MetaSlot, slot: &MetaSlot) -> bool {
+    held.name == slot.name && (slot.role != SlotRole::Nsamples || held.role == SlotRole::Nsamples)
+}
+
 /// The name of the sweep unit of the kernel `name`.
 fn sweep_name(name: &str) -> String {
     format!("{name}__sweep")
@@ -268,7 +356,13 @@ fn unit_member(
 mod tests {
     //! The units a kernel's segmented form gets, on a kernel of one two-branch dispatch over a plane `k`: asked of an automatic group
     //! with a static selector it names the set; with a selector the kernel writes it names none, as for any other kernel.
+    use super::super::derived::{DerivedFacts, DerivedKernel};
+    use super::super::links::LinkFact;
+    use super::super::lower;
+    use super::super::unit_meta::{DerivedRole, LinkForm, LinkWhat};
     use super::*;
+    use crate::testing::{host_facts, shipped, TestHost};
+    use aether_writers::contract::types::Target;
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
     use raptor_ir::dump::rx_load;
 
@@ -373,5 +467,160 @@ mod tests {
             assert_eq!(group.sweep.as_deref(), Some("k__sweep"));
             assert!(group.classify.is_none());
         });
+    }
+
+    /// The answer for the host to the kernel `y = dispatch(k; x + 1, x * 2)` pinned to the segmented strategy, with the same kernel
+    /// as its own reverse, stating a value link for each plane the kernel reads.
+    fn lowered_with_reverse() -> (Vec<UnitAnswer>, Vec<UnitAnswer>) {
+        let mut answer = None;
+        with_kernel("SegmentedDispatch", false, |ctx, request, member| {
+            let link = |plane: &str| LinkFact {
+                slot: plane.into(),
+                what: LinkWhat::PrimalSlot,
+                form: LinkForm::Value,
+                of: Some(plane.into()),
+                reduced: false,
+            };
+            let own = KernelRequest {
+                facts: vec![(Target::Host, host_facts(&[]))],
+                body: Body::Plain(member.clone()),
+                ..request.clone()
+            };
+            let reverse = Member {
+                name: "k_vjp".into(),
+                ..member.clone()
+            };
+            let derived = DerivedKernel {
+                request: KernelRequest {
+                    name: "k_vjp".into(),
+                    body: Body::Plain(reverse),
+                    ..own.clone()
+                },
+                role: DerivedRole::StepVjp,
+                facts: DerivedFacts {
+                    links: vec![link("x"), link("k")],
+                    ..DerivedFacts::default()
+                },
+            };
+            let request = KernelRequest {
+                derived: vec![derived],
+                ..own
+            };
+            answer = Some(
+                lower(&TestHost, ctx, &request.to_json(), &shipped())
+                    .unwrap()
+                    .units,
+            );
+        });
+        let units = answer.expect("an answer");
+        let (primal, reverse) = units.split_at(units.len() / 2);
+        (primal.to_vec(), reverse.to_vec())
+    }
+
+    #[test]
+    fn a_derived_kernel_of_a_segmented_group_lowers_to_a_group_of_its_own_stated_against_the_joined_slot_table(
+    ) {
+        let (primal, reverse) = lowered_with_reverse();
+        let names = |units: &[UnitAnswer]| -> Vec<String> {
+            units.iter().map(|u| u.meta.name.clone()).collect()
+        };
+        assert_eq!(names(&primal), ["k__k0", "k__k1", "k__cls"]);
+        assert_eq!(names(&reverse), ["k_vjp__k0", "k_vjp__k1", "k_vjp__cls"]);
+        // the record is on the first unit alone, and states the primal's first unit
+        let record = reverse[0]
+            .meta
+            .derived
+            .as_ref()
+            .expect("the first unit's record");
+        assert_eq!(record.of_unit, 0);
+        assert!(reverse[1..].iter().all(|u| u.meta.derived.is_none()));
+        // oracle: the table the runtime joins to the first branch unit (the unit's slots, then the other members' that no earlier
+        // slot names, the offsets planes of the branches left out): `x` is the first branch's own, `k` is the classify unit's
+        let joined = |units: &[UnitAnswer]| -> Vec<String> {
+            let mut table: Vec<String> = units[0]
+                .meta
+                .body
+                .slots
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            for unit in &units[1..] {
+                for slot in &unit.meta.body.slots {
+                    if !slot.name.ends_with("_offsets") && !table.contains(&slot.name) {
+                        table.push(slot.name.clone());
+                    }
+                }
+            }
+            table
+        };
+        let (table, primal_table) = (joined(&reverse), joined(&primal));
+        let at =
+            |table: &[String], name: &str| table.iter().position(|n| n == name).unwrap() as i32;
+        let links: Vec<(i32, i32)> = record
+            .links
+            .iter()
+            .map(|l| (l.slot as i32, l.of_slot.unwrap() as i32))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                (at(&table, "x"), at(&primal_table, "x")),
+                (at(&table, "k"), at(&primal_table, "k"))
+            ]
+        );
+        assert!(
+            at(&primal_table, "k") >= units_own(&primal),
+            "the selector is a slot the first unit does not hold"
+        );
+    }
+
+    /// The number of slots the first unit of `units` holds itself.
+    fn units_own(units: &[UnitAnswer]) -> i32 {
+        units[0].meta.body.slots.len() as i32
+    }
+
+    /// The refusal of the set of the segmented kernel `y = dispatch(k; x + 1, x * 2)` (its selector written by a second sink when
+    /// `moving`) with itself as a derived kernel of `role`.
+    fn refused_set(moving: bool, role: DerivedRole) -> String {
+        let mut reason = String::new();
+        with_kernel("SegmentedDispatch", moving, |ctx, request, member| {
+            let own = KernelRequest {
+                facts: vec![(Target::Host, host_facts(&[]))],
+                body: Body::Plain(member.clone()),
+                ..request.clone()
+            };
+            let reverse = KernelRequest {
+                name: "k_vjp".into(),
+                body: Body::Plain(Member {
+                    name: "k_vjp".into(),
+                    ..member.clone()
+                }),
+                ..own.clone()
+            };
+            let stated = KernelRequest {
+                derived: vec![DerivedKernel {
+                    request: reverse,
+                    role,
+                    facts: DerivedFacts::default(),
+                }],
+                ..own
+            };
+            reason = lower(&TestHost, ctx, &stated.to_json(), &shipped())
+                .unwrap_err()
+                .reason;
+        });
+        reason
+    }
+
+    #[test]
+    fn a_set_over_a_group_with_a_written_selector_and_a_role_other_than_a_step_vjp_are_refused_by_name(
+    ) {
+        assert!(
+            refused_set(true, DerivedRole::StepVjp)
+                .contains("derived kernel k: a set over the dispatch group dispatch0, whose selector the kernel writes")
+        );
+        assert!(refused_set(false, DerivedRole::Tape).contains(
+            "derived kernel k_vjp: the role Tape over a kernel that lowers to several units"
+        ));
     }
 }

@@ -3,6 +3,10 @@
    context on either side is shared with the other: a unit crosses as a node dump, value text and
    JSON text. Every call returns a status; the text of a failure is rx_last_error(ctx) of the
    context given, and starts with the stage it happened in: "open", "load", "canonical" or "render".
+   When the library gives the failure a code (the kinds named at the tool side below),
+   rx_last_code(ctx) of the same context answers it, and is empty otherwise. Both belong to the call
+   and are written to the caller's context only: a library handle keeps no failure, so threads that
+   fail on one handle each read their own, given a context apiece.
 
    The functions of this header belong to the loader and carry the prefix ob_ (not the IR door's
    rx_). */
@@ -24,20 +28,6 @@ extern "C" {
 #define OB_CONTRACT 1
 
 typedef struct ob_backend ob_backend;
-
-/* The four parts of a rendered unit: pointer and length of the text, the body inside it, the entry
-   name and the meta (target, mode, vectorised, box) as JSON. The bytes are owned by the backend
-   handle and stay valid until the next ob_render or ob_close on it. They are not NUL-terminated. */
-typedef struct {
-    const char* text;
-    size_t text_len;
-    const char* body;
-    size_t body_len;
-    const char* entry;
-    size_t entry_len;
-    const char* meta;
-    size_t meta_len;
-} ob_parts;
 
 /* The entry table of a library, as aerie_v1 returns it. Which entries catch panics: ctx_new, load,
    canonical, declare and facts (the IR door's own guard) and render (catch_unwind in the library);
@@ -86,10 +76,14 @@ int ob_identity(rx_ctx* ctx, ob_backend* lib, char out65[65]);
    dump and the same number in the library's context. dialects holds one line per declaration: a
    manifest JSON line, then its first-party key text line. declared, force and exempt are the walk's
    inputs as rx_canonical takes them, sinks are node positions, contract the unit's contract JSON.
- */
+   The answer has four parts: the text of the unit, the body inside it, the entry name and the meta
+   (target, mode, vectorised, box) as JSON. They are written into buf one after the other, with no
+   separator and no terminator, and their lengths into lens; RX_TRUNC when cap is smaller than the
+   sum of the lengths, lens still filled (the caller asks again with a buffer of that size). */
 int ob_render(rx_ctx* ctx, ob_backend* lib, const char* dump, size_t n_dump, const char* dialects,
     const char* declared, const char* force /* NULL = None */, const char* exempt,
-    const int64_t* sinks, size_t nsinks, const char* contract, size_t n_contract, ob_parts* out);
+    const int64_t* sinks, size_t nsinks, const char* contract, size_t n_contract, char* buf,
+    size_t cap, size_t lens[4]);
 /* The machine facts of a target ("host" or "cuda") for a compiler identity ("<path> || <first
    version line> || <digest>"), as the JSON of the contract's machine record: the cache sizes and
    instruction set come from a probe of the running machine, the rest from data files the library
@@ -140,7 +134,7 @@ int ob_card(rx_ctx* ctx, ob_backend* lib,
     size_t cap, size_t* len);
 /* The tool side of the library. Every entry below is JSON in and out, written into buf as ob_facts
    writes its text (RX_TRUNC when cap is too small, len filled in). A refusal says why in
-   rx_last_error(ctx), "<stage>: <kind>: <message>", and ob_last_code(lib) answers its kind: one of
+   rx_last_error(ctx), "<stage>: <kind>: <message>", and rx_last_code(ctx) answers its kind: one of
    bad_request, tool_absent, over_budget, timed_out, out_of_memory, tool_failed, io. */
 
 /* The machine the library's tools run on, for the build a caller makes. ask is JSON: {"target":
@@ -240,10 +234,6 @@ int ob_roster(rx_ctx* ctx, const char* folders, char* buf, size_t cap, size_t* l
 int ob_serving(
     rx_ctx* ctx, const char* roster, const char* target, char* buf, size_t cap, size_t* len);
 
-/* The code of the last refusal of ob_machine, ob_build, ob_link, ob_state or ob_raise on this
-   library (the kind names above); empty when the last such call succeeded. */
-const char* ob_last_code(ob_backend* lib);
-
 /* The runtime side. A library whose manifest states a runtime exports that runtime's door functions
    beside aerie_v1 (the manifest member "runtime" names the door, for example "eagle-door/1"; the
    functions are named eg_*). This returns the address of one of them, or NULL when the library does
@@ -251,7 +241,7 @@ const char* ob_last_code(ob_backend* lib);
    is never looked up. The address is valid until ob_close(lib). */
 void* ob_runtime_symbol(ob_backend* lib, const char* name);
 
-/* Closes the library and frees the parts of its last render. */
+/* Closes the library. */
 int ob_close(rx_ctx* ctx, ob_backend* lib);
 
 #ifdef __cplusplus

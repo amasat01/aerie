@@ -128,7 +128,7 @@ fn one_unit(
             "the block stages of a sum over the lanes of a key of this shape",
         )),
         Stages::Whole => {
-            if placement_wanted(ctx, request, (&unit.member, unit.lanes.is_some()))?
+            if placement_wanted(ctx, request, card, (&unit.member, unit.lanes.is_some()))?
                 && place_unit(ctx, request, card, &mut unit)?
             {
                 unit.note = Some(whole_note(ctx, &unit)?);
@@ -154,14 +154,16 @@ fn one_unit(
 }
 
 /// Whether wide values are placed in scratch planes for the body: when a target is the device (a fused group is never placed), else
-/// when the host runs its loops interchanged. The body is given with whether it is a fused group.
+/// when the host runs its loops interchanged, which a target that writes one sample at a time never does. The body is given with
+/// whether it is a fused group.
 fn placement_wanted(
     ctx: *mut Ctx,
     request: &KernelRequest,
+    card: &BuildNumbers,
     (member, fused): (&Member, bool),
 ) -> Result<bool, Refusal> {
     let device = request.build_has(Target::Device) && !fused;
-    Ok(device || interchanged(ctx, member)?)
+    Ok(device || (card.interchanges_loops && interchanged(ctx, member)?))
 }
 
 /// What a placed whole kernel says of itself: one stage, its cells and the planes its placement made.
@@ -420,7 +422,7 @@ fn staged(
             declared,
             ..unit.member.clone()
         };
-        wide |= placement_wanted(ctx, request, (&member, unit.lanes.is_some()))?;
+        wide |= placement_wanted(ctx, request, card, (&member, unit.lanes.is_some()))?;
     }
     let mut out = vec![];
     for (index, stage) in cut.stages.iter().enumerate() {

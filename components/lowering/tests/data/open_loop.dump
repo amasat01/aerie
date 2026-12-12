@@ -1,0 +1,33 @@
+raptor.ir.dump/1
+n|Leaf|int32|()|'index'|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'k'), ('quantity', None), ('wire_index', 0), ('sorted', False))
+n|Op|i32|()|None|(#0,)|(('kind', 'cast'), ('literal', 'i32'))
+n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False))
+n|Const|f64|()|None|()|(('literal', 0.5),)
+n|Leaf|int32|()|'index'|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'n'), ('quantity', None), ('wire_index', 0), ('sorted', False))
+n|Op|i32|()|None|(#4,)|(('kind', 'cast'), ('literal', 'i32'))
+n|Const|i32|()|None|()|(('literal', 0),)
+n|Op|i32|()|None|(#5, #6)|(('kind', 'max'), ('literal', None))
+n|LoopIndex|i32|()|None|()|(('depth', 0), ('name', '_'), ('bounds', (0, 2147483646)))
+n|LoopCarry|f64|()|None|()|(('depth', 0), ('slot', 0), ('name', 'acc'))
+n|Op|f64|()|None|(#9, #2)|(('kind', 'mul'), ('literal', None))
+n|Op|f64|()|None|(#10, #3)|(('kind', 'add'), ('literal', None))
+n|Loop|f64|()|None|(#2, #3, #7)|(('index', #8), ('carries', (#9,)), ('nexts', (#11,)), ('start', 0), ('stop', 2147483647), ('step', 1), ('trip', 2147483647), ('carry_count', 1), ('body_sinks', ()), ('_body_key', None), ('exit_cond', None), ('exit_values', ()), ('count', #7), ('count_tail', False), ('dynamic', 'open'), ('_free_end', 2))
+n|LoopValue|f64|()|None|(#12,)|(('kind', 'loop_value'), ('literal', 0))
+n|Dispatch|f64|()|None|(#1, #13, #2)|()
+n|Assign|f64|()|None|(#14,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'))
+root|#0
+root|#1
+root|#2
+root|#3
+root|#4
+root|#5
+root|#6
+root|#7
+root|#8
+root|#9
+root|#10
+root|#11
+root|#12
+root|#13
+root|#14
+root|#15

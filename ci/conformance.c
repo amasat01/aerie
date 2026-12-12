@@ -5,7 +5,9 @@
 #include "aerie.h"
 #include "eagle/door/eg_door.h"
 #include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures;
@@ -168,6 +170,136 @@ static void check_runtime_door_version(ob_backend* lib)
     pass(check);
 }
 
+/* Threads that refuse at the same time on one library handle. Each has a context of its own and asks for a refusal that names it (a
+   target or a state op no library serves, so the text carries the thread's number), then makes a call that succeeds. The refusal's text
+   and code must be the thread's own: a refusal is the call's, not the library's, and the library keeps nothing between calls. */
+enum { REFUSING_THREADS = 8, ROUNDS = 40 };
+
+struct refusing {
+    ob_backend* lib;
+    const char* own;
+    int number;
+    int wrong; /* rounds whose refusal text or code was not this thread's */
+};
+
+static void* refuse_in_rounds(void* arg)
+{
+    struct refusing* self = arg;
+    rx_ctx* ctx = rx_ctx_new();
+    char buf[1 << 16], ask[128], marker[32];
+    size_t len;
+    snprintf(marker, sizeof marker, "mark%d_", self->number);
+    for (int round = 0; round < ROUNDS; round++) {
+        int status;
+        if (self->number % 2 == 0) {
+            snprintf(ask, sizeof ask, "{\"target\":\"%s\"}", marker);
+            status = ob_machine(ctx, self->lib, ask, buf, sizeof buf, &len);
+        } else {
+            status = ob_state(ctx, self->lib, marker, ".", buf, sizeof buf, &len);
+        }
+        if (status != RX_REFUSED || !strstr(rx_last_error(ctx), marker) || strcmp(rx_last_code(ctx), "bad_request") != 0)
+            self->wrong++;
+        snprintf(ask, sizeof ask, "{\"target\":\"%s\"}", self->own);
+        if (ob_machine(ctx, self->lib, ask, buf, sizeof buf, &len) != RX_OK)
+            self->wrong++;
+    }
+    rx_ctx_free(ctx);
+    return NULL;
+}
+
+static void check_concurrent_refusals(ob_backend* lib, const char* own)
+{
+    pthread_t threads[REFUSING_THREADS];
+    struct refusing work[REFUSING_THREADS];
+    int wrong = 0;
+    for (int i = 0; i < REFUSING_THREADS; i++) {
+        work[i] = (struct refusing) { lib, own, i, 0 };
+        if (pthread_create(&threads[i], NULL, refuse_in_rounds, &work[i]) != 0) {
+            fail("threads refuse on one library handle", "a thread could not start");
+            return;
+        }
+    }
+    for (int i = 0; i < REFUSING_THREADS; i++) {
+        pthread_join(threads[i], NULL);
+        wrong += work[i].wrong;
+    }
+    if (wrong) {
+        char why[128];
+        snprintf(why, sizeof why, "%d refusals carried another thread's text or code, or a call that must succeed refused", wrong);
+        fail("threads refusing on one library handle each read their own text and code", why);
+    } else
+        pass("threads refusing on one library handle each read their own text and code");
+}
+
+/* Threads that render different units on one library handle. The unit is one assignment (a + b to y) and only its name differs from
+   thread to thread; the contract is the typed host unit the writers take. A thread asks with a buffer too small first, so the
+   RX_TRUNC answer and its lengths are exercised, then with one of the size asked, and keeps the bytes of its own call: the entry
+   part must be its own unit name and the text must name it. */
+static const char RENDER_DUMP[] = "raptor.ir.dump/1\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'a'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'b'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))\nn|Op|f64|()|None|(#0, #1)|(('kind', 'add'), ('literal', None))\nn|Assign|f64|()|None|(#2,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'), ('axes', ()))\nroot|#0\nroot|#1\nroot|#2\nroot|#3\n";
+static const char RENDER_CONTRACT[] = "{\"v\":1,\"name\":\"%s\",\"target\":\"Host\",\"scalar\":\"Float64\",\"kind\":{\"guard\":\"Default\",\"lanes\":false,\"sink\":\"Plain\"},\"form\":\"Plain\",\"sinks\":[3],\"walk\":{\"access\":\"SampleLocal\",\"slots\":[{\"role\":\"Mutable\",\"name\":\"y\",\"dtype\":\"F64\",\"shape\":[],\"index\":0,\"zeroed\":false}]},\"rows\":1,\"build\":{\"form\":{\"lazy_leaf_width\":32,\"rolled_fold_min\":16,\"lean_width\":4,\"uniform_run\":32},\"fold_form\":\"Auto\",\"lanes\":{\"run_max\":32,\"block_run\":1024,\"tile\":[64,1024]},\"linalg_max_dim\":32,\"cells_row\":32,\"blend\":true,\"warps\":1},\"machine\":{\"isa\":\"Arm64\",\"exact_libm\":true,\"routed_pow\":false,\"select_weight\":{}},\"exports\":\"Derived\",\"literal_table\":false,\"planed_scratch\":[]}";
+
+struct rendering {
+    ob_backend* lib;
+    int number;
+    int wrong; /* rounds whose bytes were not this thread's */
+};
+
+static void* render_in_rounds(void* arg)
+{
+    struct rendering* self = arg;
+    rx_ctx* ctx = rx_ctx_new();
+    char name[32], contract[2048], small[16];
+    const int64_t sinks[] = { 3 };
+    snprintf(name, sizeof name, "unit%dx", self->number);
+    snprintf(contract, sizeof contract, RENDER_CONTRACT, name);
+    for (int round = 0; round < ROUNDS; round++) {
+        size_t lens[4] = { 0, 0, 0, 0 };
+        int status = ob_render(ctx, self->lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", "[]", NULL, "[]", sinks, 1, contract, strlen(contract), small, sizeof small, lens);
+        size_t total = lens[0] + lens[1] + lens[2] + lens[3];
+        char* bytes = status == RX_TRUNC ? calloc(total + 1, 1) : NULL;
+        if (!bytes) {
+            self->wrong++;
+            continue;
+        }
+        status = ob_render(ctx, self->lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", "[]", NULL, "[]", sinks, 1, contract, strlen(contract), bytes, total, lens);
+        const char* entry = bytes + lens[0] + lens[1];
+        if (status != RX_OK || lens[2] != strlen(name) || strncmp(entry, name, lens[2]) != 0 || !strstr(bytes, name))
+            self->wrong++;
+        free(bytes);
+    }
+    rx_ctx_free(ctx);
+    return NULL;
+}
+
+static void check_concurrent_renders(ob_backend* lib, const char* own)
+{
+    const char* check = "threads rendering different units on one library handle each read their own bytes";
+    pthread_t threads[REFUSING_THREADS];
+    struct rendering work[REFUSING_THREADS];
+    int wrong = 0;
+    if (strcmp(own, "host") != 0) {
+        not_run(check, "the unit is a host unit and the library serves another target");
+        return;
+    }
+    for (int i = 0; i < REFUSING_THREADS; i++) {
+        work[i] = (struct rendering) { lib, i, 0 };
+        if (pthread_create(&threads[i], NULL, render_in_rounds, &work[i]) != 0) {
+            fail(check, "a thread could not start");
+            return;
+        }
+    }
+    for (int i = 0; i < REFUSING_THREADS; i++) {
+        pthread_join(threads[i], NULL);
+        wrong += work[i].wrong;
+    }
+    if (wrong) {
+        char why[128];
+        snprintf(why, sizeof why, "%d rounds read bytes that were not their own, or a render refused", wrong);
+        fail(check, why);
+    } else
+        pass(check);
+}
+
 int main(int argc, char** argv)
 {
     if (argc != 7) {
@@ -208,6 +340,8 @@ int main(int argc, char** argv)
     check_targets(ctx, lib, name, own);
     check_cards(ctx, lib);
     check_machine(ctx, lib, own);
+    check_concurrent_refusals(lib, own);
+    check_concurrent_renders(lib, own);
     if (argv[3][0] == '1') {
         check_runtime(ctx, lib, name, argv[4][0] == '1');
         check_runtime_door_version(lib);

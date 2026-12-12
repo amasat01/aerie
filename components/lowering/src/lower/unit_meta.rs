@@ -344,9 +344,14 @@ pub const UNIT_FLAGS: [(u32, &str); 1] = [(UNIT_CALLER_CARDS, "EG_UNIT_CALLER_CA
 /// The flag of a unit lowered under data documents the caller stated, not the ones the library ships.
 pub const UNIT_CALLER_CARDS: u32 = 1 << 0;
 /// The flag bits of a branch cost record that this library states, with the header's macro names.
-pub const BRANCH_FLAGS: [(u32, &str); 1] = [(BRANCH_HAS_STORES, "EG_BRANCH_HAS_STORES")];
+pub const BRANCH_FLAGS: [(u32, &str); 2] = [
+    (BRANCH_HAS_STORES, "EG_BRANCH_HAS_STORES"),
+    (BRANCH_UNPRICED, "EG_BRANCH_UNPRICED"),
+];
 /// The flag of a branch cost whose `stores` is stated.
 pub const BRANCH_HAS_STORES: u32 = 1 << 1;
+/// The flag of a branch cost whose counts are not its price: the branch holds a loop with a run-time bound and no maximum.
+pub const BRANCH_UNPRICED: u32 = 1 << 3;
 /// The flag bits of a finish record, with the header's macro names.
 pub const FINISH_FLAGS: [(u32, &str); 1] = [(FINISH_ENTRY_COUNTS, "EG_FINISH_ENTRY_COUNTS")];
 /// The flag of a finishing unit whose fast entries count the samples finished on entry.
@@ -550,6 +555,9 @@ record! {
         pub chain_special64: f64,
         /// The plane writes; none when no sink takes the group's value directly.
         pub stores: Option<f64>,
+        /// Whether the counts are not the branch's price: it holds a loop with a run-time bound and no maximum, which the counts leave
+        /// out.
+        pub unpriced: bool,
     }
 }
 record! {

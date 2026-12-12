@@ -5,8 +5,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::process::Command;
 
-const LIFECYCLE: [&str; 6] = [
-    "ob_last_code",
+const LIFECYCLE: [&str; 5] = [
     "rx_abi_version",
     "rx_ctx_new",
     "rx_ctx_free",
@@ -42,8 +41,6 @@ const NODE_SURFACE: [(&str, &str, bool); 13] = [
 ];
 // Prototypes of the headers the binding does not wrap: the runtime lookup, which the door module of the template calls. Every other shape has a rule, and a prototype without one is refused.
 const NOT_WRAPPED: [&str; 1] = ["ob_runtime_symbol"];
-// the entries of the tool side: a refusal of theirs carries a code (the refusal kind's name), read from the library handle
-const CODED: [&str; 5] = ["ob_machine", "ob_build", "ob_link", "ob_state", "ob_raise"];
 // The `int*` outputs that are codes, not flags (a flag answers a Python bool).
 const CODE_OUTPUTS: [&str; 2] = ["rx_field_kind", "rw_wide_element_kind"];
 // The prefix of the readers whose status RX_ABSENT answers None.
@@ -192,9 +189,6 @@ fn parse_params(raw: &str, whole: &str) -> Result<Vec<P>, String> {
         } else if t == "int*" {
             out.push(P::Scalar('i', n));
             i += 1
-        } else if t == "ob_parts*" {
-            out.push(P::OutParts);
-            i += 1
         } else if t == "ob_backend**" {
             out.push(P::OutHandle);
             i += 1
@@ -262,6 +256,14 @@ fn parse_params(raw: &str, whole: &str) -> Result<Vec<P>, String> {
         {
             out.push(P::OutNames);
             i += 4
+        } else if t == "char*"
+            && sz(&next)
+            && next2
+                .as_ref()
+                .is_some_and(|x| x.0 == "size_t" && x.1 == "lens[4]")
+        {
+            out.push(P::OutParts);
+            i += 3
         } else if t == "char*" && sz(&next) && szp(&next2) {
             out.push(P::OutText);
             i += 3
@@ -699,7 +701,7 @@ fn wrapper(p: &Proto) -> String {
         Some(P::OutNodeList) => tail += &format!("  rx_node ob0 = 0; rx_node sn[64]; rx_node* hn = NULL; size_t cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hn = PyMem_Malloc((cnt ? cnt : 1) * sizeof(rx_node)); if (!hn) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(hn); goto done; }}\n  res = Py_BuildValue(\"(NN)\", aerie_wrap_node(s, ob0), aerie_node_tuple(s, hn ? hn : sn, cnt));\n  PyMem_Free(hn);\n", call(&["&ob0", "sn", "64", "&cnt"]), call(&["&ob0", "hn", "cnt", "&cnt"])),
         Some(P::OutNode) => tail += &format!("  rx_node oh = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = aerie_wrap_node(s, oh);\n", call(&["&oh"])),
         Some(P::OutInt) => tail += &format!("  int oi = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyBool_FromLong(oi);\n", call(&["&oi"])),
-        Some(P::OutParts) => tail += &format!("  ob_parts parts = {{0}};\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = aerie_parts_tuple(&parts);\n", call(&["&parts"])),
+        Some(P::OutParts) => tail += &format!("  size_t lens[4] = {{0}}; size_t cap = (size_t)1 << 20; char* hb = PyMem_Malloc(cap);\n  if (!hb) {{ PyErr_NoMemory(); goto done; }}\n  st = {};\n  if (st == RX_TRUNC) {{ cap = lens[0] + lens[1] + lens[2] + lens[3]; char* grown = PyMem_Realloc(hb, cap ? cap : 1); if (!grown) {{ PyErr_NoMemory(); PyMem_Free(hb); goto done; }} hb = grown; st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(hb); goto done; }}\n  res = aerie_parts_tuple(hb, lens);\n  PyMem_Free(hb);\n", call(&["hb", "cap", "lens"]), call(&["hb", "cap", "lens"])),
         Some(P::OutHandle) => tail += &format!("  ob_backend* ob = NULL;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyLong_FromVoidPtr(ob);\n", call(&["&ob"])),
         Some(P::OutWalk) => tail += &format!("  rx_walk ow = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyLong_FromUnsignedLong(ow);\n", call(&["&ow"])),
         Some(P::OutCode) => tail += &format!("  int oc = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyLong_FromLong(oc);\n", call(&["&oc"])),
@@ -724,15 +726,7 @@ fn wrapper(p: &Proto) -> String {
             );
         }
     }
-    let text = format!("/* wrapper: {n} */\n/* {t} */\nstatic PyObject* call_{n}(Ctx* s, PyObject* args) {{\n  PyObject* res = NULL; int st;\n{decl}{parse}{conv}{tail}done:\n{done}  return res;\n}}\nstatic PyObject* m_{n}(PyObject* self, PyObject* args) {{ return call_{n}((Ctx*)self, args); }}\n\n", n = short(&p.name), t = p.text);
-    if CODED.contains(&p.name.as_str()) {
-        text.replace(
-            "aerie_fail(s, st)",
-            "aerie_fail_lib(s, st, (ob_backend*)(uintptr_t)a_lib)",
-        )
-    } else {
-        text
-    }
+    format!("/* wrapper: {n} */\n/* {t} */\nstatic PyObject* call_{n}(Ctx* s, PyObject* args) {{\n  PyObject* res = NULL; int st;\n{decl}{parse}{conv}{tail}done:\n{done}  return res;\n}}\nstatic PyObject* m_{n}(PyObject* self, PyObject* args) {{ return call_{n}((Ctx*)self, args); }}\n\n", n = short(&p.name), t = p.text)
 }
 
 const PRELUDE: &str = r#"/* Generated by gen from the headers of the door. Do not edit. */
@@ -775,14 +769,6 @@ static void aerie_raise_coded(const char* why, const char* code) {
   Py_XDECREF(exc);
 }
 
-static inline void aerie_fail(Ctx* s, int st);
-/* A refusal of the tool side: NotWritten carrying the library's code, a code being a promise to callers. */
-static inline void aerie_fail_lib(Ctx* s, int st, ob_backend* lib) {
-  const char* code = ob_last_code(lib);
-  if (st == RX_REFUSED && *code) aerie_raise_coded(rx_last_error(s->c), code);
-  else aerie_fail(s, st);
-}
-
 static inline void aerie_fail(Ctx* s, int st) {
   const char* why = rx_last_error(s->c);
   const char* code = rx_last_code(s->c);
@@ -802,15 +788,15 @@ static inline PyObject* aerie_wrap_node(Ctx* s, rx_node h) {
   return (PyObject*)n;
 }
 
-static inline PyObject* aerie_parts_tuple(const ob_parts* parts) {
-  const char* texts[4] = {parts->text, parts->body, parts->entry, parts->meta};
-  const size_t lengths[4] = {parts->text_len, parts->body_len, parts->entry_len, parts->meta_len};
+/* The four parts of a render, written one after the other into bytes, as a tuple of str. */
+static inline PyObject* aerie_parts_tuple(const char* bytes, const size_t lens[4]) {
   PyObject* t = PyTuple_New(4);
   if (!t) return NULL;
   for (Py_ssize_t i = 0; i < 4; i++) {
-    PyObject* part = PyUnicode_DecodeUTF8(texts[i], (Py_ssize_t)lengths[i], "strict");
+    PyObject* part = PyUnicode_DecodeUTF8(bytes, (Py_ssize_t)lens[i], "strict");
     if (!part) { Py_DECREF(t); return NULL; }
     PyTuple_SetItem(t, i, part);
+    bytes += lens[i];
   }
   return t;
 }

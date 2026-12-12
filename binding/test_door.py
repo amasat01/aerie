@@ -531,9 +531,10 @@ def check_segmented(door, done, raises):
         # the launches by steps per launch: one count per power-of-two bin, summing to the launches
         assert len(report["launches_by_k"]) == 32 and sum(report["launches_by_k"]) == want, report
         # a runner over a plain unit decides no dispatch group: no flag, no policy, no sorts, and an
-        # empty mix of the door's width
+        # empty mix of the door's width and no change of policy
         assert not report["flags"] & o.EG_REPORT_DISPATCH and report["dispatch_policy"] == 0, report
         assert report["class_sorts"] == 0 and report["dispatch_mix"] == [0] * 16, report
+        assert report["dispatch_entries"] == 0 and report["dispatch_leaves"] == 0, report
         fused_report = door.run(door.runner_new([fus.plan], 1000))
         # the fused unit is a different computation of k: the one rule is |k_fused - k_group| <=
         # n * eps * M. In the fixture (door test folder, fixture_unit.c) every launch adds one step
@@ -927,6 +928,53 @@ def check_graph_reverse(door, done, raises):
     )
     for unit in (scale, scale_vjp, square, square_vjp):
         door.unit_free(unit)
+
+    # y = k1 x, z = k2 y with both k by value: dJ/dk1 = k2 sum x and dJ/dk2 = k1 sum x for
+    # J = sum z; two launches asked with one
+    # plane add; the report lists the by-value entries after the planes'
+    uscale, uscale_vjp = (
+        door.unit_load(GRAPH, name, digest(b))
+        for name, b in (("uscale", 0x16), ("uscale_vjp", 0x17))
+    )
+    k1, k2 = 2.0, 3.0
+    arrays = {
+        "x": x0.copy(), "y": np.zeros(n), "z": np.zeros(n), "ones": np.ones(n),
+        "apart": np.zeros(1), "other": np.zeros(1), "shared": np.zeros(1),
+    }  # fmt: skip
+    planes = {k: door.plane_wrap(a) for k, a in arrays.items()}
+    plans = []
+    for k, (read, written) in ((k1, ("x", "y")), (k2, ("y", "z"))):
+        plan = door.plan_new(uscale, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, n)
+        door.bind(plan, [0, 2], [planes[read], planes[written]], [1], [uniform(k)])
+        plans.append(plan)
+    door.record_begin()
+    for plan in plans:
+        door.launch(plan)
+    graph = door.record_end([(0, uscale_vjp), (1, uscale_vjp)])
+    door.graph_launch(graph)
+    seeds = [(planes["z"], planes["ones"])]
+    bitwise, _ = door.graph_reverse(
+        graph, seeds, [], values=[(0, 1, planes["apart"]), (1, 1, planes["other"])]
+    )
+    assert bitwise == (True, True), bitwise
+    assert np.allclose(arrays["apart"], k2 * np.sum(x0), rtol=1e-12)
+    assert np.allclose(arrays["other"], k1 * np.sum(x0), rtol=1e-12)
+    both = [(0, 1, planes["shared"]), (1, 1, planes["shared"])]
+    door.graph_reverse(graph, seeds, [], values=both)
+    assert arrays["shared"][0] == arrays["apart"][0] + arrays["other"][0]
+    e = raises(
+        o.BadRequest,
+        lambda: door.graph_reverse(graph, seeds, [], values=[(0, 0, planes["shared"])]),
+        "graph_reverse: a plane slot named as a by-value slot",
+    )
+    assert "is not a by-value uniform" in refusal_text(door, e), str(e)
+    release(planes, *plans, graph=graph)
+    for unit in (uscale, uscale_vjp):
+        door.unit_free(unit)
+    done.append(
+        "graph_reverse: the gradient of a by-value parameter, asked per launch and with one plane "
+        "for two launches (their sum), matches the closed form"
+    )
 
 
 def check_unit_made_slots(door, done, raises):

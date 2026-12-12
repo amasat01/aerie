@@ -1385,8 +1385,8 @@ static PyObject* m_run(PyObject* self, PyObject* args)
         return NULL;
     if (door_check(d, d->fn.eg_run(d->ctx, runner, &r)) < 0)
         return NULL;
-    /* the launches by steps per launch and the live samples per branch at the last look, as the
-     * door counts them: bin i of the first holds 2^i <= k < 2^(i+1) */
+    /* the launches by steps per launch and the live samples per branch at the last look only, as
+     * the door counts them: bin i of the first holds 2^i <= k < 2^(i+1) */
     PyObject* by_k = counts_list(r.launches_by_k, EG_K_BINS);
     PyObject* mix  = counts_list(r.dispatch_mix, EG_DISPATCH_MAX_BRANCHES);
     if (!by_k || !mix) {
@@ -1394,13 +1394,15 @@ static PyObject* m_run(PyObject* self, PyObject* args)
         Py_XDECREF(mix);
         return NULL;
     }
-    return Py_BuildValue("{s:I,s:i,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:d,s:d,s:N,s:i,s:d,s:L,s:N}",
-        "flags", r.flags, "mode", r.mode, "n", (long long)r.n, "finished", (long long)r.finished,
-        "launches", (long long)r.launches, "steps", (long long)r.steps, "compactions",
-        (long long)r.compactions, "reorders", (long long)r.reorders, "mapped", (long long)r.mapped,
-        "build_s", r.build_s, "slot_fill", r.slot_fill, "launches_by_k", by_k, "dispatch_policy",
-        r.dispatch_policy, "dispatch_gain", r.dispatch_gain, "class_sorts",
-        (long long)r.class_sorts, "dispatch_mix", mix);
+    return Py_BuildValue(
+        "{s:I,s:i,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:d,s:d,s:N,s:i,s:d,s:L,s:N,s:L,s:L}", "flags",
+        r.flags, "mode", r.mode, "n", (long long)r.n, "finished", (long long)r.finished, "launches",
+        (long long)r.launches, "steps", (long long)r.steps, "compactions", (long long)r.compactions,
+        "reorders", (long long)r.reorders, "mapped", (long long)r.mapped, "build_s", r.build_s,
+        "slot_fill", r.slot_fill, "launches_by_k", by_k, "dispatch_policy", r.dispatch_policy,
+        "dispatch_gain", r.dispatch_gain, "class_sorts", (long long)r.class_sorts, "dispatch_mix",
+        mix, "dispatch_entries", (long long)r.dispatch_entries, "dispatch_leaves",
+        (long long)r.dispatch_leaves);
 }
 
 /* run_events(runner, t_stop=None, status=None): the last refine run's per-sample results. */
@@ -1874,36 +1876,86 @@ fail:
     return NULL;
 }
 
-/* graph_reverse(graph, seeds, grads, strict=False): seeds are (output plane, seed plane) pairs and
- * grads are (input plane, gradient plane) pairs; the door matches the planes by handle. Returns
- * the door's report: (bitwise per gradient, memory passes). */
+/* A sequence of (launch ordinal, slot, plane) triples as an array of ordinals, one of slots and one
+ * of door plane pointers. None or NULL: none. The three are PyMem memory the caller frees. */
+static int seq_value_grads(
+    Door* d, PyObject* seq, int32_t** launches, int32_t** slots, void*** planes, Py_ssize_t* n)
+{
+    *launches = *slots = NULL;
+    *planes            = NULL;
+    *n                 = 0;
+    if (seq == NULL || seq == Py_None)
+        return 0;
+    PyObject* t = PySequence_Tuple(seq);
+    if (!t)
+        return -1;
+    *n        = PyTuple_Size(t);
+    *launches = PyMem_Malloc((size_t)(*n ? *n : 1) * sizeof(int32_t));
+    *slots    = PyMem_Malloc((size_t)(*n ? *n : 1) * sizeof(int32_t));
+    *planes   = PyMem_Malloc((size_t)(*n ? *n : 1) * sizeof(void*));
+    int rc    = (*launches && *slots && *planes) ? 0 : (PyErr_NoMemory(), -1);
+    for (Py_ssize_t i = 0; rc == 0 && i < *n; i++) {
+        PyObject* triple = PySequence_Tuple(PyTuple_GetItem(t, i));
+        if (!triple) {
+            rc = -1;
+        } else if (PyTuple_Size(triple) != 3) {
+            PyErr_SetString(PyExc_TypeError, "expected a (launch, slot, plane) triple");
+            rc = -1;
+        } else {
+            long launch = PyLong_AsLong(PyTuple_GetItem(triple, 0));
+            long slot   = PyLong_AsLong(PyTuple_GetItem(triple, 1));
+            if (PyErr_Occurred()
+                || handle_ptr(d, PyTuple_GetItem(triple, 2), KIND_PLANE, &(*planes)[i]) < 0) {
+                rc = -1;
+            } else {
+                (*launches)[i] = (int32_t)launch;
+                (*slots)[i]    = (int32_t)slot;
+            }
+        }
+        Py_XDECREF(triple);
+    }
+    Py_DECREF(t);
+    if (rc < 0) {
+        PyMem_Free(*launches);
+        PyMem_Free(*slots);
+        PyMem_Free(*planes);
+        *launches = *slots = NULL;
+        *planes            = NULL;
+    }
+    return rc;
+}
+
+/* graph_reverse(graph, seeds, grads, strict=False, values=()): seeds are (output plane, seed plane)
+ * pairs and grads are (input plane, gradient plane) pairs; the door matches the planes by handle.
+ * values are (launch ordinal, by-value slot, one-cell plane) triples: the gradient of that
+ * parameter of that launch goes into the plane, and triples naming one plane add. Returns the
+ * door's report: (bitwise per gradient, then per value triple; memory passes). */
 static PyObject* m_graph_reverse(PyObject* self, PyObject* args, PyObject* kw)
 {
     Door* d              = (Door*)self;
-    static char* names[] = { "graph", "seeds", "grads", "strict", NULL };
-    PyObject *ograph, *oseeds, *ograds;
+    static char* names[] = { "graph", "seeds", "grads", "strict", "values", NULL };
+    PyObject *ograph, *oseeds, *ograds, *ovalues = NULL;
     int strict = 0;
     void* graph;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "OOO|p", names, &ograph, &oseeds, &ograds, &strict)
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kw, "OOO|pO", names, &ograph, &oseeds, &ograds, &strict, &ovalues)
         || !door_ready(d) || handle_ptr(d, ograph, KIND_GRAPH, &graph) < 0)
         return NULL;
-    void **outputs, **seeds, **inputs, **grads;
-    Py_ssize_t n_seeds, n_grads;
-    if (seq_plane_pairs(d, oseeds, &outputs, &seeds, &n_seeds) < 0)
-        return NULL;
-    if (seq_plane_pairs(d, ograds, &inputs, &grads, &n_grads) < 0) {
-        PyMem_Free(outputs);
-        PyMem_Free(seeds);
-        return NULL;
-    }
-    uint8_t* bitwise = PyMem_Malloc((size_t)(n_grads ? n_grads : 1));
+    void **outputs = NULL, **seeds = NULL, **inputs = NULL, **grads = NULL, **cells = NULL;
+    int32_t *launches = NULL, *slots = NULL;
+    uint8_t *bitwise = NULL, *value_bitwise = NULL;
+    Py_ssize_t n_seeds = 0, n_grads = 0, n_values = 0;
+    PyObject *report = NULL, *flags;
     int32_t passes   = 0;
-    if (!bitwise) {
-        PyMem_Free(outputs);
-        PyMem_Free(seeds);
-        PyMem_Free(inputs);
-        PyMem_Free(grads);
-        return PyErr_NoMemory();
+    if (seq_plane_pairs(d, oseeds, &outputs, &seeds, &n_seeds) < 0
+        || seq_plane_pairs(d, ograds, &inputs, &grads, &n_grads) < 0
+        || seq_value_grads(d, ovalues, &launches, &slots, &cells, &n_values) < 0)
+        goto done;
+    bitwise       = PyMem_Malloc((size_t)(n_grads ? n_grads : 1));
+    value_bitwise = PyMem_Malloc((size_t)(n_values ? n_values : 1));
+    if (!bitwise || !value_bitwise) {
+        PyErr_NoMemory();
+        goto done;
     }
     struct eg_graph_reverse_desc desc = { .struct_size = sizeof desc,
         .flags                                         = strict ? EG_REVERSE_STRICT : 0,
@@ -1914,20 +1966,32 @@ static PyObject* m_graph_reverse(PyObject* self, PyObject* args, PyObject* kw)
         .inputs                                        = (eg_plane* const*)inputs,
         .grads                                         = (eg_plane* const*)grads,
         .bitwise                                       = bitwise,
-        .passes                                        = &passes };
-    int bad = door_check(d, d->fn.eg_graph_reverse(d->ctx, graph, &desc)) < 0;
+        .passes                                        = &passes,
+        .n_value_grads                                 = (int32_t)n_values,
+        .value_launches                                = launches,
+        .value_slots                                   = slots,
+        .value_grads                                   = (eg_plane* const*)cells,
+        .value_bitwise                                 = value_bitwise };
+    if (door_check(d, d->fn.eg_graph_reverse(d->ctx, graph, &desc)) < 0)
+        goto done;
+    flags = PyTuple_New(n_grads + n_values);
+    for (Py_ssize_t i = 0; flags && i < n_grads + n_values; i++)
+        PyTuple_SetItem(
+            flags, i, PyBool_FromLong(i < n_grads ? bitwise[i] : value_bitwise[i - n_grads]));
+    if (flags) {
+        report = Py_BuildValue("(Oi)", flags, passes);
+        Py_DECREF(flags);
+    }
+done:
     PyMem_Free(outputs);
     PyMem_Free(seeds);
     PyMem_Free(inputs);
     PyMem_Free(grads);
-    PyObject* flags = bad ? NULL : PyTuple_New(n_grads);
-    for (Py_ssize_t i = 0; flags && i < n_grads; i++)
-        PyTuple_SetItem(flags, i, PyBool_FromLong(bitwise[i]));
+    PyMem_Free(launches);
+    PyMem_Free(slots);
+    PyMem_Free(cells);
     PyMem_Free(bitwise);
-    if (!flags)
-        return NULL;
-    PyObject* report = Py_BuildValue("(Oi)", flags, passes);
-    Py_DECREF(flags);
+    PyMem_Free(value_bitwise);
     return report;
 }
 
@@ -4342,6 +4406,7 @@ static PyMethodDef module_functions[] = { { "launch_target", m_launch_target, ME
     X(EG_REPORT_SLOT_FILL)                                                                         \
     X(EG_REPORT_DISPATCH)                                                                          \
     X(EG_DISPATCH_POLICY_SEGMENTED)                                                                \
+    X(EG_DISPATCH_POLICY_UNPRICED)                                                                 \
     X(EG_CAP_HOST)                                                                                 \
     X(EG_CAP_DEVICE)                                                                               \
     X(EG_CAP_COND_IF_ELSE)                                                                         \
