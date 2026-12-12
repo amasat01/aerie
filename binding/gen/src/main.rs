@@ -43,8 +43,8 @@ const NODE_SURFACE: [(&str, &str, bool); 13] = [
 const NOT_WRAPPED: [&str; 1] = ["ob_runtime_symbol"];
 // The `int*` outputs that are codes, not flags (a flag answers a Python bool).
 const CODE_OUTPUTS: [&str; 2] = ["rx_field_kind", "rw_wide_element_kind"];
-// The prefix of the readers whose status RX_ABSENT answers None.
-const ABSENT_READERS: &str = "rx_field_";
+// The prefixes of the readers whose status RX_ABSENT answers None: a field that holds nothing, and a value that is not per key.
+const ABSENT_READERS: [&str; 2] = ["rx_field_", "rx_is_per_key"];
 // The pair readers whose answer is one row per first part: the pairs of one first part are together, and the answer is a tuple of
 // (first part, tuple of the second parts).
 const GROUPED_PAIRS: [&str; 2] = ["rx_walk_quantity_wires", "rx_walk_quantity_slots"];
@@ -717,8 +717,12 @@ fn wrapper(p: &Proto) -> String {
         Some(P::OutChars(n)) => tail += &format!("  char dg[{n}] = {{0}};\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyUnicode_FromString(dg);\n", call(&["dg"])),
         _ => unreachable!(),
     }
-    if p.name.starts_with(ABSENT_READERS) && !CODE_OUTPUTS.contains(&p.name.as_str()) {
-        // a field that holds nothing answers None
+    if ABSENT_READERS
+        .iter()
+        .any(|prefix| p.name.starts_with(prefix))
+        && !CODE_OUTPUTS.contains(&p.name.as_str())
+    {
+        // a field that holds nothing, or a value that is not per key, answers None
         if let Some(at) = tail.find("\n  if (st") {
             tail.insert_str(
                 at,

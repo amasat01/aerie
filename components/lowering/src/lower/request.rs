@@ -41,6 +41,9 @@ pub struct DeclaredSlot {
     pub counts: Option<String>,
     /// The plane this slot ranks, when it is the plane of winner lanes of a minimum or maximum taken in lane order.
     pub winner_of: Option<String>,
+    /// The plane this slot holds the correction of, when it is the companion plane of a compensated accumulate or of a sum over
+    /// samples.
+    pub companion_of: Option<String>,
     /// The plane whose extents this slot takes, when the run makes the slot itself: a scratch plane the kernel writes and
     /// reads in its own launches and no caller binds.
     pub like: Option<String>,
@@ -442,12 +445,16 @@ pub struct KernelAnswer {
 pub struct UnitSet {
     /// The `meta` objects of the units, as the answers carry them, in the order the library lists them.
     pub units: Vec<UnitMeta>,
+    /// How many of the units each answer holds, in order; a derived record states its primal's index within its own answer, and
+    /// the library's table starts that answer at the sum of the counts before it.
+    pub answers: Vec<usize>,
     /// Five layout sizes in place of the ones derived from the headers the text is compiled with.
     pub exports: Option<[u64; 5]>,
 }
 
 impl UnitSet {
-    /// The input a JSON text describes: `{"v": 1, "units": [<meta>, ...], "exports": [5 sizes]}`, with `exports` optional.
+    /// The input a JSON text describes: `{"v": 1, "units": [<meta>, ...], "answers": [<count>, ...],
+    /// "exports": [5 sizes]}`, with `answers` (the counts sum to the units; absent: one answer) and `exports` optional.
     pub fn from_json(source: &str) -> Result<UnitSet, Refusal> {
         let parsed = Contract::parse(source)?;
         let mut keys = Keys::of(&parsed.0, "unit set")?;
@@ -458,9 +465,25 @@ impl UnitSet {
         let units = list_of(keys.req("units")?, "units", |j| {
             UnitMeta::get(Some(j), "units")
         })?;
+        let answers = match keys.opt("answers") {
+            Some(counts) => list_of(counts, "answers", |n| {
+                usize::try_from(int_of(n, "answers")?).map_err(|_| wrong("answers", "not a count"))
+            })?,
+            None => vec![units.len()],
+        };
+        if answers.iter().sum::<usize>() != units.len() {
+            return Err(wrong(
+                "answers",
+                "the counts do not sum to the number of units",
+            ));
+        }
         let exports = keys.opt("exports").map(layout_sizes).transpose()?;
         keys.done()?;
-        Ok(UnitSet { units, exports })
+        Ok(UnitSet {
+            units,
+            answers,
+            exports,
+        })
     }
 }
 
@@ -659,6 +682,7 @@ impl DeclaredSlot {
             counts: None,
             like: None,
             winner_of: None,
+            companion_of: None,
         }
     }
 
@@ -688,6 +712,10 @@ impl DeclaredSlot {
             winner_of: keys
                 .opt("winner_of")
                 .map(|c| text_of(c, "winner_of"))
+                .transpose()?,
+            companion_of: keys
+                .opt("companion_of")
+                .map(|c| text_of(c, "companion_of"))
                 .transpose()?,
             like: keys.opt("like").map(|c| text_of(c, "like")).transpose()?,
         };
@@ -725,6 +753,9 @@ impl DeclaredSlot {
         }
         if let Some(ranked) = &self.winner_of {
             o.push(("winner_of".into(), Json::Str(ranked.clone())))
+        }
+        if let Some(corrected) = &self.companion_of {
+            o.push(("companion_of".into(), Json::Str(corrected.clone())))
         }
         if let Some(like) = &self.like {
             o.push(("like".into(), Json::Str(like.clone())))
@@ -1553,6 +1584,7 @@ mod tests {
                     counts: None,
                     like: None,
                     winner_of: None,
+                    companion_of: None,
                     axes: vec![
                         LaneAxis {
                             label: Some("i".into()),
@@ -1593,6 +1625,15 @@ mod tests {
             like: Some("bar_y".into()),
             winner_of: Some("bar_y_run".into()),
             ..DeclaredSlot::lookup("bar_y_winner", Dtype::Uint32)
+        };
+        assert_eq!(DeclaredSlot::read(&slot.write()).unwrap(), slot);
+    }
+
+    #[test]
+    fn a_slot_that_holds_a_correction_states_the_plane_it_corrects() {
+        let slot = DeclaredSlot {
+            companion_of: Some("total".into()),
+            ..DeclaredSlot::lookup("rounding", Dtype::F64)
         };
         assert_eq!(DeclaredSlot::read(&slot.write()).unwrap(), slot);
     }

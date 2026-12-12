@@ -203,6 +203,7 @@ fn traced_body(
         counts: None,
         like: None,
         winner_of: None,
+        companion_of: None,
     };
     let declared = Declared {
         slots: vec![declared_leaf(&slot)],

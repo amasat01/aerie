@@ -11,11 +11,15 @@ use super::placed::{interchanged, place_sinks, place_unit};
 use super::request::{DeclaredSlot, KernelRequest, Member, DTYPES, ROLES};
 use super::stage_block::{
     CellRecord, KeyedRecord, KeysGrid, PlaneRecord, ScatterGrid, StageBlock, StageRecord,
-    TeamRecord,
+    StageSpace, TeamRecord,
 };
 use super::unit_meta::UnitMeta;
 use super::unit_meta::{Body, Launch, SlotRole};
-use super::{canonical, finished_slot, typed_walk, Cards, Pending, FINISHED_PLANE};
+use super::{
+    canonical, corrected_pairs, corrections_of, finished_slot, ranked_pairs, typed_walk, Cards,
+    Pending, FINISHED_PLANE,
+};
+use aether_writers::contract::types::Role;
 use aether_writers::contract::types::{
     Active, Dtype, Form, Grid, KeyAxis, Scalar, Step, StepOp, Target, TeamShape, TeamStage, Walk,
 };
@@ -25,7 +29,7 @@ use raptor_ir::record::{Ctx, Fault};
 use raptor_wings::scatter;
 use raptor_wings::stages::Keyed;
 use raptor_wings::stages::{
-    names_under, scratch_planes, stages, stored_cells, Cell, Cut, StageFacts, Stages,
+    names_under, scratch_planes, stages, stored_cells, Cell, Cut, Space, Stage, StageFacts, Stages,
 };
 use raptor_wings::team::{Grid as TeamGrid, Plane, TeamLimits, TeamSpec, Unit, WarpEntry};
 
@@ -84,6 +88,7 @@ fn warp_rows(request: &KernelRequest, card: &BuildNumbers) -> Vec<WarpEntry> {
 pub(super) fn stage_facts(request: &KernelRequest, card: &BuildNumbers) -> StageFacts {
     StageFacts {
         routed: request.settings.route_to_ordered || request.scalar == Scalar::Banded,
+        serial: card.serial_lanes,
         team: TeamLimits {
             form: request.settings.linalg_form,
             max_dim: card.linalg_max_dim,
@@ -97,8 +102,9 @@ pub(super) fn stage_facts(request: &KernelRequest, card: &BuildNumbers) -> Stage
         },
         in_place: !request.kind.active_set && request.kind.lanes.is_none(),
         scatter: (card.scatter_max_chunks, card.scatter_threads),
-        // the planes that rank others are a kernel's declaration; `one_unit` states them for the kernel it splits
+        // the planes that rank others and those that hold a correction are a kernel's declaration; `one_unit` states them for the kernel it splits
         winners: vec![],
+        companions: vec![],
     }
 }
 
@@ -114,12 +120,8 @@ fn one_unit(
         return Ok(vec![unit]);
     }
     let mut facts = stage_facts(request, card);
-    facts.winners = unit
-        .member
-        .declared
-        .iter()
-        .filter_map(|slot| Some((slot.name.clone(), slot.winner_of.clone()?)))
-        .collect();
+    facts.winners = ranked_pairs(&unit.member.declared);
+    facts.companions = corrected_pairs(&unit.member.declared);
     // SAFETY: `ctx` is the live context the caller holds; nothing else reads it while the stages are made.
     let found = stages(unsafe { &mut *ctx }, &unit.member.sinks, &facts).map_err(wing)?;
     match found {
@@ -177,7 +179,7 @@ fn whole_note(ctx: *mut Ctx, unit: &Pending) -> Result<Note, Refusal> {
             kernel: unit.member.name.clone(),
             cells_in: vec![],
             cells_out: vec![],
-            once: false,
+            space: StageSpace::Lanes,
             team: None,
         },
         cells: cell_records(
@@ -224,25 +226,101 @@ fn planes_under(context: &Ctx, sinks: &[u32]) -> Result<Vec<PlaneRecord>, Refusa
 
 /// The slots a stage declares: its kernel's, and the finished-count plane when the kernel finishes samples. The compensation planes
 /// of the kernel's sums, which a caller may declare for the whole kernel, are left out: the walk of the stage makes those of the
-/// sums the stage stores, so a plane another stage's sum compensates is not bound here.
-fn stage_declared(ctx: *mut Ctx, base: &Member) -> Result<Vec<DeclaredSlot>, Refusal> {
+/// sums the stage stores, so a plane another stage's sum compensates is not bound here. A correction plane of the kernel states what
+/// it corrects only in a stage that stores that plane; `made` are the correction planes the cut made, which are added for the
+/// cells this stage stores.
+fn stage_declared(
+    ctx: *mut Ctx,
+    base: &Member,
+    (stage_sinks, made): (&[u32], &[DeclaredSlot]),
+) -> Result<Vec<DeclaredSlot>, Refusal> {
     let (walk, _) = canonical(ctx, base)?;
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
-    let made = raptor_wings::cells::walk_companions(unsafe { &*ctx }, walk).map_err(wing)?;
+    let summed = raptor_wings::cells::walk_companions(unsafe { &*ctx }, walk).map_err(wing)?;
     let declared: Vec<DeclaredSlot> = base
         .declared
         .iter()
         .filter(|slot| {
-            slot.name != FINISHED_PLANE && !made.iter().any(|(_, comp)| *comp == slot.name)
+            slot.name != FINISHED_PLANE && !summed.iter().any(|(_, comp)| *comp == slot.name)
         })
         .cloned()
         .collect();
     let mut member = Member {
-        declared,
+        declared: with_corrections(ctx, declared, (stage_sinks, made)),
         ..base.clone()
     };
     member.declared.extend(finished_slot(ctx, &member));
     Ok(member.declared)
+}
+
+/// `declared` as one stage states it: a correction plane the kernel declared states what it corrects only in a stage that stores
+/// that plane (elsewhere it is a plain written plane), and the correction planes the cut made for the cells the stage stores are
+/// added.
+fn with_corrections(
+    ctx: *mut Ctx,
+    declared: Vec<DeclaredSlot>,
+    (stage_sinks, made): (&[u32], &[DeclaredSlot]),
+) -> Vec<DeclaredSlot> {
+    let held = corrections_of(ctx, &declared, stage_sinks);
+    let mut out: Vec<DeclaredSlot> = declared
+        .into_iter()
+        .map(|slot| match slot.companion_of {
+            Some(_) if !held.contains(&slot) => DeclaredSlot {
+                companion_of: None,
+                ..slot
+            },
+            _ => slot,
+        })
+        .collect();
+    out.extend(corrections_of(ctx, made, stage_sinks));
+    out
+}
+
+/// The correction planes the cut made, each as the slot that states the cell it corrects: the cut made the plane, so it is the
+/// cut that declares it, typed as the commit it wrote into the plane.
+fn cut_corrections(ctx: *mut Ctx, cut: &Cut) -> Result<Vec<DeclaredSlot>, Refusal> {
+    // SAFETY: `ctx` is the live context the caller holds; it is only read here.
+    let context = unsafe { &*ctx };
+    let commits: Vec<u32> = cut
+        .stages
+        .iter()
+        .flat_map(|stage| stage.sinks.iter().copied())
+        .collect();
+    let missing = || {
+        fault("a correction plane the cut made, written by no stage, or of a type the request does not know")
+    };
+    cut.companions
+        .iter()
+        .map(|(plane, corrected)| {
+            let commit = *commits
+                .iter()
+                .find(|&&sink| {
+                    context
+                        .str_field(sink, "name")
+                        .is_ok_and(|name| name == *plane)
+                })
+                .ok_or_else(missing)?;
+            let node = &context.nodes[commit as usize];
+            Ok(DeclaredSlot {
+                role: Role::PlaneOut,
+                name: plane.clone(),
+                dtype: *DTYPES
+                    .iter()
+                    .find(|d| d.name() == node.dtype)
+                    .ok_or_else(missing)?,
+                shape: node.shape.clone(),
+                tag: node.tag.clone(),
+                axes: super::axes_of(&raptor_ir::value::text_val(
+                    &context.field(commit, "axes").map_err(wing)?,
+                )),
+                zeroed: false,
+                counts: None,
+                winner_of: None,
+                companion_of: Some(corrected.clone()),
+                like: None,
+            })
+        })
+        .collect()
 }
 
 /// The compensation planes of the sums and keyed adds of `whole` that no stage of `stages` declares. A stage's walk declares those
@@ -414,9 +492,10 @@ fn staged(
             payload: k.payload.clone(),
         })
         .collect();
+    let made = cut_corrections(ctx, &cut)?;
     let mut wide = false;
     for stage in cut.stages.iter().filter(|stage| stage.team.is_none()) {
-        let declared = stage_declared(ctx, &unit.member)?;
+        let declared = stage_declared(ctx, &unit.member, (&stage.sinks, &made))?;
         let member = Member {
             sinks: stage.sinks.clone(),
             declared,
@@ -432,7 +511,7 @@ fn staged(
         };
         let mut sinks = stage.sinks.clone();
         let mut planes = team_planes(stage.team.as_ref(), request.scalar == Scalar::Banded);
-        if wide && stage.team.is_none() && !stage.once {
+        if wide && stage.team.is_none() && stage.space == Space::Lanes {
             if let Some(placed) = place_sinks(ctx, request, card, &sinks, &taken)? {
                 // SAFETY: `ctx` is the live context the caller holds; it is only read here.
                 planes = planes_under(unsafe { &*ctx }, &placed)?;
@@ -442,6 +521,8 @@ fn staged(
         }
         let first = index == 0;
         let team = stage.team.clone();
+        let space = space_record(stage, &cut.keyed, &unit.member.name)?;
+        let apart = space.is_apart();
         let declared = match &team {
             Some(spec) if !spec.steps.is_empty() => {
                 let mut held: Vec<DeclaredSlot> = unit
@@ -452,9 +533,9 @@ fn staged(
                     .cloned()
                     .collect();
                 held.extend(read_slots(ctx, &spec.reads)?);
-                held
+                with_corrections(ctx, held, (&stage.sinks, &made))
             }
-            _ => stage_declared(ctx, &unit.member)?,
+            _ => stage_declared(ctx, &unit.member, (&stage.sinks, &made))?,
         };
         out.push(Pending {
             member: Member {
@@ -465,17 +546,17 @@ fn staged(
             },
             segment: None,
             one_step: None,
-            // a stage that runs once has no samples to range over
-            active: unit.active.clone().filter(|_| !stage.once),
-            lanes: unit.lanes.clone().filter(|_| !stage.once),
-            boxable: unit.boxable && team.is_none() && !stage.once,
+            // a stage over the run or over the keys has no lanes to range over
+            active: unit.active.clone().filter(|_| !apart),
+            lanes: unit.lanes.clone().filter(|_| !apart),
+            boxable: unit.boxable && team.is_none() && !apart,
             team: team.clone(),
             note: Some(Note {
                 stage: StageRecord {
                     kernel: name,
                     cells_in: stage.cells_in.clone(),
                     cells_out: stage.cells_out.clone(),
-                    once: stage.once,
+                    space,
                     team: team.as_ref().map(team_record),
                 },
                 cells: if first { cells.clone() } else { vec![] },
@@ -577,6 +658,24 @@ fn team_planes(team: Option<&TeamSpec>, banded: bool) -> Vec<PlaneRecord> {
         .collect()
 }
 
+/// What the unit of a stage ranges over, as the answer records it. A stage over keys states a keyed plane that keeps its axes: a value
+/// per key reads keyed planes that all keep those axes, so any one of them names the keys.
+fn space_record(stage: &Stage, keyed: &[Keyed], kernel: &str) -> Result<StageSpace, Refusal> {
+    Ok(match &stage.space {
+        Space::Lanes => StageSpace::Lanes,
+        Space::Run => StageSpace::Run,
+        Space::Keys(kept) => {
+            let plane = keyed.iter().find(|k| &k.kept == kept);
+            let plane = plane.ok_or_else(|| {
+                nib(format!(
+                    "{kernel}: a stage over the keys {kept:?} that no keyed plane the kernel folds keeps"
+                ))
+            })?;
+            StageSpace::Keys(keyed_record(plane))
+        }
+    })
+}
+
 /// A keyed plane as the answer records it.
 fn keyed_record(keyed: &Keyed) -> KeyedRecord {
     KeyedRecord {
@@ -646,6 +745,7 @@ fn read_slots(ctx: *mut Ctx, reads: &[u32]) -> Result<Vec<DeclaredSlot>, Refusal
                 counts: None,
                 like: None,
                 winner_of: None,
+                companion_of: None,
             })
         })
         .collect()
@@ -803,7 +903,7 @@ mod tests {
             .new_node("Assign", "(('name', 'z'), ('value', #0))", &[x])
             .unwrap();
         let request = KernelRequest::from_json(&format!(
-            r#"{{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [{sum}, {keyed}], "declared": [{{"role": "PlaneOut", "name": "s_c", "dtype": "F64", "shape": [], "axes": [{{"label": "k"}}], "zeroed": true}}], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+            r#"{{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [{sum}, {keyed}], "declared": [{{"role": "PlaneOut", "name": "s_c", "dtype": "F64", "shape": [], "axes": [{{"label": "k"}}], "zeroed": true, "companion_of": "s"}}], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
         ))
         .unwrap();
         let RequestBody::Plain(whole) = &request.body else {

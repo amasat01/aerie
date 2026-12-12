@@ -20,7 +20,7 @@ extern "C" {
 /* The abi number of the entry table, the one source of it: the library reads it from this file when
    it is built. Rule: a table whose shape (fields or their signatures) changes moves this number.
    ob_open refuses any other number by name. */
-#define OB_ABI 13
+#define OB_ABI 14
 
 /* The version of the typed contract the caller was built for (the JSON a render takes, with its
    closed schema). A library carries its own in the table; ob_open refuses any other version by
@@ -59,7 +59,8 @@ typedef struct {
     int (*state)(rx_ctx*, const char*, const char*, char*, size_t, size_t*);
     int (*merge)(rx_ctx*, const char*, size_t, char*, size_t, size_t*);
     int (*raise)(rx_ctx*, const char*, size_t, char*, size_t, size_t*);
-    int (*author)(rx_ctx*, const rx_node*, size_t, const char*, char*, size_t, size_t*);
+    int (*author)(
+        rx_ctx*, const rx_node*, size_t, const char*, const char*, size_t, char*, size_t, size_t*);
     const char* (*last_code)(const rx_ctx*);
 } ob_table;
 
@@ -115,8 +116,11 @@ int ob_lower(rx_ctx* ctx, ob_backend* lib, const char* dump, size_t n_dump, cons
 /* The one C++ text of a set of units built into one library: the headers and the self-check exports
    block once, then the library record over all the units in the order given. units is JSON: {"v":
    1, "units": [<the meta object of each unit, as an answer of ob_lower carries it>, ...],
-   "exports": [five layout sizes]} where "exports" is optional (without it the block states the
-   sizes the headers it is compiled with give; nothing is read from the environment). A set is built
+   "answers": [units of each answer, in order], "exports": [five layout sizes]} where "answers" is
+   optional (the counts sum to the units; without it the units are one answer: a derived unit
+   states its primal's index within its own answer, and the table starts each answer after the
+   ones before it) and "exports" is optional (without it the block states the sizes the headers it
+   is compiled with give; nothing is read from the environment). A set is built
    from units that came with the block asked off (the request member exports_block false), so the
    block is in the library once. An empty list, two units of one name and a record that does not
    read are refused, saying why in rx_last_error(ctx). The text is written into buf as ob_facts
@@ -197,14 +201,16 @@ int ob_raise(rx_ctx* ctx, ob_backend* lib, const char* request, size_t n_request
     size_t cap, size_t* len);
 
 /* The C++ text of one kernel as an author would write it: roots are the kernel's statements (nodes
-   of ctx, in the order the kernel lists them) and name the function the text defines. The library
-   loads the nodes into a context of its own and answers the includes and one function; raising that
-   text gives back the same IR. A construct with no author spelling refuses the call, naming the
-   kernel and the construct, and writes no text. The text and its length are written as ob_facts
-   writes its text (RX_TRUNC when cap is too small, len filled in); a refusal says why in
-   rx_last_error(ctx), starting with "author". */
+   of ctx, in the order the kernel lists them) and name the function the text defines. companions
+   is the correction planes the kernel declares, a JSON array of [correction plane, plane it
+   corrects] pairs ("[]" for none); a compensated accumulate whose plane has no pair is refused by
+   name. The library loads the nodes into a context of its own and answers the includes and one
+   function; raising that text gives back the same IR. A construct with no author spelling refuses
+   the call, naming the kernel and the construct, and writes no text. The text and its length are
+   written as ob_facts writes its text (RX_TRUNC when cap is too small, len filled in); a refusal
+   says why in rx_last_error(ctx), starting with "author". */
 int ob_author(rx_ctx* ctx, ob_backend* lib, const rx_node* roots, size_t n_roots, const char* name,
-    char* buf, size_t cap, size_t* len);
+    const char* companions, size_t n_companions, char* buf, size_t cap, size_t* len);
 
 /* The manifest side. These three calls need no opened library: they say what a valid manifest is,
    so that a caller passes folder paths and raw target names and gets back checked facts. Each

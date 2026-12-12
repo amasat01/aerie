@@ -343,7 +343,7 @@ static int dump_roots(
 }
 
 int ob_author(rx_ctx* ctx, ob_backend* lib, const rx_node* roots, size_t n_roots, const char* name,
-    char* buf, size_t cap, size_t* len)
+    const char* companions, size_t n_companions, char* buf, size_t cap, size_t* len)
 {
     rx_ctx* inner = lib->table->ctx_new();
     if (!inner)
@@ -355,7 +355,8 @@ int ob_author(rx_ctx* ctx, ob_backend* lib, const rx_node* roots, size_t n_roots
     if (status == RX_OK)
         status = load_unit(ctx, lib->table, inner, dump, n_dump, "", &inside);
     if (status == RX_OK) {
-        status = lib->table->author(inner, inside, n_roots, name, buf, cap, len);
+        status = lib->table->author(
+            inner, inside, n_roots, name, companions, n_companions, buf, cap, len);
         if (status != RX_OK && status != RX_TRUNC)
             status = forward(ctx, lib->table, inner, status, "author");
     }

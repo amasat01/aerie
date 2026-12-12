@@ -35,9 +35,11 @@ fn answer(kernel: &str, set: bool) -> KernelAnswer {
 /// The input of the set text over the units of the answers, in order.
 fn input(answers: &[&KernelAnswer]) -> String {
     let units = answers.iter().flat_map(|a| &a.units).map(|u| u.meta.put());
+    let counts = answers.iter().map(|a| Json::Num(a.units.len().to_string()));
     Json::Obj(vec![
         ("v".into(), Json::Num("1".into())),
         ("units".into(), Json::Arr(units.collect())),
+        ("answers".into(), Json::Arr(counts.collect())),
     ])
     .to_text()
 }
@@ -290,6 +292,24 @@ fn the_text_over_three_kernels_has_one_block_and_one_record_and_compiles() {
     let dir = scratch("compile");
     std::fs::write(dir.join("set.cpp"), &text).unwrap();
     tools.object(&dir.join("set.cpp"), &dir.join("set.o"), true);
+}
+
+#[test]
+fn a_derived_unit_names_its_primal_by_its_place_in_the_table_of_all_the_answers() {
+    let (first, derived) = (answer(KERNELS[0], true), answer("pend_recorded_host", true));
+    let of_unit = |text: &str| -> Vec<String> {
+        let tails = text.split("M(of_unit, ").skip(1);
+        tails
+            .map(|t| t.split(')').next().unwrap().to_string())
+            .collect()
+    };
+    // alone, the answer is the table: its derived units name the primal at 0
+    let alone = set_text(&input(&[&derived])).expect("the set text");
+    assert_eq!(of_unit(&alone), ["0", "0"]);
+    // beside another answer, the table puts that answer's units first
+    let after = first.units.len().to_string();
+    let joined = set_text(&input(&[&first, &derived])).expect("the set text");
+    assert_eq!(of_unit(&joined), [after.clone(), after]);
 }
 
 #[test]

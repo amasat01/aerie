@@ -279,6 +279,7 @@ fn shared_numbers() -> BuildNumbers {
         tile_min: 64,
         tile_max: 1024,
         interchanges_loops: true,
+        serial_lanes: false,
         // a matrix up to this order is held by one thread; larger ones take a team
         linalg_max_dim: 32,
         linalg_team_max_dim: 4096,

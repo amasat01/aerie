@@ -5,7 +5,7 @@
 //! The units of a group are planned as one, so a derived kernel of them is stated against the slot table of that plan (`planned`).
 use super::request::{Body, DeclaredSlot, KernelRequest, Member, UnitAnswer};
 use super::unit_meta::{DispatchStrategy, Slot as MetaSlot, SlotRole, UnitMeta};
-use super::{canonical, finished_slot, walk_of, wing, Cards, Pending};
+use super::{canonical, corrections, corrections_of, finished_slot, walk_of, wing, Cards, Pending};
 use aether_writers::contract::types::{Access, Dtype, Segment};
 use aether_writers::refuse::{fault, not_written, Refusal};
 use aether_writers::spell::binding_name;
@@ -95,8 +95,9 @@ fn split_of(
     member: &Member,
     find: Find,
 ) -> Result<Option<(SegmentedDispatch, bool)>, Refusal> {
+    // the probe walk binds no declared plane but the correction planes, which a walk of a compensated accumulate needs
     let bare = Member {
-        declared: vec![],
+        declared: corrections(&member.declared),
         force: None,
         exempt: vec![FUSED_STEPS_PLANE.to_string()],
         ..member.clone()
@@ -147,14 +148,20 @@ fn branches(
     let mut units = vec![];
     for branch in 0..split.branches {
         // SAFETY: the caller's context is not read elsewhere while the units are made.
-        let made = branch_sinks(unsafe { &mut *ctx }, &member.sinks, &split, branch, !fixed);
+        let made = branch_sinks(unsafe { &mut *ctx }, &member.sinks, &split, branch, !fixed)
+            .map_err(wing)?;
         let segment = Segment {
             offsets_binding: binding_name("lookup", 0, &offsets)?,
             j: branch as i64,
         };
         let name = ours.branches[branch].clone();
         units.push(Pending {
-            member: unit_member(ctx, name, made.map_err(wing)?, Some((&offsets, !fixed))),
+            member: unit_member(
+                ctx,
+                (name, corrections_of(ctx, &member.declared, &made)),
+                made,
+                Some((&offsets, !fixed)),
+            ),
             segment: Some(segment),
             one_step: None,
             active: None,
@@ -172,7 +179,7 @@ fn branches(
         // SAFETY: the caller's context is not read elsewhere while the unit is made.
         let sinks = class_sinks(unsafe { &mut *ctx }, &split).map_err(wing)?;
         units.push(Pending {
-            member: unit_member(ctx, classify, sinks, None),
+            member: unit_member(ctx, (classify, vec![]), sinks, None),
             segment: None,
             one_step: None,
             active: None,
@@ -332,7 +339,7 @@ pub(super) fn sweep_request(
 /// when the branch is guarded), and the finished-count plane for a finishing one.
 fn unit_member(
     ctx: *mut Ctx,
-    name: String,
+    (name, corrections): (String, Vec<DeclaredSlot>),
     sinks: Vec<u32>,
     branch: Option<(&str, bool)>,
 ) -> Member {
@@ -342,6 +349,7 @@ fn unit_member(
         declared: branch
             .iter()
             .map(|(offsets, _)| DeclaredSlot::lookup(offsets, Dtype::I64))
+            .chain(corrections)
             .collect(),
         force: branch
             .filter(|(_, guarded)| *guarded)

@@ -85,6 +85,9 @@ pub struct BuildNumbers {
     /// Whether the target runs the loops of a kernel interchanged across lanes (the lane loop inside each trip); a target that
     /// runs one sample at a time states false, and its wide values are never placed in scratch planes for the sake of the lanes.
     pub interchanges_loops: bool,
+    /// Whether the target runs the lanes of a launch one after another in lane order: an accumulate of the ordered contract is
+    /// then its plain accumulate and is not cut into the stages of the ordered scatter.
+    pub serial_lanes: bool,
     /// The widest matrix one thread holds.
     pub linalg_max_dim: i64,
     /// The largest extent a team of threads works on.

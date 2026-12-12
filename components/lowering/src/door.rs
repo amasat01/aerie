@@ -3,7 +3,7 @@
 //! `table::<Backend>()`, so every library offers the same door.
 use crate::backend::Backend;
 use crate::{facts, lower, tool};
-use aether_writers::contract::Json;
+use aether_writers::contract::{Contract, Json};
 use aether_writers::refuse::{bad, fault, Refusal, RefusalKind};
 use aether_writers::RxCtx;
 use raptor_ir::canon::rx_canonical;
@@ -124,12 +124,15 @@ pub struct AerieV1 {
     pub raise:
         extern "C" fn(*mut Ctx, *const c_char, usize, *mut c_char, usize, *mut usize) -> c_int,
     /// Writes the C++ text of the kernel whose statements are the given nodes of the context, as an author would write it, under
-    /// the function name given, into the caller's buffer, as `lower` does.
+    /// the function name given and the correction planes the kernel declares (a JSON array of [correction plane, plane it corrects]
+    /// pairs, with its length), into the caller's buffer, as `lower` does.
     pub author: unsafe extern "C" fn(
         *mut Ctx,
         *const u32,
         usize,
         *const c_char,
+        *const c_char,
+        usize,
         *mut c_char,
         usize,
         *mut usize,
@@ -629,25 +632,54 @@ extern "C" fn raise<B: Backend>(
     })
 }
 
+/// The correction planes of a kernel from their JSON text: an array of [correction plane, plane it corrects] pairs.
+fn correction_pairs(text: &str) -> Result<Vec<(String, String)>, Refusal> {
+    let pair = |item: &Json| match item.arr() {
+        [correction, corrected] => correction
+            .str()
+            .zip(corrected.str())
+            .map(|(a, b)| (a.to_string(), b.to_string())),
+        _ => None,
+    };
+    Contract::parse(text)?
+        .0
+        .arr()
+        .iter()
+        .map(|item| {
+            pair(item).ok_or_else(|| {
+                bad("companions: a pair of two texts, [correction plane, plane it corrects]")
+            })
+        })
+        .collect()
+}
+
 /// Writes the author-form C++ text of the kernel whose statements are `roots`; a construct with no author spelling is refused
-/// naming the kernel, under the status of its kind.
+/// naming the kernel, under the status of its kind. `companions` are the correction planes the kernel declares.
 ///
 /// # Safety
-/// `ctx` is a live context, `roots` points at `n` nodes of it and `name` is a NUL-terminated text.
+/// `ctx` is a live context, `roots` points at `n` nodes of it, `name` is a NUL-terminated text and `companions` is valid for
+/// `n_companions` bytes.
 unsafe extern "C" fn author(
     ctx: *mut Ctx,
     roots: *const u32,
     n: usize,
     name: *const c_char,
+    companions: *const c_char,
+    n_companions: usize,
     buf: *mut c_char,
     cap: usize,
     len: *mut usize,
 ) -> c_int {
-    if ctx.is_null() || len.is_null() || name.is_null() || (roots.is_null() && n > 0) {
+    if ctx.is_null()
+        || len.is_null()
+        || name.is_null()
+        || (roots.is_null() && n > 0)
+        || (companions.is_null() && n_companions > 0)
+    {
         return RX_BADARG;
     }
-    // SAFETY: the caller passes `n` readable nodes at `roots` and a NUL-terminated `name`.
-    let (nodes, name) = unsafe {
+    // SAFETY: the caller passes `n` readable nodes at `roots`, a NUL-terminated `name` and `n_companions` bytes at `companions`.
+    let (nodes, name, companions) = unsafe {
         (
             if n == 0 {
                 &[][..]
@@ -655,13 +687,23 @@ unsafe extern "C" fn author(
                 std::slice::from_raw_parts(roots, n)
             },
             CStr::from_ptr(name).to_str(),
+            if n_companions == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(companions.cast::<u8>(), n_companions)
+            },
         )
     };
-    let Ok(name) = name else {
+    let (Ok(name), Ok(companions)) = (name, std::str::from_utf8(companions)) else {
         return RX_BADARG;
     };
     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        aether_writers::author::kernel_text(ctx as *mut RxCtx, nodes, name)
+        let companions = if companions.is_empty() {
+            vec![]
+        } else {
+            correction_pairs(companions)?
+        };
+        aether_writers::author::kernel_text(ctx as *mut RxCtx, nodes, name, &companions)
     }))
     .unwrap_or_else(|_| Err(fault("panic in author")));
     match done {

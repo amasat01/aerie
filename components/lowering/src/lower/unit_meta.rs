@@ -241,6 +241,14 @@ closed! {
     }
 }
 closed! {
+    /// What the unit of a stage ranges over.
+    pub enum StageSpace {
+        /** The lanes of the launch. */ Lanes = 0 => "EG_STAGE_LANES",
+        /** The run, once, after the cells it reads are folded. */ Run = 1 => "EG_STAGE_RUN",
+        /** The keys of a keyed plane, once each, after the plane is folded. */ Keys = 2 => "EG_STAGE_KEYS",
+    }
+}
+closed! {
     /// What one block of a team stage's launch stands for.
     pub enum TeamGrid {
         /** Lanes. */ Lanes = 0 => "EG_GRID_LANES",
@@ -796,8 +804,10 @@ record! {
         pub cells_in: Vec<String>,
         /// The cells it stores.
         pub cells_out: Vec<String>,
-        /// Whether it runs once per run, over no samples, after the cells it reads are folded.
-        pub once: bool,
+        /// What it ranges over.
+        pub space: StageSpace,
+        /// With space keys: the index in the keyed table of the plane whose keys it ranges over.
+        pub keyed: Option<usize>,
         /// The team it runs on.
         pub team: Option<Team>,
     }

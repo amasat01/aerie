@@ -9,9 +9,20 @@
  * A Door is made from an opened backend library (the handle backend_open answers): the door's
  * functions are looked up by name in that library, so this extension links no runtime, and a
  * library that states no runtime (it exports no eg_ function) refuses with NotWritten. The backend
- * must stay open while its Doors and their handles live. The interpreter lock stays held during
- * every call: the deleter of a DLPack tensor, which the door runs on the calling thread, may need
- * it, and so does a host node's Python callable, which the door also runs on the calling thread. */
+ * must stay open while its Doors and their handles live. The interpreter lock is released during
+ * every call that can wait or run work, because the door admits one calling thread per context and
+ * a second thread waits for it: were that wait to hold the interpreter lock, the first thread could
+ * never take it back for a host node's Python callable or the deleter of a DLPack tensor, which
+ * the door runs on the calling thread; both take the lock again (PyGILState_Ensure) for their own
+ * span.
+ *
+ * The converse holds as well: no thread waits for a door lock while it holds the interpreter lock,
+ * because the thread that holds the door's lock may be waiting for the interpreter lock (a host
+ * node's callable, a deleter). So every call of the door is made without it, the reason of a
+ * refusal and the release of a context included, and so is the release of a tensor the door
+ * exported: the consumer calls its deleter with the interpreter lock held (a NumPy array dropped),
+ * and the tensor handed out here carries a deleter of this file that lets go of it first. The
+ * door's own rule, that it never runs a deleter under its lock, is stated at its lock. */
 #include "module.h"
 
 #include "eagle/door/eg_door.h"
@@ -26,6 +37,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The status of a door call made with the interpreter lock released (see the head of this file).
+ * The arguments are plain C values: nothing in a call expression may touch a Python object. */
+#define WITHOUT_GIL(call)                                                                          \
+    ({                                                                                             \
+        eg_status status_;                                                                         \
+        Py_BEGIN_ALLOW_THREADS status_ = (call);                                                   \
+        Py_END_ALLOW_THREADS status_;                                                              \
+    })
 
 /* A function taking keywords, as the method table wants it. */
 #define KEYWORD_CALL(f) ((PyCFunction)(void (*)(void))(f))
@@ -276,7 +296,9 @@ static void door_raise(Door* d, eg_status st)
     Py_XDECREF(type);
     Py_XDECREF(value);
     Py_XDECREF(traceback);
-    char* text = door_reason(d);
+    PyThreadState* saved = PyEval_SaveThread();
+    char* text           = door_reason(d);
+    PyEval_RestoreThread(saved);
     if (st >= EG_NOT_WRITTEN && st <= EG_FAULT)
         PyErr_SetString(door_errors[st - 1], text ? text : "the door stored no reason");
     else
@@ -370,23 +392,23 @@ static eg_status handle_release(Door* d, Kind kind, void* ptr)
 {
     switch (kind) {
     case KIND_UNIT:
-        return d->fn.eg_unit_free(d->ctx, ptr);
+        return WITHOUT_GIL(d->fn.eg_unit_free(d->ctx, ptr));
     case KIND_PLANE:
-        return d->fn.eg_plane_free(d->ctx, ptr);
+        return WITHOUT_GIL(d->fn.eg_plane_free(d->ctx, ptr));
     case KIND_PLAN:
-        return d->fn.eg_plan_free(d->ctx, ptr);
+        return WITHOUT_GIL(d->fn.eg_plan_free(d->ctx, ptr));
     case KIND_RUNNER:
-        return d->fn.eg_runner_free(d->ctx, ptr);
+        return WITHOUT_GIL(d->fn.eg_runner_free(d->ctx, ptr));
     case KIND_GRAPH:
-        return d->fn.eg_graph_free(d->ctx, ptr);
+        return WITHOUT_GIL(d->fn.eg_graph_free(d->ctx, ptr));
     case KIND_FFT:
-        return d->fn.eg_fft_free(d->ctx, ptr);
+        return WITHOUT_GIL(d->fn.eg_fft_free(d->ctx, ptr));
     case KIND_HOST_NODE:
-        return d->fn.eg_host_node_free(d->ctx, ptr);
+        return WITHOUT_GIL(d->fn.eg_host_node_free(d->ctx, ptr));
     case KIND_EVENT:
-        return d->fn.eg_event_free(d->ctx, ptr);
+        return WITHOUT_GIL(d->fn.eg_event_free(d->ctx, ptr));
     default:
-        return d->fn.eg_gemm_free(d->ctx, ptr);
+        return WITHOUT_GIL(d->fn.eg_gemm_free(d->ctx, ptr));
     }
 }
 
@@ -724,7 +746,7 @@ static void Door_dealloc(PyObject* o)
     PyTypeObject* t = Py_TYPE(o);
     Door* d         = (Door*)o;
     if (d->ctx)
-        d->fn.eg_ctx_free(d->ctx);
+        (void)WITHOUT_GIL(d->fn.eg_ctx_free(d->ctx));
     pthread_mutex_destroy(&d->launch_lock);
     pthread_mutex_destroy(&d->kept_lock);
     free(d->recorded);
@@ -747,7 +769,7 @@ static PyObject* m_ctx_free(PyObject* self, PyObject* args)
     if (d->ctx) {
         /* with a DLPack export outstanding the door only closes the context; the pointer is not
          * used again either way */
-        d->fn.eg_ctx_free(d->ctx);
+        (void)WITHOUT_GIL(d->fn.eg_ctx_free(d->ctx));
         d->ctx = NULL;
     }
     Py_RETURN_NONE;
@@ -760,13 +782,13 @@ static PyObject* m_error(PyObject* self, PyObject* args)
     size_t len = 0;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_error(d->ctx, NULL, 0, &len)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_error(d->ctx, NULL, 0, &len))) < 0)
         return NULL;
     char* text = PyMem_Malloc(len + 1);
     if (!text)
         return PyErr_NoMemory();
     PyObject* res = NULL;
-    if (door_check(d, d->fn.eg_error(d->ctx, text, len + 1, &len)) == 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_error(d->ctx, text, len + 1, &len))) == 0)
         res = PyUnicode_DecodeUTF8(text, (Py_ssize_t)len, "strict");
     PyMem_Free(text);
     return res;
@@ -781,7 +803,7 @@ static PyObject* m_ctx_info(PyObject* self, PyObject* args)
     struct eg_ctx_info info = { .struct_size = sizeof info };
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_ctx_info(d->ctx, &info)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_ctx_info(d->ctx, &info))) < 0)
         return NULL;
     return Py_BuildValue("{s:I,s:I,s:i,s:K,s:i,s:i,s:L,s:i,s:i,s:i,s:i,s:i}", "abi_major",
         info.abi_major, "abi_minor", info.abi_minor, "device", info.device, "capabilities",
@@ -797,7 +819,7 @@ static PyObject* m_host_threads(PyObject* self, PyObject* args)
     int threads;
     if (!PyArg_ParseTuple(args, "i", &threads) || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_host_threads(d->ctx, threads)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_host_threads(d->ctx, threads))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -834,7 +856,7 @@ static PyObject* m_unit_load(PyObject* self, PyObject* args, PyObject* kw)
         .n_deps                                    = (int32_t)n_deps };
     eg_unit* unit                 = NULL;
     PyObject* res                 = NULL;
-    if (door_check(d, d->fn.eg_unit_load(d->ctx, &desc, &unit)) == 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_unit_load(d->ctx, &desc, &unit))) == 0)
         res = handle_make(d, KIND_UNIT, unit);
     PyMem_Free(deps);
     return res;
@@ -850,12 +872,13 @@ static PyObject* m_unit_made_slots(PyObject* self, PyObject* args)
     int32_t n = 0;
     if (!PyArg_ParseTuple(args, "O", &ounit) || !door_ready(d)
         || handle_ptr(d, ounit, KIND_UNIT, &unit) < 0
-        || door_check(d, d->fn.eg_unit_made_slots(d->ctx, unit, 0, NULL, &n)) < 0)
+        || door_check(d, WITHOUT_GIL(d->fn.eg_unit_made_slots(d->ctx, unit, 0, NULL, &n))) < 0)
         return NULL;
     int32_t* slots = n > 0 ? PyMem_Malloc((size_t)n * sizeof *slots) : NULL;
     if (n > 0 && !slots)
         return PyErr_NoMemory();
-    if (n > 0 && door_check(d, d->fn.eg_unit_made_slots(d->ctx, unit, n, slots, &n)) < 0) {
+    if (n > 0
+        && door_check(d, WITHOUT_GIL(d->fn.eg_unit_made_slots(d->ctx, unit, n, slots, &n))) < 0) {
         PyMem_Free(slots);
         return NULL;
     }
@@ -876,12 +899,13 @@ static PyObject* m_unit_slot_names(PyObject* self, PyObject* args)
     int32_t n = 0;
     if (!PyArg_ParseTuple(args, "O", &ounit) || !door_ready(d)
         || handle_ptr(d, ounit, KIND_UNIT, &unit) < 0
-        || door_check(d, d->fn.eg_unit_slot_names(d->ctx, unit, 0, NULL, &n)) < 0)
+        || door_check(d, WITHOUT_GIL(d->fn.eg_unit_slot_names(d->ctx, unit, 0, NULL, &n))) < 0)
         return NULL;
     const char** names = n > 0 ? PyMem_Malloc((size_t)n * sizeof *names) : NULL;
     if (n > 0 && !names)
         return PyErr_NoMemory();
-    if (n > 0 && door_check(d, d->fn.eg_unit_slot_names(d->ctx, unit, n, names, &n)) < 0) {
+    if (n > 0
+        && door_check(d, WITHOUT_GIL(d->fn.eg_unit_slot_names(d->ctx, unit, n, names, &n))) < 0) {
         PyMem_Free(names);
         return NULL;
     }
@@ -991,8 +1015,9 @@ static PyObject* m_plane_wrap(PyObject* self, PyObject* args, PyObject* kw)
     if (offer_open(array, stream, &offer) < 0)
         return NULL;
     eg_plane* plane = NULL;
-    const int taken = door_check(d, d->fn.eg_plane_wrap(d->ctx, offer.tensor, &plane)) == 0;
-    PyObject* res   = taken ? handle_make(d, KIND_PLANE, plane) : NULL;
+    const int taken
+        = door_check(d, WITHOUT_GIL(d->fn.eg_plane_wrap(d->ctx, offer.tensor, &plane))) == 0;
+    PyObject* res = taken ? handle_make(d, KIND_PLANE, plane) : NULL;
     offer_close(&offer, taken);
     return res;
 }
@@ -1085,7 +1110,7 @@ static PyObject* m_plan_new(PyObject* self, PyObject* args, PyObject* kw)
             .part_base                            = base,
             .part_count                           = count };
         eg_plan* plan            = NULL;
-        if (door_check(d, d->fn.eg_plan_new(d->ctx, &desc, &plan)) == 0)
+        if (door_check(d, WITHOUT_GIL(d->fn.eg_plan_new(d->ctx, &desc, &plan))) == 0)
             res = handle_make(d, KIND_PLAN, plan);
     }
     PyMem_Free(base);
@@ -1110,7 +1135,7 @@ static PyObject* m_bind(PyObject* self, PyObject* args, PyObject* kw)
     if (handle_ptr(d, oplan, KIND_PLAN, &plan) < 0
         || bind_parse(d, &b, slots, planes, uslots, uvalues) < 0)
         return NULL;
-    int bad = door_check(d, d->fn.eg_bind(d->ctx, plan, &b.desc)) < 0;
+    int bad = door_check(d, WITHOUT_GIL(d->fn.eg_bind(d->ctx, plan, &b.desc))) < 0;
     bind_free(&b);
     if (bad)
         return NULL;
@@ -1129,7 +1154,7 @@ static PyObject* m_clear(PyObject* self, PyObject* args)
     if (handle_ptr(d, oplan, KIND_PLAN, &plan) < 0
         || seq_ints(oslots, sizeof(int32_t), &slots, &n) < 0)
         return NULL;
-    int bad = door_check(d, d->fn.eg_clear(d->ctx, plan, (int32_t)n, slots)) < 0;
+    int bad = door_check(d, WITHOUT_GIL(d->fn.eg_clear(d->ctx, plan, (int32_t)n, slots))) < 0;
     PyMem_Free(slots);
     if (bad)
         return NULL;
@@ -1149,7 +1174,7 @@ static PyObject* m_set_count(PyObject* self, PyObject* args)
         PyErr_SetString(PyExc_OverflowError, "a count does not fit 32 bits");
         return NULL;
     }
-    if (door_check(d, d->fn.eg_set_count(d->ctx, plan, (uint32_t)count)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_set_count(d->ctx, plan, (uint32_t)count))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1164,7 +1189,7 @@ static PyObject* m_launch(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &oplan) || !door_ready(d)
         || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_launch(d->ctx, plan, &tiles)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_launch(d->ctx, plan, &tiles))) < 0)
         return NULL;
     return PyLong_FromUnsignedLongLong(tiles);
 }
@@ -1185,7 +1210,8 @@ static PyObject* m_launch_block(PyObject* self, PyObject* args)
         PyErr_SetString(PyExc_OverflowError, "block does not fit 32 bits");
         return NULL;
     }
-    if (door_check(d, d->fn.eg_launch_block(d->ctx, plan, (uint32_t)block, &tiles)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_launch_block(d->ctx, plan, (uint32_t)block, &tiles)))
+        < 0)
         return NULL;
     return PyLong_FromUnsignedLongLong(tiles);
 }
@@ -1199,14 +1225,17 @@ static PyObject* m_plan_partitions(PyObject* self, PyObject* args)
     int32_t n = 0;
     if (!PyArg_ParseTuple(args, "O", &oplan) || !door_ready(d)
         || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0
-        || door_check(d, d->fn.eg_plan_partitions(d->ctx, plan, 0, NULL, NULL, &n)) < 0)
+        || door_check(d, WITHOUT_GIL(d->fn.eg_plan_partitions(d->ctx, plan, 0, NULL, NULL, &n)))
+            < 0)
         return NULL;
     int64_t* span = PyMem_Malloc((size_t)(n > 0 ? 2 * n : 1) * sizeof *span);
     if (!span)
         return PyErr_NoMemory();
     int64_t *base = span, *count = span + n;
     PyObject* parts = NULL;
-    if (n == 0 || door_check(d, d->fn.eg_plan_partitions(d->ctx, plan, n, base, count, &n)) == 0) {
+    if (n == 0
+        || door_check(d, WITHOUT_GIL(d->fn.eg_plan_partitions(d->ctx, plan, n, base, count, &n)))
+            == 0) {
         parts = PyTuple_New(n);
         for (int32_t i = 0; parts && i < n; ++i) {
             PyObject* pair = Py_BuildValue("(LL)", (long long)base[i], (long long)count[i]);
@@ -1230,7 +1259,7 @@ static PyObject* m_plan_tiles(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &oplan) || !door_ready(d)
         || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_plan_tiles(d->ctx, plan, &tiles, &tile_size)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_plan_tiles(d->ctx, plan, &tiles, &tile_size))) < 0)
         return NULL;
     return Py_BuildValue("(KK)", (unsigned long long)tiles, (unsigned long long)tile_size);
 }
@@ -1245,7 +1274,8 @@ static PyObject* m_plan_device_capacity(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &oplan) || !door_ready(d)
         || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_plan_device_capacity(d->ctx, plan, &resident, &wave)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_plan_device_capacity(d->ctx, plan, &resident, &wave)))
+        < 0)
         return NULL;
     return Py_BuildValue("(LL)", (long long)resident, (long long)wave);
 }
@@ -1344,7 +1374,7 @@ static PyObject* m_runner_new(PyObject* self, PyObject* args, PyObject* kw)
         .step_graphs                            = steps,
         .n_step_graphs                          = (int32_t)n_steps };
     eg_runner* runner          = NULL;
-    if (door_check(d, d->fn.eg_runner_new(d->ctx, &desc, &runner)) == 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_runner_new(d->ctx, &desc, &runner))) == 0)
         res = handle_make(d, KIND_RUNNER, runner);
 done:
     PyMem_Free(plans);
@@ -1383,7 +1413,7 @@ static PyObject* m_run(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &orunner) || !door_ready(d)
         || handle_ptr(d, orunner, KIND_RUNNER, &runner) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_run(d->ctx, runner, &r)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_run(d->ctx, runner, &r))) < 0)
         return NULL;
     /* the launches by steps per launch and the live samples per branch at the last look only, as
      * the door counts them: bin i of the first holds 2^i <= k < 2^(i+1) */
@@ -1416,7 +1446,7 @@ static PyObject* m_run_events(PyObject* self, PyObject* args)
         || handle_ptr_or_none(d, ot, KIND_PLANE, &t_stop) < 0
         || handle_ptr_or_none(d, os, KIND_PLANE, &status) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_run_events(d->ctx, runner, t_stop, status)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_run_events(d->ctx, runner, t_stop, status))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1432,7 +1462,7 @@ static PyObject* m_runner_graph(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &orunner) || !door_ready(d)
         || handle_ptr(d, orunner, KIND_RUNNER, &runner) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_runner_graph(d->ctx, runner, &graph)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_runner_graph(d->ctx, runner, &graph))) < 0)
         return NULL;
     return handle_make(d, KIND_GRAPH, graph);
 }
@@ -1462,7 +1492,8 @@ static PyObject* m_reverse(PyObject* self, PyObject* args)
         bind_free(&seeds);
         return NULL;
     }
-    int bad = door_check(d, d->fn.eg_reverse(d->ctx, runner, &seeds.desc, &grads.desc)) < 0;
+    int bad = door_check(d, WITHOUT_GIL(d->fn.eg_reverse(d->ctx, runner, &seeds.desc, &grads.desc)))
+        < 0;
     bind_free(&seeds);
     bind_free(&grads);
     if (bad)
@@ -1498,7 +1529,7 @@ static PyObject* m_reduce(PyObject* self, PyObject* args, PyObject* kw)
         .op                                     = op,
         .policy                                 = policy,
         .index                                  = index };
-    if (door_check(d, d->fn.eg_reduce(d->ctx, &desc)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_reduce(d->ctx, &desc))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1526,7 +1557,7 @@ static PyObject* m_scan(PyObject* self, PyObject* args, PyObject* kw)
         .out                                  = out,
         .op                                   = op,
         .index                                = index };
-    if (door_check(d, d->fn.eg_scan(d->ctx, &desc)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_scan(d->ctx, &desc))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1545,7 +1576,7 @@ static PyObject* m_compact(PyObject* self, PyObject* args)
         return NULL;
     struct eg_compact_desc desc
         = { .struct_size = sizeof desc, .keep = keep, .kept = kept, .count = count };
-    if (door_check(d, d->fn.eg_compact(d->ctx, &desc)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_compact(d->ctx, &desc))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1566,7 +1597,7 @@ static PyObject* m_order_by_key(PyObject* self, PyObject* args)
     struct eg_order_desc desc = {
         .struct_size = sizeof desc, .keys = keys, .order = order, .starts = starts, .bound = bound
     };
-    if (door_check(d, d->fn.eg_order_by_key(d->ctx, &desc)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_order_by_key(d->ctx, &desc))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1606,7 +1637,7 @@ static PyObject* m_reorder(PyObject* self, PyObject* args)
             .n_planes                                = (uint32_t)count,
             .planes                                  = planes,
             .order                                   = order };
-        if (door_check(d, d->fn.eg_reorder(d->ctx, &desc)) == 0) {
+        if (door_check(d, WITHOUT_GIL(d->fn.eg_reorder(d->ctx, &desc))) == 0) {
             Py_INCREF(Py_None);
             result = Py_None;
         }
@@ -1623,7 +1654,7 @@ static PyObject* m_copy(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "OO", &osrc, &odst) || !door_ready(d)
         || handle_ptr(d, osrc, KIND_PLANE, &src) < 0 || handle_ptr(d, odst, KIND_PLANE, &dst) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_copy(d->ctx, src, dst)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_copy(d->ctx, src, dst))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1633,7 +1664,7 @@ static PyObject* m_record_abort(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_record_abort(d->ctx)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_abort(d->ctx))) < 0)
         return NULL;
     d->recording  = 0;
     d->n_recorded = 0;
@@ -1645,7 +1676,7 @@ static PyObject* m_record_begin(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_record_begin(d->ctx)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_begin(d->ctx))) < 0)
         return NULL;
     d->recording  = 1;
     d->n_recorded = 0;
@@ -1688,7 +1719,7 @@ static PyObject* m_record_cond_begin(PyObject* self, PyObject* args, PyObject* k
         .limit_index                          = limit_index,
         .brk                                  = brk,
         .brk_index                            = brk_index };
-    if (door_check(d, d->fn.eg_record_cond_begin(d->ctx, &desc)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_cond_begin(d->ctx, &desc))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1698,7 +1729,7 @@ static PyObject* m_record_cond_arm(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_record_cond_arm(d->ctx)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_cond_arm(d->ctx))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1708,7 +1739,7 @@ static PyObject* m_record_cond_end(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_record_cond_end(d->ctx)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_cond_end(d->ctx))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1718,7 +1749,7 @@ static PyObject* m_record_fork_begin(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_record_fork_begin(d->ctx)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_fork_begin(d->ctx))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1728,7 +1759,7 @@ static PyObject* m_record_fork_branch(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_record_fork_branch(d->ctx)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_fork_branch(d->ctx))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1738,7 +1769,7 @@ static PyObject* m_record_fork_end(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_record_fork_end(d->ctx)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_fork_end(d->ctx))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1754,7 +1785,9 @@ static PyObject* m_record_wait(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &oplanes) || !door_ready(d)
         || seq_handles(d, oplanes, KIND_PLANE, &planes, &n) < 0)
         return NULL;
-    int bad = door_check(d, d->fn.eg_record_wait(d->ctx, (int32_t)n, (eg_plane* const*)planes)) < 0;
+    int bad = door_check(d,
+                  WITHOUT_GIL(d->fn.eg_record_wait(d->ctx, (int32_t)n, (eg_plane* const*)planes)))
+        < 0;
     PyMem_Free(planes);
     if (bad)
         return NULL;
@@ -1810,33 +1843,59 @@ static PyObject* graph_made(Door* d, eg_graph* graph)
     d->n_recorded = 0;
     if (bad) {
         Py_CLEAR(handle);
-        d->fn.eg_graph_free(d->ctx, graph);
+        WITHOUT_GIL(d->fn.eg_graph_free(d->ctx, graph));
     }
     return handle;
 }
 
-/* record_end(diff=None): the graph that replays the recording. diff is a sequence of (launch
- * ordinal, vjp unit): the graph is then planned for graph_reverse. */
+/* record_end(diff=None, constants=()): the graph that replays the recording. diff is a sequence of
+ * (launch ordinal, vjp unit): the graph is then planned for graph_reverse. constants is a sequence
+ * of launch ordinals the reverse holds constant (with diff only). */
 static PyObject* m_record_end(PyObject* self, PyObject* args)
 {
-    Door* d         = (Door*)self;
-    eg_graph* graph = NULL;
-    PyObject* odiff = Py_None;
-    if (!PyArg_ParseTuple(args, "|O", &odiff) || !door_ready(d))
+    Door* d              = (Door*)self;
+    eg_graph* graph      = NULL;
+    PyObject* odiff      = Py_None;
+    PyObject* oconstants = Py_None;
+    if (!PyArg_ParseTuple(args, "|OO", &odiff, &oconstants) || !door_ready(d))
         return NULL;
+    if (odiff == Py_None && oconstants != Py_None) {
+        PyErr_SetString(PyExc_TypeError,
+            "constants need diff: a launch is held constant in a graph planned for graph_reverse");
+        return NULL;
+    }
     if (odiff == Py_None) {
-        if (door_check(d, d->fn.eg_record_end(d->ctx, NULL, &graph)) < 0)
+        if (door_check(d, WITHOUT_GIL(d->fn.eg_record_end(d->ctx, NULL, &graph))) < 0)
             return NULL;
         return graph_made(d, graph);
     }
     PyObject* t = PySequence_Tuple(odiff);
     if (!t)
         return NULL;
-    Py_ssize_t n            = PyTuple_Size(t);
-    struct eg_node_vjp* vjp = PyMem_Malloc((size_t)(n ? n : 1) * sizeof *vjp);
-    if (!vjp) {
+    PyObject* tc = oconstants == Py_None ? PyTuple_New(0) : PySequence_Tuple(oconstants);
+    if (!tc) {
         Py_DECREF(t);
+        return NULL;
+    }
+    Py_ssize_t n            = PyTuple_Size(t);
+    Py_ssize_t n_constants  = PyTuple_Size(tc);
+    struct eg_node_vjp* vjp = PyMem_Malloc((size_t)(n ? n : 1) * sizeof *vjp);
+    int32_t* constants = PyMem_Malloc((size_t)(n_constants ? n_constants : 1) * sizeof *constants);
+    if (!vjp || !constants) {
+        PyMem_Free(vjp);
+        PyMem_Free(constants);
+        Py_DECREF(t);
+        Py_DECREF(tc);
         return PyErr_NoMemory();
+    }
+    for (Py_ssize_t i = 0; i < n_constants; i++) {
+        long ordinal = PyLong_AsLong(PyTuple_GetItem(tc, i));
+        if ((ordinal == -1 && PyErr_Occurred()) || ordinal < INT32_MIN || ordinal > INT32_MAX) {
+            if (!PyErr_Occurred())
+                PyErr_SetString(PyExc_OverflowError, "a launch ordinal does not fit 32 bits");
+            goto fail;
+        }
+        constants[i] = (int32_t)ordinal;
     }
     for (Py_ssize_t i = 0; i < n; i++) {
         PyObject* pair = PySequence_Tuple(PyTuple_GetItem(t, i));
@@ -1863,16 +1922,23 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
             goto fail;
         vjp[i].vjp = unit;
     }
-    struct eg_record_end_desc desc = {
-        .struct_size = sizeof desc, .flags = EG_RECORD_DIFF, .n_vjps = (int32_t)n, .vjps = vjp
-    };
-    int bad = door_check(d, d->fn.eg_record_end(d->ctx, &desc, &graph)) < 0;
+    struct eg_record_end_desc desc = { .struct_size = sizeof desc,
+        .flags                                      = EG_RECORD_DIFF,
+        .n_vjps                                     = (int32_t)n,
+        .vjps                                       = vjp,
+        .n_constants                                = (int32_t)n_constants,
+        .constants                                  = constants };
+    int bad = door_check(d, WITHOUT_GIL(d->fn.eg_record_end(d->ctx, &desc, &graph))) < 0;
     PyMem_Free(vjp);
+    PyMem_Free(constants);
     Py_DECREF(t);
+    Py_DECREF(tc);
     return bad ? NULL : graph_made(d, graph);
 fail:
     PyMem_Free(vjp);
+    PyMem_Free(constants);
     Py_DECREF(t);
+    Py_DECREF(tc);
     return NULL;
 }
 
@@ -1972,7 +2038,7 @@ static PyObject* m_graph_reverse(PyObject* self, PyObject* args, PyObject* kw)
         .value_slots                                   = slots,
         .value_grads                                   = (eg_plane* const*)cells,
         .value_bitwise                                 = value_bitwise };
-    if (door_check(d, d->fn.eg_graph_reverse(d->ctx, graph, &desc)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_graph_reverse(d->ctx, graph, &desc))) < 0)
         goto done;
     flags = PyTuple_New(n_grads + n_values);
     for (Py_ssize_t i = 0; flags && i < n_grads + n_values; i++)
@@ -2133,19 +2199,20 @@ DICT_LIST(node_list, struct eg_graph_node, node_dict)
 DICT_LIST(edge_list, struct eg_graph_edge, edge_dict)
 
 /* graph_describe(graph, planes): the recorded graph's nodes and edges, copied out of the door's
- * arrays. A plane appears as its index in `planes`, or -1 when the door names one not listed. */
+ * arrays; graph None describes the recording still open. A plane appears as its index in `planes`,
+ * or -1 when the door names one not listed. */
 static PyObject* m_graph_describe(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
     PyObject *ograph, *oplanes;
-    void* graph;
+    void* graph = NULL;
     PlaneList known;
     struct eg_graph_description desc = { .struct_size = sizeof desc };
     if (!PyArg_ParseTuple(args, "OO", &ograph, &oplanes) || !door_ready(d)
-        || handle_ptr(d, ograph, KIND_GRAPH, &graph) < 0
+        || (ograph != Py_None && handle_ptr(d, ograph, KIND_GRAPH, &graph) < 0)
         || seq_handles(d, oplanes, KIND_PLANE, &known.ptr, &known.n) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_graph_describe(d->ctx, graph, &desc)) < 0) {
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_graph_describe(d->ctx, graph, &desc))) < 0) {
         PyMem_Free(known.ptr);
         return NULL;
     }
@@ -2169,7 +2236,7 @@ static PyObject* m_graph_launch(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &ograph) || !door_ready(d)
         || handle_ptr(d, ograph, KIND_GRAPH, &graph) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_graph_launch(d->ctx, graph)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_graph_launch(d->ctx, graph))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -2185,14 +2252,17 @@ static PyObject* m_graph_member_nodes(PyObject* self, PyObject* args)
     int32_t n = 0;
     if (!PyArg_ParseTuple(args, "Os", &ograph, &name) || !door_ready(d)
         || handle_ptr(d, ograph, KIND_GRAPH, &graph) < 0
-        || door_check(d, d->fn.eg_graph_member_nodes(d->ctx, graph, name, 0, NULL, &n)) < 0)
+        || door_check(d, WITHOUT_GIL(d->fn.eg_graph_member_nodes(d->ctx, graph, name, 0, NULL, &n)))
+            < 0)
         return NULL;
     int32_t* nodes = PyMem_Malloc((size_t)(n > 0 ? n : 1) * sizeof *nodes);
     if (!nodes)
         return PyErr_NoMemory();
     PyObject* found = NULL;
     if (n == 0
-        || door_check(d, d->fn.eg_graph_member_nodes(d->ctx, graph, name, n, nodes, &n)) == 0) {
+        || door_check(
+               d, WITHOUT_GIL(d->fn.eg_graph_member_nodes(d->ctx, graph, name, n, nodes, &n)))
+            == 0) {
         found = PyTuple_New(n);
         for (int32_t i = 0; found && i < n; ++i)
             PyTuple_SetItem(found, i, PyLong_FromLong(nodes[i]));
@@ -2212,8 +2282,8 @@ static PyObject* node_flag(PyObject* self, PyObject* args, int which)
     if (!PyArg_ParseTuple(args, "Oi", &ograph, &node) || !door_ready(d)
         || handle_ptr(d, ograph, KIND_GRAPH, &graph) < 0)
         return NULL;
-    eg_status st = which ? d->fn.eg_graph_node_enabled(d->ctx, graph, node, &flag)
-                         : d->fn.eg_graph_node_toggleable(d->ctx, graph, node, &flag);
+    eg_status st = which ? WITHOUT_GIL(d->fn.eg_graph_node_enabled(d->ctx, graph, node, &flag))
+                         : WITHOUT_GIL(d->fn.eg_graph_node_toggleable(d->ctx, graph, node, &flag));
     if (door_check(d, st) < 0)
         return NULL;
     return PyBool_FromLong(flag);
@@ -2239,7 +2309,7 @@ static PyObject* m_graph_node_enable(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "Oip", &ograph, &node, &on) || !door_ready(d)
         || handle_ptr(d, ograph, KIND_GRAPH, &graph) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_graph_node_enable(d->ctx, graph, node, on)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_graph_node_enable(d->ctx, graph, node, on))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -2255,7 +2325,7 @@ static PyObject* m_graph_host_table(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &ograph) || !door_ready(d)
         || handle_ptr(d, ograph, KIND_GRAPH, &graph) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_graph_host_table(d->ctx, graph, &table)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_graph_host_table(d->ctx, graph, &table))) < 0)
         return NULL;
     return PyLong_FromVoidPtr((void*)table);
 }
@@ -2271,7 +2341,7 @@ static PyObject* m_graph_driver_graph(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &ograph) || !door_ready(d)
         || handle_ptr(d, ograph, KIND_GRAPH, &graph) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_graph_driver_graph(d->ctx, graph, &handle)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_graph_driver_graph(d->ctx, graph, &handle))) < 0)
         return NULL;
     return PyLong_FromUnsignedLongLong(handle);
 }
@@ -2284,7 +2354,7 @@ static PyObject* m_device_count(PyObject* self, PyObject* args)
     int32_t count = 0;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_device_count(d->ctx, &count)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_device_count(d->ctx, &count))) < 0)
         return NULL;
     return PyLong_FromLong(count);
 }
@@ -2296,7 +2366,7 @@ static PyObject* m_device_props(PyObject* self, PyObject* args)
     struct eg_device_props p = { .struct_size = sizeof p };
     if (!PyArg_ParseTuple(args, "i", &device) || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_device_props(d->ctx, device, &p)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_device_props(d->ctx, device, &p))) < 0)
         return NULL;
     return Py_BuildValue(
         "{s:i,s:i,s:i,s:i,s:i,s:i,s:L,s:L,s:s,s:i,s:i,s:i,s:d,s:d,s:d,s:d,s:d,s:d}", "cc_major",
@@ -2316,7 +2386,7 @@ static PyObject* m_stream_use(PyObject* self, PyObject* args)
     unsigned long long stream;
     if (!PyArg_ParseTuple(args, "K", &stream) || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_stream_use(d->ctx, stream)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_use(d->ctx, stream))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -2329,7 +2399,7 @@ static PyObject* m_stream_new(PyObject* self, PyObject* args)
     uint64_t stream    = 0;
     if (!PyArg_ParseTuple(args, "|z", &device) || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_stream_new(d->ctx, device, &stream)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_new(d->ctx, device, &stream))) < 0)
         return NULL;
     return PyLong_FromUnsignedLongLong((unsigned long long)stream);
 }
@@ -2340,7 +2410,7 @@ static PyObject* m_stream_free(PyObject* self, PyObject* args)
     unsigned long long stream;
     if (!PyArg_ParseTuple(args, "K", &stream) || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_stream_free(d->ctx, stream)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_free(d->ctx, stream))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -2351,7 +2421,7 @@ static PyObject* m_stream_sync(PyObject* self, PyObject* args)
     unsigned long long stream;
     if (!PyArg_ParseTuple(args, "K", &stream) || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_stream_sync(d->ctx, stream)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_sync(d->ctx, stream))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -2361,7 +2431,7 @@ static PyObject* m_sync(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_sync(d->ctx)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_sync(d->ctx))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -2373,7 +2443,7 @@ static PyObject* m_event_new(PyObject* self, PyObject* args)
     eg_event* event = NULL;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_event_new(d->ctx, &event)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_event_new(d->ctx, &event))) < 0)
         return NULL;
     return handle_make(d, KIND_EVENT, event);
 }
@@ -2393,8 +2463,8 @@ static PyObject* event_call(PyObject* self, PyObject* args, int record)
     if (!PyArg_ParseTuple(args, "O", &o) || !door_ready(d)
         || handle_ptr(d, o, KIND_EVENT, &event) < 0)
         return NULL;
-    eg_status st
-        = record ? d->fn.eg_event_record(d->ctx, event) : d->fn.eg_event_wait(d->ctx, event);
+    eg_status st = record ? WITHOUT_GIL(d->fn.eg_event_record(d->ctx, event))
+                          : WITHOUT_GIL(d->fn.eg_event_wait(d->ctx, event));
     if (door_check(d, st) < 0)
         return NULL;
     Py_RETURN_NONE;
@@ -2421,7 +2491,7 @@ static PyObject* m_event_elapsed(PyObject* self, PyObject* args)
         || handle_ptr(d, ostart, KIND_EVENT, &start) < 0
         || handle_ptr(d, ostop, KIND_EVENT, &stop) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_event_elapsed(d->ctx, start, stop, &ms)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_event_elapsed(d->ctx, start, stop, &ms))) < 0)
         return NULL;
     return PyFloat_FromDouble(ms);
 }
@@ -2456,10 +2526,54 @@ static PyObject* m_plane_new(PyObject* self, PyObject* args, PyObject* kw)
         .device                                = device };
     eg_plane* plane           = NULL;
     PyObject* res             = NULL;
-    if (door_check(d, d->fn.eg_plane_new(d->ctx, &desc, &plane)) == 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_plane_new(d->ctx, &desc, &plane))) == 0)
         res = handle_make(d, KIND_PLANE, plane);
     PyMem_Free(shape);
     return res;
+}
+
+/* The release of an export, without the interpreter lock: the door's deleter waits for a call in
+ * progress on the context, and that call may be waiting for the interpreter lock. The caller may
+ * hold it (a consumer's array dropped), may have released it (inside a door call, which runs the
+ * deleter of a tensor it wrapped) or may be a thread of the framework with no Python state; taking
+ * it first, which nests when this thread holds it, makes the three alike. */
+static void export_drop(struct DLManagedTensorVersioned* tensor)
+{
+    PyGILState_STATE held   = PyGILState_Ensure();
+    PyThreadState* released = PyEval_SaveThread();
+    tensor->deleter(tensor);
+    PyEval_RestoreThread(released);
+    PyGILState_Release(held);
+}
+
+/* An export as its consumer holds it: the door's tensor behind a deleter that goes through
+ * export_drop, whichever deleter the consumer's code calls. */
+typedef struct {
+    struct DLManagedTensorVersioned form; /* first: the deleter's argument is the record */
+    struct DLManagedTensorVersioned* tensor;
+} ExportRecord;
+
+static void export_record_release(struct DLManagedTensorVersioned* form)
+{
+    ExportRecord* record = (ExportRecord*)form;
+    export_drop(record->tensor);
+    free(record);
+}
+
+/* The record over `tensor`, which it takes: released here when no record is made. */
+static struct DLManagedTensorVersioned* export_record(struct DLManagedTensorVersioned* tensor)
+{
+    ExportRecord* record = malloc(sizeof *record);
+    if (!record) {
+        PyErr_NoMemory();
+        export_drop(tensor);
+        return NULL;
+    }
+    record->form             = *tensor;
+    record->form.manager_ctx = record;
+    record->form.deleter     = export_record_release;
+    record->tensor           = tensor;
+    return &record->form;
 }
 
 /* Frees the tensor of a capsule nobody consumed (a consumer renames the capsule and owns it). */
@@ -2550,7 +2664,9 @@ static PyObject* m_plane_dlpack(PyObject* self, PyObject* args, PyObject* kw)
     if (versioned < 0)
         return NULL;
     struct DLManagedTensorVersioned* tensor = NULL;
-    if (door_check(d, d->fn.eg_plane_dlpack(d->ctx, plane, &tensor)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_plane_dlpack(d->ctx, plane, &tensor))) < 0)
+        return NULL;
+    if (!(tensor = export_record(tensor)))
         return NULL;
     if (!versioned)
         return legacy_capsule(tensor);
@@ -2563,8 +2679,8 @@ static PyObject* m_plane_dlpack(PyObject* self, PyObject* args, PyObject* kw)
 /* ---- host nodes ---------------------------------------------------------------------------- */
 
 /* A host node's callables, handed to the door as the node's `user`. The door runs them on the
- * thread that called it, which holds the interpreter lock (this file never releases it), and
- * drops the node, so runs `release`, on any thread. Plain malloc memory: `release` may run
+ * thread that called it, which takes the interpreter lock for their span, and drops the node, so
+ * runs `release`, on any thread, outside its own lock. Plain malloc memory: `release` may run
  * where PyMem is not usable until the lock is taken. */
 typedef struct HostNode {
     PyObject* fn;     /* fn(views); NULL once the garbage collector cleared the node */
@@ -2861,7 +2977,7 @@ static PyObject* m_host_node(PyObject* self, PyObject* args, PyObject* kw)
         .user                                      = node,
         .release                                   = host_release_trampoline };
     eg_host_node* made            = NULL;
-    if (door_check(d, d->fn.eg_host_node_new(d->ctx, &desc, &made)) < 0) {
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_host_node_new(d->ctx, &desc, &made))) < 0) {
         Py_DECREF(name);
         free(node);
         return NULL;
@@ -2875,7 +2991,7 @@ static PyObject* m_host_node(PyObject* self, PyObject* args, PyObject* kw)
             Py_CLEAR(handle);
     }
     if (!handle)
-        d->fn.eg_host_node_free(d->ctx, made);
+        WITHOUT_GIL(d->fn.eg_host_node_free(d->ctx, made));
     return handle;
 }
 
@@ -2901,8 +3017,8 @@ static PyObject* m_host_call(PyObject* self, PyObject* args)
         goto done;
     }
     if (door_check(d,
-            d->fn.eg_host_call(
-                d->ctx, node, (int32_t)n_planes, (eg_plane* const*)planes, (const uint32_t*)access))
+            WITHOUT_GIL(d->fn.eg_host_call(d->ctx, node, (int32_t)n_planes,
+                (eg_plane* const*)planes, (const uint32_t*)access)))
         == 0) {
         if (d->recording && recorded_add(d, atomic_load(&((Handle*)onode)->node)) < 0)
             goto done;
@@ -2944,8 +3060,8 @@ static PyObject* m_banded_pack(PyObject* self, PyObject* args)
     PyObject* res = PyBytes_FromStringAndSize(NULL, view.len);
     if (res
         && door_check(d,
-               d->fn.eg_banded_pack(d->ctx, (const double*)view.buf,
-                   (uint64_t*)PyBytes_AsString(res), (uint64_t)(view.len / 8)))
+               WITHOUT_GIL(d->fn.eg_banded_pack(d->ctx, (const double*)view.buf,
+                   (uint64_t*)PyBytes_AsString(res), (uint64_t)(view.len / 8))))
             < 0)
         Py_CLEAR(res);
     PyBuffer_Release(&view);
@@ -2965,8 +3081,8 @@ static PyObject* m_banded_unpack(PyObject* self, PyObject* args)
     PyObject* res = PyBytes_FromStringAndSize(NULL, view.len);
     if (res
         && door_check(d,
-               d->fn.eg_banded_unpack(d->ctx, (const uint64_t*)view.buf,
-                   (double*)PyBytes_AsString(res), (uint64_t)(view.len / 8)))
+               WITHOUT_GIL(d->fn.eg_banded_unpack(d->ctx, (const uint64_t*)view.buf,
+                   (double*)PyBytes_AsString(res), (uint64_t)(view.len / 8))))
             < 0)
         Py_CLEAR(res);
     PyBuffer_Release(&view);
@@ -2980,7 +3096,7 @@ static PyObject* m_banded_pack_scalar(PyObject* self, PyObject* args)
     uint64_t cell = 0;
     if (!PyArg_ParseTuple(args, "d", &x) || !door_ready(d))
         return NULL;
-    if (door_check(d, d->fn.eg_banded_pack_scalar(d->ctx, x, &cell)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_banded_pack_scalar(d->ctx, x, &cell))) < 0)
         return NULL;
     return PyLong_FromUnsignedLongLong(cell);
 }
@@ -2995,7 +3111,7 @@ static PyObject* m_plan_entry_figures(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &oplan) || !door_ready(d)
         || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_plan_entry_figures(d->ctx, plan, &f)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_plan_entry_figures(d->ctx, plan, &f))) < 0)
         return NULL;
     return Py_BuildValue("{s:I,s:i,s:i,s:i,s:i,s:i,s:i,s:i}", "flags", f.flags, "regs", f.regs,
         "max_threads", f.max_threads, "persist_regs", f.persist_regs, "persist_max_threads",
@@ -3027,13 +3143,14 @@ static PyObject* m_plan_counters(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &oplan) || !door_ready(d)
         || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_plan_counters(d->ctx, plan, &c, NULL, 0, &n_mix)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_plan_counters(d->ctx, plan, &c, NULL, 0, &n_mix))) < 0)
         return NULL;
     uint32_t* mix = n_mix > 0 ? PyMem_Malloc((size_t)n_mix * sizeof *mix) : NULL;
     if (n_mix > 0 && !mix)
         return PyErr_NoMemory();
     if (n_mix > 0
-        && door_check(d, d->fn.eg_plan_counters(d->ctx, plan, &c, mix, n_mix, &n_mix)) < 0) {
+        && door_check(d, WITHOUT_GIL(d->fn.eg_plan_counters(d->ctx, plan, &c, mix, n_mix, &n_mix)))
+            < 0) {
         PyMem_Free(mix);
         return NULL;
     }
@@ -3063,7 +3180,7 @@ static PyObject* m_runner_figures(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &orunner) || !door_ready(d)
         || handle_ptr(d, orunner, KIND_RUNNER, &runner) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_runner_figures(d->ctx, runner, &f)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_runner_figures(d->ctx, runner, &f))) < 0)
         return NULL;
     return Py_BuildValue("{s:i,s:i,s:i,s:i,s:L,s:i,s:i}", "mode", f.mode, "block", f.block, "chunk",
         f.chunk, "steps_reverse", f.steps_reverse, "grid", (long long)f.grid, "reverse_passes",
@@ -3078,7 +3195,7 @@ static PyObject* m_runner_reset(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O", &orunner) || !door_ready(d)
         || handle_ptr(d, orunner, KIND_RUNNER, &runner) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_runner_reset(d->ctx, runner)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_runner_reset(d->ctx, runner))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -3118,7 +3235,7 @@ static PyObject* m_fft_new(PyObject* self, PyObject* args, PyObject* kw)
         .axes                                = axes };
     eg_fft* plan            = NULL;
     PyObject* res           = NULL;
-    if (door_check(d, d->fn.eg_fft_new(d->ctx, &desc, &plan)) == 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_fft_new(d->ctx, &desc, &plan))) == 0)
         res = handle_make(d, KIND_FFT, plan);
     PyMem_Free(shape);
     PyMem_Free(axes);
@@ -3136,7 +3253,7 @@ static PyObject* m_fft_run(PyObject* self, PyObject* args)
         || handle_ptr(d, osource, KIND_PLANE, &source) < 0
         || handle_ptr(d, oout, KIND_PLANE, &out) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_fft_run(d->ctx, plan, source, out)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_fft_run(d->ctx, plan, source, out))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -3184,7 +3301,7 @@ static PyObject* m_gemm_new(PyObject* self, PyObject* args, PyObject* kw)
         || gemm_extents(oc, &desc.c_rows, &desc.c_cols) < 0)
         return NULL;
     eg_gemm* gemm = NULL;
-    if (door_check(d, d->fn.eg_gemm_new(d->ctx, &desc, &gemm)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_gemm_new(d->ctx, &desc, &gemm))) < 0)
         return NULL;
     return handle_make(d, KIND_GEMM, gemm);
 }
@@ -3199,7 +3316,7 @@ static PyObject* m_gemm_run(PyObject* self, PyObject* args)
         || handle_ptr(d, ogemm, KIND_GEMM, &gemm) < 0 || handle_ptr(d, oa, KIND_PLANE, &a) < 0
         || handle_ptr(d, ob, KIND_PLANE, &b) < 0 || handle_ptr(d, oc, KIND_PLANE, &c) < 0)
         return NULL;
-    if (door_check(d, d->fn.eg_gemm_run(d->ctx, gemm, a, b, c)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_gemm_run(d->ctx, gemm, a, b, c))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -3835,7 +3952,7 @@ static PyObject* m_launch_recipe(PyObject* self, PyObject* args, PyObject* kw)
         || !door_ready(d) || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
         return NULL;
     struct eg_ctx_info info = { .struct_size = sizeof info };
-    if (door_check(d, d->fn.eg_ctx_info(d->ctx, &info)) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_ctx_info(d->ctx, &info))) < 0)
         return NULL;
     if (key_object != Py_None) {
         key = PyLong_AsLongLong(key_object);
@@ -4370,6 +4487,7 @@ static PyMethodDef module_functions[] = { { "launch_target", m_launch_target, ME
     X(EG_REVERSE_STRICT)                                                                           \
     X(EG_HOST_NODE_NOT_BITWISE)                                                                    \
     X(EG_RECORD_DIFF)                                                                              \
+    X(EG_DESCRIBE_RECORDING)                                                                       \
     X(EG_GNODE_LAUNCH)                                                                             \
     X(EG_GNODE_RUN)                                                                                \
     X(EG_GNODE_REDUCE)                                                                             \

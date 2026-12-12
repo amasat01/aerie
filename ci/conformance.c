@@ -231,12 +231,26 @@ static void check_concurrent_refusals(ob_backend* lib, const char* own)
         pass("threads refusing on one library handle each read their own text and code");
 }
 
-/* Threads that render different units on one library handle. The unit is one assignment (a + b to y) and only its name differs from
-   thread to thread; the contract is the typed host unit the writers take. A thread asks with a buffer too small first, so the
-   RX_TRUNC answer and its lengths are exercised, then with one of the size asked, and keeps the bytes of its own call: the entry
-   part must be its own unit name and the text must name it. */
+/* Threads that render different units on one library handle. The unit is one assignment (a + b to
+   y) and only its name differs from thread to thread; the contract is the typed host unit the
+   writers take, with the slots listed, since a C unit has one argument per slot. Every library that
+   serves a device-free target (host, embedded C) runs it. A thread asks with a buffer too small
+   first, so the RX_TRUNC answer and its lengths are exercised, then with one of the size asked, and
+   keeps the bytes of its own call: the entry part must be its own unit name and the text must name
+   it. */
 static const char RENDER_DUMP[] = "raptor.ir.dump/1\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'a'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'b'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))\nn|Op|f64|()|None|(#0, #1)|(('kind', 'add'), ('literal', None))\nn|Assign|f64|()|None|(#2,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'), ('axes', ()))\nroot|#0\nroot|#1\nroot|#2\nroot|#3\n";
-static const char RENDER_CONTRACT[] = "{\"v\":1,\"name\":\"%s\",\"target\":\"Host\",\"scalar\":\"Float64\",\"kind\":{\"guard\":\"Default\",\"lanes\":false,\"sink\":\"Plain\"},\"form\":\"Plain\",\"sinks\":[3],\"walk\":{\"access\":\"SampleLocal\",\"slots\":[{\"role\":\"Mutable\",\"name\":\"y\",\"dtype\":\"F64\",\"shape\":[],\"index\":0,\"zeroed\":false}]},\"rows\":1,\"build\":{\"form\":{\"lazy_leaf_width\":32,\"rolled_fold_min\":16,\"lean_width\":4,\"uniform_run\":32},\"fold_form\":\"Auto\",\"lanes\":{\"run_max\":32,\"block_run\":1024,\"tile\":[64,1024]},\"linalg_max_dim\":32,\"cells_row\":32,\"blend\":true,\"warps\":1},\"machine\":{\"isa\":\"Arm64\",\"exact_libm\":true,\"routed_pow\":false,\"select_weight\":{}},\"exports\":\"Derived\",\"literal_table\":false,\"planed_scratch\":[]}";
+static const char RENDER_CONTRACT[]
+    = "{\"v\":1,\"name\":\"%s\",\"target\":\"Host\",\"scalar\":\"Float64\",\"kind\":{\"guard\":"
+      "\"Default\",\"lanes\":false,\"sink\":\"Plain\"},\"form\":\"Plain\",\"sinks\":[3],\"walk\":{"
+      "\"access\":\"SampleLocal\",\"slots\":[{\"role\":\"PlaneIn\",\"name\":\"a\",\"dtype\":"
+      "\"F64\",\"shape\":[],\"index\":0,\"zeroed\":false},{\"role\":\"PlaneIn\",\"name\":\"b\","
+      "\"dtype\":\"F64\",\"shape\":[],\"index\":1,\"zeroed\":false},{\"role\":\"Mutable\",\"name\":"
+      "\"y\",\"dtype\":\"F64\",\"shape\":[],\"index\":2,\"zeroed\":false}]},\"rows\":1,\"build\":{"
+      "\"form\":{\"lazy_leaf_width\":32,\"rolled_fold_min\":16,\"lean_width\":4,\"uniform_run\":32}"
+      ",\"fold_form\":\"Auto\",\"lanes\":{\"run_max\":32,\"block_run\":1024,\"tile\":[64,1024]},"
+      "\"linalg_max_dim\":32,\"cells_row\":32,\"blend\":true,\"warps\":1},\"machine\":{\"isa\":"
+      "\"Arm64\",\"exact_libm\":true,\"routed_pow\":false,\"select_weight\":{}},\"exports\":"
+      "\"Derived\",\"literal_table\":false,\"planed_scratch\":[]}";
 
 struct rendering {
     ob_backend* lib;
@@ -277,8 +291,8 @@ static void check_concurrent_renders(ob_backend* lib, const char* own)
     pthread_t threads[REFUSING_THREADS];
     struct rendering work[REFUSING_THREADS];
     int wrong = 0;
-    if (strcmp(own, "host") != 0) {
-        not_run(check, "the unit is a host unit and the library serves another target");
+    if (strcmp(own, "host") != 0 && strcmp(own, "embeddedc") != 0) {
+        not_run(check, "the unit is a host unit and the library serves a device target");
         return;
     }
     for (int i = 0; i < REFUSING_THREADS; i++) {
@@ -298,6 +312,21 @@ static void check_concurrent_renders(ob_backend* lib, const char* own)
         fail(check, why);
     } else
         pass(check);
+}
+
+/* A dump of another IR version is refused by name at the library's door, by the two entries that load a dump (lowering and rendering),
+   before they read anything else of the request: the text names the version asked, so a caller sees what to regenerate. */
+static void check_dump_version_refusals(ob_backend* lib)
+{
+    static const char NEXT_VERSION[] = "raptor.ir.dump/2\nroot|#0\n";
+    rx_ctx* ctx = rx_ctx_new();
+    char buf[1 << 16];
+    size_t len, lens[4];
+    check_refused(ctx, ob_lower(ctx, lib, NEXT_VERSION, sizeof NEXT_VERSION - 1, "", "{}", 2, buf, sizeof buf, &len), "unknown version|raptor.ir.dump/2",
+        "lowering a dump of another IR version is refused naming the version");
+    check_refused(ctx, ob_render(ctx, lib, NEXT_VERSION, sizeof NEXT_VERSION - 1, "", "[]", NULL, "[]", NULL, 0, "{}", 2, buf, sizeof buf, lens),
+        "unknown version|raptor.ir.dump/2", "rendering a dump of another IR version is refused naming the version");
+    rx_ctx_free(ctx);
 }
 
 int main(int argc, char** argv)
@@ -340,6 +369,7 @@ int main(int argc, char** argv)
     check_targets(ctx, lib, name, own);
     check_cards(ctx, lib);
     check_machine(ctx, lib, own);
+    check_dump_version_refusals(lib);
     check_concurrent_refusals(lib, own);
     check_concurrent_renders(lib, own);
     if (argv[3][0] == '1') {

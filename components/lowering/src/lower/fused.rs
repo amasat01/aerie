@@ -11,9 +11,13 @@ use raptor_ir::record::Ctx;
 /// The slots the lane's own walk binds, as slots the fused walk declares.
 fn bound_slots(ctx: *mut Ctx, lane: &Member) -> Result<Vec<DeclaredSlot>, Refusal> {
     let (walk, _) = canonical(ctx, lane)?;
-    let (counts, winners) = {
+    let (counts, winners, companions) = {
         let read = walk_of(ctx, walk)?;
-        (read.counts.clone(), read.winners.clone())
+        (
+            read.counts.clone(),
+            read.winners.clone(),
+            read.companions.clone(),
+        )
     };
     Ok(typed_walk(ctx, walk)?
         .slots
@@ -35,6 +39,10 @@ fn bound_slots(ctx: *mut Ctx, lane: &Member) -> Result<Vec<DeclaredSlot>, Refusa
             winner_of: winners
                 .iter()
                 .find(|(winner, _)| *winner == slot.name)
+                .map(|(_, of)| of.clone()),
+            companion_of: companions
+                .iter()
+                .find(|(companion, _)| *companion == slot.name)
                 .map(|(_, of)| of.clone()),
             axes: slot
                 .axes

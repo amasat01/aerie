@@ -25,10 +25,29 @@ pub(crate) struct StageRecord {
     pub(crate) cells_in: Vec<String>,
     /// The cells it stores.
     pub(crate) cells_out: Vec<String>,
-    /// Whether the stage runs once per run, over no samples: it has no lanes, active set, box or team.
-    pub(crate) once: bool,
+    /// What the stage's unit ranges over.
+    pub(crate) space: StageSpace,
     /// The team the stage runs on, when it runs on one.
     pub(crate) team: Option<TeamRecord>,
+}
+
+/// What the unit of a stage ranges over.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StageSpace {
+    /// The lanes of the launch.
+    Lanes,
+    /// The run, once, after the cells it reads are folded: it has no lanes, active set, box or team.
+    Run,
+    /// The keys of a keyed plane, once each, after the plane is folded: it has no lanes, active set, box or team either. Every
+    /// keyed plane the stage reads keeps the same axes, so one of them states the keys.
+    Keys(KeyedRecord),
+}
+
+impl StageSpace {
+    /// Whether the stage has no lanes to range over: its sinks are computed once per run or once per key.
+    pub(crate) fn is_apart(&self) -> bool {
+        !matches!(self, StageSpace::Lanes)
+    }
 }
 
 /// The team a stage runs on and what one block of its launch is.

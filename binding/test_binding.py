@@ -216,8 +216,8 @@ done.append("a call answers the function it names")
 # ---- the query surface: constants, kinds, feathers, parameter cells, sinks, matrices ----
 assert c.const_names("COMPARE") == ("lt", "le", "gt", "ge", "eq", "ne"), c.const_names("COMPARE")
 assert c.const_names("PARAM_CELL") == ("param_cell",)
-# the two companion suffixes are two constants: the keyed accumulate's and the summing sample sum's
-assert c.const_names("COMPANION_SUFFIX") == ("_c",)
+# a summing sample sum's companion suffix is a constant; a keyed accumulate's correction plane has
+# none
 assert c.const_names("SAMPLE_SUM_COMP_SUFFIX") == ("_comp",)
 # the lists the core composes (linear-algebra kinds, the cast kind, every op kind a body can mint),
 # composed here as the previous package composed them
@@ -675,8 +675,8 @@ raises(
 assert c.walk_access_class(walked) == "sample_local"
 assert c.walk_companions(c.cells_walk([sum_a], "()", None)) == (("s", "s_comp"),)
 assert c.walk_companions(c.cells_walk([plain], "()", None)) == ()
-# the companions of the compensated keyed accumulates: {<plane>_c: plane} of the previous
-# walk, once per plane
+# the companions of the compensated keyed accumulates: the correction planes the declaration
+# states, whatever they are called, once per plane
 ACCUM = (
     "(('kind', 'update'), ('name', '%s'), ('role', 'plane_out'), "
     "('op', 'add'), ('summation', '%s'), ('reduced', None))"
@@ -685,7 +685,19 @@ accums = [
     c.make("Update", "f64", [], None, [x], ACCUM % pair)
     for pair in (("a", "compensated"), ("b", "auto"), ("a", "compensated"), ("c", "compensated"))
 ]
-assert c.walk_accum_companions(c.cells_walk(accums, "()", None)) == (("a_c", "a"), ("c_c", "c"))
+CORRECTION = (
+    "Slot(role='plane_out', name='%s', "
+    "ttype=TensorType(shape=(), dtype='f64', tag=None), companion_of='%s')"
+)
+stated = "(" + ", ".join(CORRECTION % pair for pair in (("fix_a", "a"), ("fix_c", "c"))) + ",)"
+found = c.walk_accum_companions(c.cells_walk(accums, stated, None))
+assert found == (("fix_a", "a"), ("fix_c", "c"))
+e = raises(
+    ValueError,
+    lambda: c.cells_walk(accums, "()", None),
+    "cells_walk: a compensated accumulate without a correction plane",
+)
+assert "companion_of" in str(e), e
 assert c.walk_accum_companions(c.cells_walk([plain], "()", None)) == ()
 assert c.group_plane_names("dispatch3") == (
     "dispatch3_offsets",
@@ -785,6 +797,22 @@ bounded = c.make(
 )
 assert bounded.field_ints("bounds") == (0, 3)
 done.append("field_pairs: kept axes with absent parts, the empty tuple, bare names refused")
+
+# ---- is_per_key: the kept axes of a value per key, the empty tuple for a value per run,
+# None for a value per lane ----
+keyed_sum = c.new(
+    "ReduceSamples",
+    "(('op', 'sum'), ('value', #0), ('key', #1), ('count', #1), ('kept', (('a', 3),)))",
+    [x, pair_key],
+)
+whole_run_sum = c.new("ReduceSamples", "(('op', 'sum'), ('value', #0))", [x])
+one = c.make("Const", "f64", [], None, [], "(('literal', 1.0),)")
+assert c.is_per_key(c.make_op("add", [keyed_sum, one], "")) == (("a", 3),)
+assert c.is_per_key(c.make_op("div", [keyed_sum, whole_run_sum], "")) == (("a", 3),)
+assert c.is_per_key(whole_run_sum) == ()
+assert c.is_per_key(c.make_op("mul", [keyed_sum, x], "")) is None
+assert c.is_per_key(one) is None
+done.append("is_per_key: the kept axes, none for a value per run, None for a value per lane")
 
 # ---- the names the wings own ----
 special = c.wing_names("SPECIAL_KINDS")
@@ -1181,6 +1209,9 @@ else:
     import test_door_serving
 
     test_door_serving.run(done, raises, not_run, backends)
+    import test_door_threads
+
+    test_door_threads.run(done, backends)
     recipe_versus_free(done, backends["second"])
     try:
         import jax  # noqa: F401

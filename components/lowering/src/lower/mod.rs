@@ -386,6 +386,39 @@ fn serves_all<B: Backend>(backend: &B, request: &KernelRequest) -> Result<(), Re
     }
 }
 
+/// The correction planes among `declared`: what a walk over every sink of the kernel states of the planes it declared.
+pub(super) fn corrections(declared: &[DeclaredSlot]) -> Vec<DeclaredSlot> {
+    declared
+        .iter()
+        .filter(|slot| slot.companion_of.is_some())
+        .cloned()
+        .collect()
+}
+
+/// The declared correction planes among `declared` whose compensated plane one of `sinks` writes: what a walk over those sinks alone
+/// states of the planes the kernel declared.
+pub(super) fn corrections_of(
+    ctx: *mut Ctx,
+    declared: &[DeclaredSlot],
+    sinks: &[u32],
+) -> Vec<DeclaredSlot> {
+    // SAFETY: `ctx` is the live context the caller holds; it is only read here.
+    let context = unsafe { &*ctx };
+    let written: Vec<String> = sinks
+        .iter()
+        .filter_map(|&sink| context.str_field(sink, "name").ok())
+        .collect();
+    declared
+        .iter()
+        .filter(|slot| {
+            slot.companion_of
+                .as_ref()
+                .is_some_and(|of| written.contains(of))
+        })
+        .cloned()
+        .collect()
+}
+
 /// The working-set figure of the request's body: the walk over every sink of its members (the kernel as the caller wrote it,
 /// before any step rewrites it), counted by the wing under the deciding card's fold threshold and the settings' fold form, the
 /// same two numbers the steps decide rolled sites with.
@@ -394,13 +427,15 @@ fn working_set(ctx: *mut Ctx, request: &KernelRequest, cards: &Cards) -> Result<
         Body::Plain(member) => std::slice::from_ref(member),
         Body::Chain(members) | Body::Fused(members) => members.as_slice(),
     };
+    let sinks: Vec<u32> = members
+        .iter()
+        .flat_map(|m| m.sinks.iter().copied())
+        .collect();
+    let declared: Vec<DeclaredSlot> = members.iter().flat_map(|m| m.declared.clone()).collect();
     let whole = Member {
         name: request.name.clone(),
-        sinks: members
-            .iter()
-            .flat_map(|m| m.sinks.iter().copied())
-            .collect(),
-        declared: vec![],
+        declared: corrections(&declared),
+        sinks,
         force: None,
         exempt: vec![],
     };
@@ -436,11 +471,28 @@ pub fn set_text(input: &str) -> Result<String, Refusal> {
     }
     let sizes = set.exports.map_or(Exports::Derived, Exports::Sizes);
     let block = aether_writers::unit::exports(&sizes, false)?;
+    let units = in_table_numbers(&set);
     let meta = meta_c::source(
         &unit_meta::LibraryMeta::current(),
-        &set.units.iter().collect::<Vec<_>>(),
+        &units.iter().collect::<Vec<_>>(),
     )?;
     Ok(format!("{SET_HEADERS}{block}{meta}"))
+}
+
+/// The units of `set` with the primal each derived record names numbered in the library's table: an answer states it within its own
+/// units, and the table lists the answers one after another.
+fn in_table_numbers(set: &UnitSet) -> Vec<unit_meta::UnitMeta> {
+    let mut units = set.units.clone();
+    let mut start = 0;
+    for count in &set.answers {
+        for unit in &mut units[start..start + count] {
+            if let Some(derived) = unit.derived.as_mut() {
+                derived.of_unit += start;
+            }
+        }
+        start += count;
+    }
+    units
 }
 
 /// The headers the exports block of a set text needs, which a unit text has from its own prelude.
@@ -697,7 +749,11 @@ fn write_target(
     if let Some(lanes) = &pending.lanes {
         unit.form = Form::Fused(lanes.clone());
     }
-    if pending.note.as_ref().is_some_and(|note| note.stage.once) {
+    if pending
+        .note
+        .as_ref()
+        .is_some_and(|note| note.stage.space == stage_block::StageSpace::Run)
+    {
         unit.form = Form::Once;
     }
     if let Some(warp) = &pending.warp {
@@ -855,6 +911,34 @@ fn axes_text(axes: &[request::LaneAxis]) -> String {
     text_val(&Val::Tuple(axes.iter().map(pair).collect()))
 }
 
+/// The pairs (plane of winner lanes, plane it ranks) of `declared`, each once: a plane that is declared under two roles (it is
+/// read and written by the stages of one kernel) is still one ranking.
+pub(super) fn ranked_pairs(declared: &[DeclaredSlot]) -> Vec<(String, String)> {
+    stated_pairs(declared, |slot| slot.winner_of.as_ref())
+}
+
+/// The pairs (correction plane, plane it corrects) of `declared`, each once.
+pub(super) fn corrected_pairs(declared: &[DeclaredSlot]) -> Vec<(String, String)> {
+    stated_pairs(declared, |slot| slot.companion_of.as_ref())
+}
+
+/// The pairs (slot name, the plane `related` names) of the slots that name one, each once.
+fn stated_pairs(
+    declared: &[DeclaredSlot],
+    related: fn(&DeclaredSlot) -> Option<&String>,
+) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = vec![];
+    for slot in declared {
+        if let Some(other) = related(slot) {
+            let pair = (slot.name.clone(), other.clone());
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+    }
+    pairs
+}
+
 /// The kernel's canonical walk over the member's sinks and declared slots (the wing adds the companion, finished-count and
 /// branch-mix slots), and the walk's digest.
 fn canonical(ctx: *mut Ctx, member: &Member) -> Result<(u32, String), Refusal> {
@@ -871,13 +955,9 @@ fn canonical(ctx: *mut Ctx, member: &Member) -> Result<(u32, String), Refusal> {
             .iter()
             .filter_map(|slot| Some((slot.name.clone(), slot.counts.clone()?)))
             .collect(),
-        winners: member
-            .declared
-            .iter()
-            .filter_map(|slot| Some((slot.name.clone(), slot.winner_of.clone()?)))
-            .collect(),
-        // the companion planes are made by the wing, which states each with the sum it belongs to
-        companions: vec![],
+        winners: ranked_pairs(&member.declared),
+        // the wing adds the companion planes of the sums over samples, each stated with the sum it belongs to
+        companions: corrected_pairs(&member.declared),
     };
     let force = member.force.map(|a| a.name());
     // SAFETY: `ctx` is the live context the caller holds; nothing else reads it during the call.
@@ -924,6 +1004,11 @@ fn leaf_slots(ctx: *mut Ctx, walk: u32) -> Result<Vec<DeclaredSlot>, Refusal> {
                     .winners
                     .iter()
                     .find(|(winner, _)| winner == name)
+                    .map(|(_, of)| of.clone()),
+                companion_of: read
+                    .companions
+                    .iter()
+                    .find(|(companion, _)| companion == name)
                     .map(|(_, of)| of.clone()),
             })
         })
@@ -1332,6 +1417,7 @@ mod tests {
             counts: None,
             like: None,
             winner_of: None,
+            companion_of: None,
         }
     }
 

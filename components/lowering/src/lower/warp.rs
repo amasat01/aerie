@@ -4,7 +4,7 @@
 //! the device card.
 use super::card::WarpForm;
 use super::request::{Body, KernelRequest, Member, WideForm};
-use super::stage_block::TeamRecord;
+use super::stage_block::{StageSpace, TeamRecord};
 use super::stages::{stage_facts, Note};
 use super::{canonical, leaf_slots, real_bytes, wing, Cards, Pending};
 use aether_writers::contract::types::{Form, Scalar, Target, TeamShape, Unit};
@@ -218,7 +218,7 @@ fn note(ctx: *mut Ctx, member: &Member, warp: &Warp) -> Result<Note, Refusal> {
             kernel: member.name.clone(),
             cells_in: vec![],
             cells_out: vec![],
-            once: false,
+            space: StageSpace::Lanes,
             team: Some(TeamRecord {
                 threads: warp.threads(),
                 lanes: warp.rows,

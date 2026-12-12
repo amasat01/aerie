@@ -368,3 +368,27 @@ fn the_reverse_a_recorded_graph_takes_of_a_keyed_store_is_a_cut_unit_that_links_
     // the plane the run makes for its winners is no slot of the unit the caller binds
     assert!(slot("bar_y_winner").is_none());
 }
+
+#[test]
+fn a_plane_of_winner_lanes_is_stated_once_beside_the_plane_it_ranks_in_each_unit_that_lists_it() {
+    // the reverse of a keyed store ranks the lanes that stored into `y`; its two stages both list the ranking, and a plane the
+    // stages read and write under two roles is still one ranking
+    let answer = answer("keyed_store_reversed_host");
+    let ranked = |meta: &UnitMeta| {
+        let name = |at: usize| meta.body.slots[at].name.as_str();
+        meta.body
+            .winners
+            .iter()
+            .map(|r| (name(r.slot).to_string(), name(r.of_slot).to_string()))
+            .collect::<Vec<_>>()
+    };
+    let pair = vec![("bar_y_winner".to_string(), "y".to_string())];
+    for unit in &answer.units {
+        let lists = matches!(
+            unit.meta.name.as_str(),
+            "keyed_store_vjp" | "keyed_store_vjp_2"
+        );
+        let wanted = if lists { pair.clone() } else { vec![] };
+        assert_eq!(ranked(&unit.meta), wanted, "{}", unit.meta.name);
+    }
+}

@@ -4,7 +4,7 @@ use super::active::{COUNT_PLANE, MAP_PLANE};
 use super::card::{BuildNumbers, ContractionRoute};
 use super::request::{Body, KernelRequest, LaneAxis, Steps, TargetText, UnitAnswer};
 use super::segment::FUSED_STEPS_PLANE;
-use super::stage_block::{KeyedRecord, PlaneRecord, StageBlock, TeamRecord};
+use super::stage_block::{KeyedRecord, PlaneRecord, StageBlock, StageSpace, TeamRecord};
 use super::stages::cell_records;
 use super::unit_meta as m;
 use super::{walk_of, wing, Pending, FINISHED_PLANE};
@@ -940,6 +940,15 @@ fn team_plane(
     })
 }
 
+/// What a stage ranges over as a record, and the keyed plane whose keys it ranges over when it ranges over keys.
+fn stage_space(space: &StageSpace) -> (m::StageSpace, Option<&KeyedRecord>) {
+    match space {
+        StageSpace::Lanes => (m::StageSpace::Lanes, None),
+        StageSpace::Run => (m::StageSpace::Run, None),
+        StageSpace::Keys(plane) => (m::StageSpace::Keys, Some(plane)),
+    }
+}
+
 /// The team of a stage as a record; the index of its keyed plane, scatter target and status plane are looked up in the lister.
 fn team(
     team: &TeamRecord,
@@ -1084,6 +1093,7 @@ pub(super) fn stages(
         planes.push(team_plane(plane, &mut keyed, &view)?);
     }
     for stage in &block.stages {
+        let (space, plane) = stage_space(&stage.space);
         let digest = refs
             .iter()
             .find(|(name, _)| *name == stage.kernel)
@@ -1101,7 +1111,8 @@ pub(super) fn stages(
             },
             cells_in: stage.cells_in.clone(),
             cells_out: stage.cells_out.clone(),
-            once: stage.once,
+            space,
+            keyed: plane.map(|plane| intern(&mut keyed, plane)),
             team: stage
                 .team
                 .as_ref()
@@ -1189,7 +1200,9 @@ mod tests {
 
     #[test]
     fn the_unit_listing_a_keys_stage_states_the_kept_axes_of_the_wide_output_the_stage_writes() {
-        use super::super::stage_block::{KeyedRecord, KeysGrid, StageRecord, TeamRecord};
+        use super::super::stage_block::{
+            KeyedRecord, KeysGrid, StageRecord, StageSpace, TeamRecord,
+        };
         let written = |name: &str| m::Slot {
             name: name.into(),
             written: true,
@@ -1229,7 +1242,7 @@ mod tests {
             kernel: kernel.into(),
             cells_in: vec![],
             cells_out: vec![],
-            once: false,
+            space: StageSpace::Lanes,
             team: Some(team(keys)),
         };
         let scratch = crate::lower::stage_block::PlaneRecord {

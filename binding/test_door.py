@@ -926,6 +926,37 @@ def check_graph_reverse(door, done, raises):
     done.append(
         "record_end with no description: the graph launches as before; graph_reverse refuses it"
     )
+    # y = w x, z = y^2 held constant, u = w z, J = sum u: z is a constant of the forward pass, so
+    # dJ/dw = sum z = w^2 sum x^2 and dJ/dx = 0; the full chain (u = w^3 x^2) gives
+    # 3 w^2 sum x^2 and 2 w^3 x
+    arrays = {k: np.zeros(n) for k in ("y", "z", "u", "gx")}
+    arrays.update(x=x0.copy(), w=np.array([1.7]), ones=np.ones(n), gw=np.zeros(1))
+    planes = {k: door.plane_wrap(a) for k, a in arrays.items()}
+    chain = []
+    for unit, slots in ((scale, "xwy"), (square, "yz"), (scale, "zwu")):
+        plan = door.plan_new(unit, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, n)
+        door.bind(plan, list(range(len(slots))), [planes[k] for k in slots], [], [])
+        chain.append(plan)
+    door.record_begin()
+    for plan in chain:
+        door.launch(plan)
+    three = [(0, scale_vjp), (2, scale_vjp)]
+    graph = door.record_end(three, [1])
+    door.graph_launch(graph)
+    door.graph_reverse(
+        graph,
+        [(planes["u"], planes["ones"])],
+        [(planes["x"], planes["gx"]), (planes["w"], planes["gw"])],
+    )
+    assert np.allclose(arrays["gw"], w * w * np.sum(x0 * x0), rtol=1e-12)
+    assert np.allclose(arrays["gx"], 0.0, atol=0.0)
+    assert not np.allclose(arrays["gw"], 3 * w * w * np.sum(x0 * x0), rtol=1e-12)
+    raises(TypeError, lambda: door.record_end(None, [1]), "record_end: constants without diff")
+    release(planes, *chain, graph=graph)
+    done.append(
+        "record_end(diff, constants): a launch held constant gives the closed form with its "
+        "output a constant, and not the full chain's"
+    )
     for unit in (scale, scale_vjp, square, square_vjp):
         door.unit_free(unit)
 
@@ -1280,6 +1311,25 @@ def check_fork_and_cond(door, done, raises):
     done.append(
         "graph_describe: node kinds, parents, levels, planes, WAIT and JOIN edges of a fork"
     )
+
+    # graph None describes the recording still open: the built graph's nodes and edges, no schedule
+    e = raises(o.BadRequest, lambda: door.graph_describe(None, []), "graph_describe: no recording")
+    refusal_text(door, e)
+    door.record_begin()
+    door.copy(s1, d1)
+    door.copy(d1, d2)
+    open_desc = door.graph_describe(None, [s1, s2, d1, d2])
+    graph = door.record_end()
+    built_desc = door.graph_describe(graph, [s1, s2, d1, d2])
+    assert open_desc["flags"] == o.EG_DESCRIBE_RECORDING and open_desc["n_levels"] == -1
+    assert [n["level"] for n in open_desc["nodes"]] == [-1, -1]
+    assert built_desc["flags"] == 0 and built_desc["n_levels"] == 2
+    assert open_desc["edges"] == built_desc["edges"] and len(open_desc["edges"]) == 1
+    assert open_desc["edges"][0]["kind"] == o.EG_GEDGE_RAW and open_desc["edges"][0]["plane"] == 2
+    for key in ("kind", "parent", "planes", "access", "plane_names", "side"):
+        assert [n[key] for n in open_desc["nodes"]] == [n[key] for n in built_desc["nodes"]], key
+    door.graph_free(graph)
+    done.append("graph_describe(None): an open recording's nodes and edges equal the built graph's")
 
     # each launch node carries the ordinal of its eg_launch call
     unit_a, unit_b = (

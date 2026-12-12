@@ -289,6 +289,8 @@ fn author(ir: &str, name: &str) -> Result<(usize, String), String> {
                 roots.as_ptr(),
                 count,
                 name.as_ptr(),
+                c"[]".as_ptr(),
+                2,
                 buf.as_mut_ptr(),
                 buf.len(),
                 len,
