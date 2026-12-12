@@ -1283,6 +1283,41 @@ mod tests {
         assert_eq!(cells[0].comp_slots, None);
     }
 
+    /// A request that declares the planes `x` and `y` and states a broadcast row for each plane of `rows`, over one lane axis.
+    fn request_with_broadcast(rows: &[&str]) -> KernelRequest {
+        let row = |plane: &&str| format!(r#"{{"plane": "{plane}", "axes": [true]}}"#);
+        let rows: Vec<String> = rows.iter().map(row).collect();
+        let text = format!(
+            r#"{{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}, "planes": ["x", "y"], "broadcast": [{}]}}"#,
+            rows.join(", ")
+        );
+        KernelRequest::from_json(&text).unwrap()
+    }
+
+    #[test]
+    fn a_unit_cut_from_a_staged_kernel_need_not_bind_every_plane_of_the_broadcast_pattern() {
+        // the unit binds `x` only; `y` belongs to another stage's unit but is a plane the request declares
+        let typed = Walk {
+            access: Access::SampleLocal,
+            finish: None,
+            slots: vec![aether_writers::contract::types::Slot {
+                role: Role::PlaneIn,
+                name: "x".into(),
+                dtype: Dtype::F64,
+                shape: vec![],
+                index: 0,
+                axes: None,
+                zeroed: false,
+            }],
+        };
+        let request = request_with_broadcast(&["x", "y"]);
+        assert_eq!(patterns(&request, &typed).unwrap().len(), 2);
+        // a plane that is neither bound by the unit nor declared by the request is still refused, by name
+        let request = request_with_broadcast(&["x", "z"]);
+        let why = patterns(&request, &typed).unwrap_err();
+        assert!(why.reason.contains(r#"the plane "z""#), "{}", why.reason);
+    }
+
     /// The kernel with two dispatch groups of two branches each over one sink, as an IR dump, and its walk order as dump positions.
     /// Both groups select on the plane `k`. The groups' branches cost different numbers, so the order of the records shows.
     const TWO_GROUPS: &str = include_str!("../../tests/data/two_groups.dump");
