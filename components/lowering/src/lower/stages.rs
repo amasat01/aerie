@@ -239,8 +239,8 @@ fn planes_under(context: &Ctx, sinks: &[u32]) -> Result<Vec<PlaneRecord>, Refusa
 
 /// The slots a stage declares: its kernel's, and the finished-count plane when the kernel finishes samples. The compensation planes
 /// of the kernel's sums, which a caller may declare for the whole kernel, are left out: the walk of the stage makes those of the
-/// sums the stage stores, so a plane another stage's sum compensates is not bound here. A correction plane of the kernel states what
-/// it corrects only in a stage that stores that plane; `made` are the correction planes the cut made, which are added for the
+/// sums the stage stores, so a plane another stage's sum compensates is not bound here. A correction plane of the kernel is declared
+/// only by a stage that stores the plane it corrects; `made` are the correction planes the cut made, which are added for the
 /// cells this stage stores.
 fn stage_declared(
     ctx: *mut Ctx,
@@ -266,9 +266,9 @@ fn stage_declared(
     Ok(member.declared)
 }
 
-/// `declared` as one stage states it: a correction plane the kernel declared states what it corrects only in a stage that stores
-/// that plane (elsewhere it is a plain written plane), and the correction planes the cut made for the cells the stage stores are
-/// added.
+/// `declared` as one stage states it: a correction plane the kernel declared belongs to a stage that stores the plane it corrects
+/// (elsewhere nothing writes it, and a slot no stage writes is one the caller would have to bind), and the correction planes the cut
+/// made for the cells the stage stores are added.
 fn with_corrections(
     ctx: *mut Ctx,
     declared: Vec<DeclaredSlot>,
@@ -277,13 +277,7 @@ fn with_corrections(
     let held = corrections_of(ctx, &declared, stage_sinks);
     let mut out: Vec<DeclaredSlot> = declared
         .into_iter()
-        .map(|slot| match slot.companion_of {
-            Some(_) if !held.contains(&slot) => DeclaredSlot {
-                companion_of: None,
-                ..slot
-            },
-            _ => slot,
-        })
+        .filter(|slot| slot.companion_of.is_none() || held.contains(slot))
         .collect();
     out.extend(corrections_of(ctx, made, stage_sinks));
     out

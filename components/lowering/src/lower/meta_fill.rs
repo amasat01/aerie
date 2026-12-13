@@ -459,7 +459,8 @@ fn by_name(name: &str) -> m::UnitRef {
     }
 }
 
-/// The record of one branch's cost: the model's counts, its stores when it states them, and whether the model could price it.
+/// The record of one branch's cost: the model's counts, its stores when it states them, and whether the model could price it. The
+/// vectorisation verdict is another unit's text's to state and waits for `vector_verdicts`.
 fn branch_cost(cost: &BranchCost) -> m::BranchCost {
     m::BranchCost {
         arith32: cost.arith32,
@@ -474,6 +475,7 @@ fn branch_cost(cost: &BranchCost) -> m::BranchCost {
         chain_special64: cost.chain_special64,
         stores: cost.stores,
         unpriced: !cost.priced,
+        vectorised: false,
     }
 }
 
@@ -639,6 +641,29 @@ pub(super) fn unit_digests(units: &mut [UnitAnswer]) {
             if let Some((_, digest)) = digests.iter().find(|(name, _)| *name == unit.name) {
                 unit.digest = digest.clone();
             }
+        }
+    }
+}
+
+/// States, for each automatic group whose segmented set is in the answer, whether each branch's unit vectorises as a host loop
+/// over samples: the host writer's own answer for that unit's text. A branch whose unit has no host text in the answer (the
+/// request names no host target) states nothing and stays scalar. Run once every unit of the answer is written.
+pub(super) fn vector_verdicts(units: &mut [UnitAnswer]) {
+    let host_loops: Vec<(String, bool)> = units
+        .iter()
+        .filter_map(|u| {
+            let host = u.texts.iter().find(|t| t.target == Target::Host)?;
+            Some((u.meta.name.clone(), host.vectorised))
+        })
+        .collect();
+    for group in units.iter_mut().flat_map(|u| &mut u.meta.body.dispatches) {
+        if group.branches.len() != group.branch_costs.len() {
+            continue;
+        }
+        for (branch, cost) in group.branches.iter().zip(&mut group.branch_costs) {
+            cost.vectorised = host_loops
+                .iter()
+                .any(|(name, vectorised)| *name == branch.name && *vectorised);
         }
     }
 }
@@ -1164,6 +1189,101 @@ mod tests {
     use super::*;
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
     use raptor_ir::dump::rx_load;
+
+    /// A unit named `name` with one text per `(target, vectorised)` pair, and the dispatch records `groups`.
+    fn unit_with(name: &str, texts: &[(Target, bool)], groups: Vec<m::Dispatch>) -> UnitAnswer {
+        let text = |&(target, vectorised): &(Target, bool)| TargetText {
+            target,
+            text: String::new(),
+            body: String::new(),
+            entry: String::new(),
+            mode: String::new(),
+            vectorised,
+            thread_box: None,
+            facts: Default::default(),
+        };
+        let meta = m::UnitMeta {
+            name: name.to_string(),
+            body: m::Body {
+                dispatches: groups,
+                ..m::Body::default()
+            },
+            ..m::UnitMeta::default()
+        };
+        UnitAnswer {
+            texts: texts.iter().map(text).collect(),
+            meta,
+            defines: vec![],
+            contraction: None,
+        }
+    }
+
+    /// An automatic group over the units `names`, one unpriced-free cost each.
+    fn auto_over(names: &[&str]) -> m::Dispatch {
+        m::Dispatch {
+            strategy: m::DispatchStrategy::Auto,
+            k: names.len(),
+            branches: names.iter().map(|n| by_name(n)).collect(),
+            branch_costs: names.iter().map(|_| m::BranchCost::default()).collect(),
+            ..m::Dispatch::default()
+        }
+    }
+
+    fn verdicts(units: &[UnitAnswer]) -> Vec<bool> {
+        units[0].meta.body.dispatches[0]
+            .branch_costs
+            .iter()
+            .map(|c| c.vectorised)
+            .collect()
+    }
+
+    #[test]
+    fn each_branch_of_an_automatic_group_states_what_its_own_host_text_says() {
+        let host = |vectorised| [(Target::Host, vectorised)];
+        let mut units = vec![
+            unit_with(
+                "f",
+                &host(false),
+                vec![auto_over(&["f__k0", "f__k1", "f__k2"])],
+            ),
+            unit_with("f__k0", &host(true), vec![]),
+            unit_with("f__k1", &host(false), vec![]),
+            unit_with("f__k2", &host(true), vec![]),
+        ];
+        vector_verdicts(&mut units);
+        assert_eq!(verdicts(&units), [true, false, true]);
+    }
+
+    #[test]
+    fn a_branch_with_no_host_text_states_no_verdict_whatever_its_device_text_says() {
+        let mut units = vec![
+            unit_with(
+                "f",
+                &[(Target::Device, false)],
+                vec![auto_over(&["f__k0", "f__k1"])],
+            ),
+            unit_with("f__k0", &[(Target::Device, true)], vec![]),
+            unit_with(
+                "f__k1",
+                &[(Target::Device, true), (Target::Host, true)],
+                vec![],
+            ),
+        ];
+        vector_verdicts(&mut units);
+        assert_eq!(verdicts(&units), [false, true]);
+    }
+
+    #[test]
+    fn a_group_that_names_no_segmented_set_states_no_verdict() {
+        let mut group = auto_over(&["f__k0", "f__k1"]);
+        group.branches.clear();
+        let mut units = vec![
+            unit_with("f", &[(Target::Host, false)], vec![group]),
+            unit_with("f__k0", &[(Target::Host, true)], vec![]),
+        ];
+        vector_verdicts(&mut units);
+        assert_eq!(verdicts(&units), [false, false]);
+    }
 
     /// A slot of the given name.
     fn slot(name: &str) -> m::Slot {

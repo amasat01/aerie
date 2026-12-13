@@ -697,7 +697,7 @@ fn banded_device_answer(
 
 /// Oracle: the declaration of the front end (`companion_of` on the correction plane) is the only statement of the pair. The
 /// device lowers a banded default scatter and a compensated column sum, whose accumulates it compensates, by that declaration,
-/// and the answer's units carry the correction plane; the same kernels with the plane left undeclared are refused by name.
+/// with no stage declaring the correction plane; the same kernels with the plane left undeclared are refused by name.
 #[test]
 fn a_banded_device_kernel_with_a_declared_correction_plane_lowers_and_one_without_is_refused_by_name(
 ) {
@@ -711,8 +711,19 @@ fn a_banded_device_kernel_with_a_declared_correction_plane_lowers_and_one_withou
         (scatter, ("acc_c", "acc", "")),
         (column_sum, ("y_c", "y", r#""axes": [{"label": "key"}], "#)),
     ] {
-        let lowered = banded_device_answer(kernel, pair, true).unwrap();
-        assert!(lowered.contains(pair.0), "{}: {lowered}", pair.0);
+        let answer =
+            KernelAnswer::from_json(&banded_device_answer(kernel, pair, true).unwrap()).unwrap();
+        let slots: Vec<&str> = answer
+            .units
+            .iter()
+            .flat_map(|unit| unit.meta.body.slots.iter().map(|slot| slot.name.as_str()))
+            .collect();
+        // the stages hold their compensation in the partials they fold, so no stage declares the correction plane (a slot no
+        // stage writes is one the caller would have to bind), and the plane the caller binds is the corrected one
+        assert!(
+            slots.contains(&pair.1) && !slots.contains(&pair.0),
+            "{slots:?}"
+        );
         let why = banded_device_answer(kernel, pair, false).unwrap_err();
         assert!(
             why.contains("has no correction plane")
