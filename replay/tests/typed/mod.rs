@@ -82,22 +82,33 @@ fn facts_of(target: Target, cards: &[(String, String)]) -> String {
     .unwrap_or_else(|why| panic!("{name} facts: {why:?}"))
 }
 
-/// The answer of the library of the call's target to the call, with the data documents `cards` stated in the request (none: the
-/// shipped ones). `exports_block` asks for the self-check block in the unit texts, as a text compiled alone does.
-///
-/// # Panics
-/// Panics with the library's refusal when it refuses the call.
-pub fn lowered(call: &Call, cards: &[(String, String)], exports_block: bool) -> KernelAnswer {
-    let Json::Obj(mut members) = call.request.clone() else {
-        panic!("{}: the request is an object", call.name);
-    };
+/// The target the call's request asks for.
+fn target_of(call: &Call) -> Target {
     let word = call.request.get("targets").map(|t| t.arr()[0].str());
-    let target = match word.flatten() {
+    match word.flatten() {
         Some("Host") => Target::Host,
         Some("Device") => Target::Device,
         other => panic!("{}: the request asks for {other:?}", call.name),
+    }
+}
+
+/// The request of the call for `target`, with the data documents `cards` stated in it (none: the shipped ones). `exports_block`
+/// asks for the self-check block in the unit texts, as a text compiled alone does.
+pub fn request_for(
+    call: &Call,
+    target: Target,
+    cards: &[(String, String)],
+    exports_block: bool,
+) -> KernelRequest {
+    let Json::Obj(mut members) = call.request.clone() else {
+        panic!("{}: the request is an object", call.name);
     };
     let cards = own_cards(target, cards);
+    members.retain(|(name, _)| name != "targets");
+    members.push((
+        "targets".into(),
+        Json::Arr(vec![Json::Str(format!("{target:?}"))]),
+    ));
     // the facts member is what the door derives from the machine the front end states; here the library answers for the test's
     members.push((
         "facts".into(),
@@ -112,6 +123,12 @@ pub fn lowered(call: &Call, cards: &[(String, String)], exports_block: bool) -> 
     request.image_format = (target == Target::Device).then(|| "Cubin".to_string());
     request.cards = cards;
     request.exports_block = exports_block;
+    request
+}
+
+/// What the library of the request's one target answers to `request` over the nodes of the call's dump, or its refusal's reason.
+pub fn run(call: &Call, request: &KernelRequest) -> Result<KernelAnswer, String> {
+    let target = request.targets[0];
     let ctx = rx_ctx_new();
     // SAFETY: `ctx` is the live context just made; the dump and the handle buffer outlive the calls.
     let loaded = unsafe {
@@ -135,5 +152,15 @@ pub fn lowered(call: &Call, cards: &[(String, String)], exports_block: bool) -> 
     };
     // SAFETY: `ctx` is not used again.
     unsafe { rx_ctx_free(ctx) };
-    done.unwrap_or_else(|why| panic!("{}: {}", call.name, why.reason))
+    done.map_err(|why| why.reason)
+}
+
+/// The answer of the library of the call's target to the call, with the data documents `cards` stated in the request (none: the
+/// shipped ones). `exports_block` asks for the self-check block in the unit texts, as a text compiled alone does.
+///
+/// # Panics
+/// Panics with the library's refusal when it refuses the call.
+pub fn lowered(call: &Call, cards: &[(String, String)], exports_block: bool) -> KernelAnswer {
+    let request = request_for(call, target_of(call), cards, exports_block);
+    run(call, &request).unwrap_or_else(|why| panic!("{}: {}", call.name, why))
 }

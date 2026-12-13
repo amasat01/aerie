@@ -149,6 +149,48 @@ fn the_classify_unit_of_a_static_segmented_group_holds_the_record_of_its_own() {
     }
 }
 
+/// The two answers of a build of the call for the host and the device, and the merge of them as the door joins them: the device
+/// library leads and states the record the host lowers to.
+fn lowered_for_both(call: &typed::Call) -> (KernelAnswer, KernelAnswer, KernelAnswer) {
+    let mut lead = typed::request_for(call, Target::Device, &[], false);
+    lead.companions = vec![Target::Host];
+    let device = typed::run(call, &lead).unwrap_or_else(|why| panic!("device: {why}"));
+    let mut beside = typed::request_for(call, Target::Host, &[], false);
+    beside.peer = Some((Target::Device, device.peer.clone().expect("a record")));
+    let host = typed::run(call, &beside).unwrap_or_else(|why| panic!("host: {why}"));
+    let answers = format!("[{},{}]", device.to_json(), host.to_json());
+    let merged = aerie_lowering::lower::merge(&answers)
+        .unwrap_or_else(|why| panic!("merge: {}", why.reason));
+    let merged = KernelAnswer::from_json(&merged).expect("the merged answer reads");
+    (device, host, merged)
+}
+
+/// Oracle: a build for both targets joins the two answers only when every unit has one meta, so a fact the host answer states in a
+/// unit's meta is one the device answer states too, with the same value; the merged meta is then each answer's own.
+#[test]
+fn an_automatic_group_built_for_both_targets_merges_to_one_meta_that_each_answer_states_alike() {
+    let call = typed::calls()
+        .into_iter()
+        .find(|call| call.name == "mix_auto_set_host")
+        .expect("a line of the fixture");
+    let (device, host, merged) = lowered_for_both(&call);
+    assert_eq!(names(&merged), names(&host));
+    for unit in &merged.units {
+        let targets: Vec<Target> = unit.texts.iter().map(|t| t.target).collect();
+        assert_eq!(
+            targets,
+            [Target::Host, Target::Device],
+            "{}",
+            unit.meta.name
+        );
+    }
+    let group = dispatch(unit(&merged, "mix_auto"));
+    assert_eq!(group.strategy, DispatchStrategy::Auto);
+    assert_eq!(group.branch_costs.len(), 3);
+    assert_eq!(group, dispatch(unit(&host, "mix_auto")));
+    assert_eq!(group, dispatch(unit(&device, "mix_auto")));
+}
+
 #[test]
 fn each_branch_unit_of_a_segmented_kernel_lists_itself_alone_as_its_stage_with_scratch_of_its_own()
 {
