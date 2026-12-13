@@ -102,9 +102,24 @@ pub(super) fn stage_facts(request: &KernelRequest, card: &BuildNumbers) -> Stage
         },
         in_place: !request.kind.active_set && request.kind.lanes.is_none(),
         scatter: (card.scatter_max_chunks, card.scatter_threads),
-        // the planes that rank others and those that hold a correction are a kernel's declaration; `one_unit` states them for the kernel it splits
+        // the planes that rank others and those that hold a correction are a kernel's declaration: `stage_facts_of` states them
         winners: vec![],
         companions: vec![],
+    }
+}
+
+/// [`stage_facts`] with the relations the kernel declares: each plane that ranks another and each correction plane with the plane
+/// it corrects. Every split of a kernel's sinks into stages reads them from here, since an accumulate whose correction plane is
+/// not among them is refused by name.
+pub(super) fn stage_facts_of(
+    request: &KernelRequest,
+    card: &BuildNumbers,
+    declared: &[DeclaredSlot],
+) -> StageFacts {
+    StageFacts {
+        winners: ranked_pairs(declared),
+        companions: corrected_pairs(declared),
+        ..stage_facts(request, card)
     }
 }
 
@@ -119,9 +134,7 @@ fn one_unit(
     if unit.warp.is_some() {
         return Ok(vec![unit]);
     }
-    let mut facts = stage_facts(request, card);
-    facts.winners = ranked_pairs(&unit.member.declared);
-    facts.companions = corrected_pairs(&unit.member.declared);
+    let facts = stage_facts_of(request, card, &unit.member.declared);
     // SAFETY: `ctx` is the live context the caller holds; nothing else reads it while the stages are made.
     let found = stages(unsafe { &mut *ctx }, &unit.member.sinks, &facts).map_err(wing)?;
     match found {

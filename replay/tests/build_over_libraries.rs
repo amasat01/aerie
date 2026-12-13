@@ -1,6 +1,7 @@
 //! A build over the host and the device library: the device library leads and states a record, the host library lowers to it, and
 //! `merge` joins the two answers. A library's texts do not change with the other's presence, a companion refuses a cut it cannot
-//! meet, the answer states the steps table and the dispatch costs of its target, and a reserved kernel name is refused.
+//! meet, the answer states the steps table and the dispatch costs of its target, a reserved kernel name is refused, and a banded
+//! device kernel lowers by the correction planes its declaration states.
 mod fakes;
 use aerie_lowering::backend::Backend;
 use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, LaneAxis};
@@ -74,8 +75,20 @@ fn plain_kernel() -> (*mut Ctx, u32) {
 
 /// The request of the kernel for one target, with the facts that target's library states.
 fn request_for(target: Target, sink: u32) -> KernelRequest {
+    request_over(target, "Float64", &format!("[{sink}]"), "[]", "[]")
+}
+
+/// The request of a kernel of the sinks and declared slots (JSON arrays) over the lane axes `lane_space`, built at `scalar`, for
+/// one target, with the facts that target's library states.
+fn request_over(
+    target: Target,
+    scalar: &str,
+    sinks: &str,
+    declared: &str,
+    lane_space: &str,
+) -> KernelRequest {
     let base = format!(
-        r#"{{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [{sink}], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+        r#"{{"v": 1, "name": "k", "scalar": "{scalar}", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": {sinks}, "declared": {declared}, "exempt": []}}}}, "lane_space": {lane_space}, "facts": {{"Host": "{{}}"}}}}"#
     );
     let mut request = KernelRequest::from_json(&base).unwrap();
     let dir = aerie_replay::merged_facts();
@@ -625,4 +638,86 @@ fn the_device_library_names_the_form_of_its_artifact_and_refuses_the_others() {
     );
     let host = request_for(Target::Host, 0);
     assert_eq!(aerie_cpu_lib::Cpu.artifact_form(&host).unwrap(), None);
+}
+
+/// The kernel `hawk.scatter(acc)[key] += x` with the default contract, as a front end sends it for the device: the add is
+/// compensated, its correction plane `acc_c` is declared, and a zero commit at the same key binds the plane (sinks 3 and 5).
+const SCATTER_DUMP: &str = "raptor.ir.dump/1
+n|Leaf|int32|()|'index'|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'key'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
+n|Op|i32|()|None|(#0,)|(('kind', 'cast'), ('literal', 'i32'))
+n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
+n|Update|f64|()|None|(#2, #1)|(('kind', 'update'), ('role', 'plane_out'), ('name', 'acc'), ('op', 'add'), ('conflict', 'unique'), ('summation', 'compensated'), ('order', 'any'), ('returns_old', False), ('reduced', None), ('edge', 'zero'), ('axes', ()))
+n|Const|f64|()|None|()|(('literal', 0.0),)
+n|Update|f64|()|None|(#4, #1)|(('kind', 'update'), ('role', 'plane_out'), ('name', 'acc_c'), ('op', 'add'), ('conflict', 'unique'), ('summation', 'auto'), ('order', 'any'), ('returns_old', False), ('reduced', None), ('edge', 'zero'), ('axes', ()))
+root|#3
+root|#5
+";
+
+/// The kernel `y = hawk.sum(x, over="col", contract="compensated")` over 64 columns a key: the sum over samples is compensated
+/// and `y_c` is its declared correction plane (sinks 8 and 10).
+const COLUMN_SUM_DUMP: &str = "raptor.ir.dump/1
+n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
+n|SampleIndex|i32|()|None|()|()
+n|RoleConst|i32|()|None|()|(('literal', 64), ('label', 'lane_key_stride'))
+n|Op|i32|()|None|(#1, #2)|(('kind', 'div'), ('literal', None))
+n|Leaf|i32|()|None|()|(('kind', 'nsamples'), ('role', 'nsamples'), ('name', 'n_samples'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
+n|Const|i32|()|None|()|(('literal', 64),)
+n|Op|i32|()|None|(#4, #5)|(('kind', 'div'), ('literal', None))
+n|ReduceSamples|f64|()|None|(#0,)|(('op', 'sum'), ('key', #3), ('count', #6), ('contract', 'compensated'), ('kept', (('key', None),)), ('grid', (('key', None), ('col', 64))))
+n|Update|f64|()|None|(#0, #3)|(('kind', 'update'), ('role', 'plane_out'), ('name', 'y'), ('op', 'add'), ('conflict', 'unique'), ('summation', 'compensated'), ('order', 'any'), ('returns_old', False), ('reduced', #7), ('edge', 'unchecked'), ('axes', (('key', None),)))
+n|Const|f64|()|None|()|(('literal', 0.0),)
+n|Update|f64|()|None|(#9, #3)|(('kind', 'update'), ('role', 'plane_out'), ('name', 'y_c'), ('op', 'add'), ('conflict', 'unique'), ('summation', 'auto'), ('order', 'any'), ('returns_old', False), ('reduced', None), ('edge', 'unchecked'), ('axes', (('key', None),)))
+root|#8
+root|#10
+";
+
+/// The answer of the device library, banded, to a kernel of the dump with the correction plane `correction` of `plane`: declared
+/// as the front end declares it, or left out.
+fn banded_device_answer(
+    (dump, sinks, lane_space): (&str, &str, &str),
+    (correction, plane, axes): (&str, &str, &str),
+    declared: bool,
+) -> Result<String, String> {
+    let (ctx, _, _) = kernel_dumped(dump);
+    let slot = format!(
+        r#"[{{"role": "PlaneOut", "name": "{correction}", "dtype": "F64", "shape": [], {axes}"companion_of": "{plane}"}}]"#
+    );
+    let request = request_over(
+        Target::Device,
+        "Banded",
+        sinks,
+        if declared { &slot } else { "[]" },
+        lane_space,
+    );
+    let answer = lowered(ctx, &request);
+    // SAFETY: the context is not used again.
+    unsafe { rx_ctx_free(ctx) };
+    answer
+}
+
+/// Oracle: the declaration of the front end (`companion_of` on the correction plane) is the only statement of the pair. The
+/// device lowers a banded default scatter and a compensated column sum, whose accumulates it compensates, by that declaration,
+/// and the answer's units carry the correction plane; the same kernels with the plane left undeclared are refused by name.
+#[test]
+fn a_banded_device_kernel_with_a_declared_correction_plane_lowers_and_one_without_is_refused_by_name(
+) {
+    let scatter = (SCATTER_DUMP, "[3, 5]", "[{}]");
+    let column_sum = (
+        COLUMN_SUM_DUMP,
+        "[8, 10]",
+        r#"[{"label": "key"}, {"label": "col", "extent": 64}]"#,
+    );
+    for (kernel, pair) in [
+        (scatter, ("acc_c", "acc", "")),
+        (column_sum, ("y_c", "y", r#""axes": [{"label": "key"}], "#)),
+    ] {
+        let lowered = banded_device_answer(kernel, pair, true).unwrap();
+        assert!(lowered.contains(pair.0), "{}: {lowered}", pair.0);
+        let why = banded_device_answer(kernel, pair, false).unwrap_err();
+        assert!(
+            why.contains("has no correction plane")
+                && why.contains(&format!("companion_of=\"{}\"", pair.1)),
+            "{why}"
+        );
+    }
 }

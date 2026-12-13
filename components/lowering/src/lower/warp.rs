@@ -5,7 +5,7 @@
 use super::card::WarpForm;
 use super::request::{Body, KernelRequest, Member, WideForm};
 use super::stage_block::{StageSpace, TeamRecord};
-use super::stages::{stage_facts, Note};
+use super::stages::{stage_facts_of, Note};
 use super::{canonical, leaf_slots, real_bytes, wing, Cards, Pending};
 use aether_writers::contract::types::{Form, Scalar, Target, TeamShape, Unit};
 use aether_writers::refuse::{nib, Refusal};
@@ -89,9 +89,9 @@ fn one_unit(
     (deciding, form, explicit): (&super::card::BuildNumbers, WarpForm, bool),
     mut unit: Pending,
 ) -> Result<Pending, Refusal> {
-    let facts = stage_facts(request, deciding);
     let bodies = std::iter::once(&unit.member).chain(unit.one_step.as_ref());
     for body in bodies {
+        let facts = stage_facts_of(request, deciding, &body.declared);
         // SAFETY: `ctx` is the live context the caller holds; nothing else reads it while the stages are planned.
         let found = stages(unsafe { &mut *ctx }, &body.sinks, &facts).map_err(wing)?;
         if found != Stages::Whole {
