@@ -150,29 +150,6 @@ fn the_classify_unit_of_a_static_segmented_group_holds_the_record_of_its_own() {
 }
 
 #[test]
-fn the_fused_unit_of_an_automatic_group_states_each_branchs_own_host_verdict_and_is_itself_a_scalar_switch(
-) {
-    let lowered = answer("mix_auto_set_host");
-    let fused = &lowered.units[0];
-    assert!(
-        !fused.texts[0].vectorised,
-        "the fused unit is a switch loop"
-    );
-    let record = dispatch(&fused.meta);
-    assert_eq!(record.strategy, DispatchStrategy::Auto);
-    let stated: Vec<bool> = record.branch_costs.iter().map(|c| c.vectorised).collect();
-    // oracle: the host writer's own answer for each branch unit's text
-    let own: Vec<bool> = ["mix_auto__k0", "mix_auto__k1", "mix_auto__k2"]
-        .iter()
-        .map(|name| {
-            let unit = lowered.units.iter().find(|u| u.meta.name == *name).unwrap();
-            unit.texts[0].vectorised
-        })
-        .collect();
-    assert_eq!(stated, own);
-}
-
-#[test]
 fn each_branch_unit_of_a_segmented_kernel_lists_itself_alone_as_its_stage_with_scratch_of_its_own()
 {
     // the branches are alternatives over runs of samples, never stages launched one after the other: a branch whose wide value is
@@ -235,8 +212,7 @@ fn a_device_entry_is_exported_under_its_unit_name_and_a_suffix_so_no_unit_name_i
 }
 
 #[test]
-fn an_asked_set_adds_its_units_the_references_to_them_and_their_verdicts_and_changes_nothing_else()
-{
+fn an_asked_set_adds_its_units_and_the_references_to_them_and_changes_nothing_else() {
     let (plain, asked) = (answer("mix_auto_host"), answer("mix_auto_set_host"));
     assert_eq!(names(&plain), ["mix_auto"]);
     assert_eq!(
@@ -254,7 +230,7 @@ fn an_asked_set_adds_its_units_the_references_to_them_and_their_verdicts_and_cha
         a.units[0].texts.iter().map(|t| t.text.clone()).collect()
     };
     assert_eq!(texts(&plain), texts(&asked));
-    // its record differs by the references to the set's units and the verdicts those units state, and nothing else
+    // its record differs by the references to the set's units and nothing else
     let (before, after) = (unit(&plain, "mix_auto"), unit(&asked, "mix_auto"));
     let record = dispatch(after);
     assert_eq!(record.strategy, DispatchStrategy::Auto);
@@ -265,10 +241,6 @@ fn an_asked_set_adds_its_units_the_references_to_them_and_their_verdicts_and_cha
     let mut stripped = after.clone();
     stripped.body.dispatches[0].classify = None;
     stripped.body.dispatches[0].branches.clear();
-    // without the set's units there is no branch unit text to state a verdict from
-    for cost in &mut stripped.body.dispatches[0].branch_costs {
-        cost.vectorised = false;
-    }
     assert_eq!(&stripped, before);
 }
 

@@ -350,7 +350,6 @@ pub fn lower<B: Backend>(
         units.extend(derived_units(ctx, &request, &cards, docs, &units)?);
     }
     meta_fill::unit_digests(&mut units);
-    meta_fill::vector_verdicts(&mut units);
     let library = unit_meta::LibraryMeta::current();
     let metas: Vec<&unit_meta::UnitMeta> = units.iter().map(|u| &u.meta).collect();
     peer::check_cut(&request, &metas)?;

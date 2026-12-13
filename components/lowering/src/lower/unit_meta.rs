@@ -352,13 +352,10 @@ pub const UNIT_FLAGS: [(u32, &str); 1] = [(UNIT_CALLER_CARDS, "EG_UNIT_CALLER_CA
 /// The flag of a unit lowered under data documents the caller stated, not the ones the library ships.
 pub const UNIT_CALLER_CARDS: u32 = 1 << 0;
 /// The flag bits of a branch cost record that this library states, with the header's macro names.
-pub const BRANCH_FLAGS: [(u32, &str); 3] = [
-    (BRANCH_VECTORISED, "EG_BRANCH_VECTORISED"),
+pub const BRANCH_FLAGS: [(u32, &str); 2] = [
     (BRANCH_HAS_STORES, "EG_BRANCH_HAS_STORES"),
     (BRANCH_UNPRICED, "EG_BRANCH_UNPRICED"),
 ];
-/// The flag of a branch cost whose unit, run alone as a host loop over samples, the compiler vectorises.
-pub const BRANCH_VECTORISED: u32 = 1 << 0;
 /// The flag of a branch cost whose `stores` is stated.
 pub const BRANCH_HAS_STORES: u32 = 1 << 1;
 /// The flag of a branch cost whose counts are not its price: the branch holds a loop with a run-time bound and no maximum.
@@ -541,8 +538,8 @@ record! {
     }
 }
 record! {
-    /// One branch's operation counts per sample, as the cost model counts them, and whether the branch's unit run alone as a host
-    /// loop vectorises: the verdict of the host writer, filled once every unit of the answer is written (`vector_verdicts`).
+    /// One branch's operation counts per sample, as the cost model counts them. The header's vectorisation bits are not here: their
+    /// verdict comes from the host loop's own writer, so the record leaves them unstated until that writer states them.
     pub struct BranchCost {
         /// Arithmetic operations at 32 bits.
         pub arith32: f64,
@@ -569,8 +566,6 @@ record! {
         /// Whether the counts are not the branch's price: it holds a loop with a run-time bound and no maximum, which the counts leave
         /// out.
         pub unpriced: bool,
-        /// Whether the branch's unit, run alone as a host loop over samples, vectorises; false when no host text states it.
-        pub vectorised: bool,
     }
 }
 record! {

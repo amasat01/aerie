@@ -7,9 +7,8 @@
 //! its 32 bytes. The device image is named by its bytes symbol and its size symbol; its content is never part of the source.
 use super::unit_meta::{
     BranchCost, Derived, Dispatch, DispatchStrategy, Gemm, Group, LibraryMeta, StepsTable,
-    ThreadBox, UnitMeta, BRANCH_FLAGS, BRANCH_HAS_STORES, BRANCH_UNPRICED, BRANCH_VECTORISED,
-    FINISH_FLAGS, GEMM_FLAGS, GEMM_PER_LANE, LIBRARY_META_SYMBOL, SCHEMA_MAJOR, SLOT_FLAGS,
-    UNIT_FLAGS,
+    ThreadBox, UnitMeta, BRANCH_FLAGS, BRANCH_HAS_STORES, BRANCH_UNPRICED, FINISH_FLAGS,
+    GEMM_FLAGS, GEMM_PER_LANE, LIBRARY_META_SYMBOL, SCHEMA_MAJOR, SLOT_FLAGS, UNIT_FLAGS,
 };
 use aether_writers::refuse::{fault, Refusal};
 use std::fmt::Write;
@@ -277,9 +276,7 @@ fn branch_costs(out: &mut Out, at: usize, costs: &[BranchCost]) -> Result<String
         if c.unpriced {
             word |= BRANCH_UNPRICED;
         }
-        if c.vectorised {
-            word |= BRANCH_VECTORISED;
-        }
+        // the vectorisation bits stay unstated: their verdict is another writer's, not the cost model's
         let mut members = vec![("flags", flags(word, &BRANCH_FLAGS))];
         members.extend(counts.map(|(member, n)| (member, format!("{n:?}"))));
         members.push(("stores", format!("{stored:?}")));
@@ -416,6 +413,8 @@ fn body(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
             ("branches", branches),
             ("sweep", sweep),
             ("branch_costs", costs),
+            // the vectorisation verdicts of the fused loop are not stated (see `BranchCost`)
+            ("cost_flags", "0u".into()),
         ];
         dispatches.push(out.record("eg_unit_dispatch", &format!("d{at}"), &members));
     }
@@ -937,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_cost_states_a_bit_for_each_fact_it_holds_and_none_for_the_others() {
+    fn an_unpriced_branch_cost_states_its_bit_and_a_priced_one_does_not() {
         let costs = [
             BranchCost::default(),
             BranchCost {
@@ -946,11 +945,6 @@ mod tests {
             },
             BranchCost {
                 unpriced: true,
-                stores: Some(1.0),
-                ..BranchCost::default()
-            },
-            BranchCost {
-                vectorised: true,
                 stores: Some(1.0),
                 ..BranchCost::default()
             },
@@ -973,6 +967,5 @@ mod tests {
         assert_eq!(flags_of(0), "0u");
         assert_eq!(flags_of(1), "EG_BRANCH_UNPRICED");
         assert_eq!(flags_of(2), "EG_BRANCH_HAS_STORES | EG_BRANCH_UNPRICED");
-        assert_eq!(flags_of(3), "EG_BRANCH_VECTORISED | EG_BRANCH_HAS_STORES");
     }
 }
