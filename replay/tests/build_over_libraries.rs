@@ -2,6 +2,12 @@
 //! `merge` joins the two answers. A library's texts do not change with the other's presence, a companion refuses a cut it cannot
 //! meet, the answer states the steps table and the dispatch costs of its target, a reserved kernel name is refused, and a banded
 //! device kernel lowers by the correction planes its declaration states.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod fakes;
 use aerie_lowering::backend::Backend;
 use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, LaneAxis};
@@ -38,7 +44,7 @@ fn kernel_dumped(text: &str) -> (*mut Ctx, u32, Vec<u32>) {
             text.len(),
             handles.as_mut_ptr(),
             handles.len(),
-            &mut n,
+            &raw mut n,
         )
     };
     assert_eq!(status, RX_OK);
@@ -93,8 +99,8 @@ fn request_over(
     let mut request = KernelRequest::from_json(&base).unwrap();
     let dir = aerie_replay::merged_facts();
     let (name, compiler, stated) = match target {
-        Target::Host => ("host", HOST_COMPILER, r#"{"headers":"roots"}"#),
-        Target::Device => ("cuda", DEVICE_COMPILER, "{}"),
+        Target::Host => ("host", HOST_COMPILER, r#"{"headers":"roots","gcc":false}"#),
+        Target::Device => ("cuda", DEVICE_COMPILER, r#"{"device_release":"12.6"}"#),
     };
     let facts = aerie_replay::answer_named(
         &dir,
@@ -386,7 +392,7 @@ fn a_merged_pair_states_each_member_of_a_target_as_the_library_of_that_target_di
             .collect::<Vec<_>>()
     };
     for (alone, target) in [(&host, Target::Host), (&device, Target::Device)] {
-        assert!(!of(alone, target).is_empty());
+        assert_ne!(of(alone, target), [] as [std::string::String; 0]);
         assert_eq!(
             of(&merged, target),
             of(alone, target),
@@ -597,7 +603,7 @@ fn a_table_of_scalars_with_a_stated_pattern_and_payload_is_a_gathered_lookup_and
     assert_eq!(held.role, SlotRole::Lookup);
     assert_eq!(held.gather, Some(vec![true, false]));
     assert_ne!(held.flags & SLOT_GATHER, 0);
-    assert!(held.shape.is_empty());
+    assert_eq!(held.shape, [] as [i64; 0]);
     // a row with no payload, a table the caller declares shared, a table of three components, a table with no pattern and a table with an axis of its own: none gathered
     for (held, shared) in [
         (slot_of("bcast_two", "x", false, true), false),

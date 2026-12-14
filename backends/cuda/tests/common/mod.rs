@@ -7,6 +7,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use toolkit::{wire, Env, HeaderTree, Refusal, Toolkit};
 
+/// Says that the running test checked nothing: one line `skipped: <test>: <reason> [<variable>]` (the test's name is its thread's name).
+/// The variable is the one of the environment the test reads, so the gate accepts the skip when it is unset and refuses it when set.
+pub fn skipped(variable: &str, reason: &str) {
+    let thread = std::thread::current();
+    println!(
+        "skipped: {}: {reason} [{variable}]",
+        thread.name().unwrap_or("?")
+    );
+}
+
 /// A fresh empty folder named for a test.
 pub fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("toolkit-it-{name}-{}", std::process::id()));
@@ -58,7 +68,7 @@ pub fn runs(dir: &Path) -> usize {
 
 /// A tool table with one tool, `compiler`, found by the environment variable `var`.
 pub fn one_tool_table(var: &str) -> String {
-    format!("{{\"tools\":{{\"compiler\":{{\"rules\":[{{\"env\":\"{var}\",\"required\":true}}],\"fix\":\"set {var}\"}}}}}}")
+    format!("{{\"passed_variables\":[\"PATH\",\"CPATH\"],\"tools\":{{\"compiler\":{{\"rules\":[{{\"env\":\"{var}\",\"required\":true}}],\"fix\":\"set {var}\"}}}}}}")
 }
 
 /// A build request for the fake compiler.

@@ -11,6 +11,12 @@
 //! The door's own makefile (`eagle/door/Makefile`) is the law of the flags. Only the source that includes the CUDA headers is built
 //! without `EAGLE_CPU_ONLY`; the `.cu` source goes to `nvcc` with device code for every served architecture; the CUDA runtime is
 //! linked statically so the library asks the process for the driver alone; cuBLAS and cuFFT are loaded by the door at use.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a build script stops the build by panicking, and the message is what cargo prints"
+)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -254,7 +260,9 @@ fn jobs<'a>(inputs: &Inputs, list: &'a [Source]) -> Vec<Job<'a>> {
     list.iter()
         .map(|source| {
             let (program, args) = match source.path.as_str() {
-                path if path.ends_with(".cu") => (nvcc.display().to_string(), &device_code),
+                path if Path::new(path).extension().is_some_and(|ext| ext == "cu") => {
+                    (nvcc.display().to_string(), &device_code)
+                }
                 CUDA_HEADERS_SOURCE => (inputs.cxx.clone(), &with_cuda_headers),
                 ROWS_SOURCE => (inputs.cxx.clone(), &with_rows),
                 _ => (inputs.cxx.clone(), &host),

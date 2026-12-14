@@ -32,6 +32,18 @@ extern PyTypeObject* aerie_node_type;
 int aerie_add_errors(PyObject* module);
 /* Adds the door's types and constants (door.c); after aerie_add_errors. */
 int aerie_add_door(PyObject* module);
+/* The backend handles (door.c): the object backend_open answers for an opened library. new takes
+ * the record ob_open made (NULL with the error raised when out of memory); lib gives the record of
+ * an open backend and take also frees what was made from it and marks it closed, for backend_close;
+ * both refuse, by name, an object that is no backend and a closed one. */
+PyObject* aerie_backend_new(ob_backend* lib);
+int aerie_backend_lib(PyObject* o, ob_backend** lib);
+int aerie_backend_take(PyObject* o, ob_backend** lib);
+/* The library of an open backend for a call made with the interpreter lock released: the call is
+ * counted until aerie_backend_leave, and aerie_backend_take refuses the backend meanwhile. Refuses
+ * as aerie_backend_lib does. */
+int aerie_backend_enter(PyObject* o, ob_backend** lib);
+void aerie_backend_leave(PyObject* o);
 extern PyMethodDef aerie_ctx_methods[];
 extern PyMethodDef aerie_node_methods[];
 extern PyGetSetDef aerie_node_getset[];

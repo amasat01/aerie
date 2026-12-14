@@ -67,8 +67,8 @@ mod tests {
         assert_eq!(regs(&one, "sm_61", Scalar::Banded).regs_file, 255);
     }
 
-    /// Oracle: of two rows of one type the one of the architecture with hardware nearest the build's wins (sm_61 and sm_75 have an
-    /// FP64 rate of 1/32 where sm_80 has 1/2 and sm_90 has 1/2).
+    /// Oracle: of two rows of one type the one of the architecture with hardware nearest the build's wins (`sm_61` and `sm_75` have an
+    /// FP64 rate of 1/32 where `sm_80` has 1/2 and `sm_90` has 1/2).
     #[test]
     fn the_row_of_the_architecture_with_the_nearest_hardware_wins() {
         let docs = docs_with_rows(

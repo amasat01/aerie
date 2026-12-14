@@ -1,5 +1,11 @@
 //! What the tests of the two libraries share: the folders of their shipped data documents. The tests link both libraries as plain
 //! crates and send each request to the library of its target.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use aerie_lowering::Backend;
 use aether_writers::contract::types::Target;
 
@@ -9,6 +15,7 @@ pub const CPU_FACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../backends/cp
 pub const CUDA_FACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../backends/cuda/facts");
 
 /// The entry table of the library that serves `target`.
+#[must_use]
 pub fn table_of(target: Target) -> &'static aerie_lowering::door::AerieV1 {
     match target {
         Target::Host => aerie_cpu_lib::table(),
@@ -17,6 +24,7 @@ pub fn table_of(target: Target) -> &'static aerie_lowering::door::AerieV1 {
 }
 
 /// The data documents of the library that serves `target`.
+#[must_use]
 pub fn facts_of(target: Target) -> &'static str {
     match target {
         Target::Host => CPU_FACTS,
@@ -118,8 +126,9 @@ pub fn shipped_card_named(
     name: &str,
 ) -> Result<String, aerie_lowering::facts::Failed> {
     use aerie_lowering::facts::shipped_card;
-    match aerie_cuda_lib::Cuda.card_names().contains(&name) {
-        true => shipped_card(&aerie_cuda_lib::Cuda, dir, name),
-        false => shipped_card(&aerie_cpu_lib::Cpu, dir, name),
+    if aerie_cuda_lib::Cuda.card_names().contains(&name) {
+        shipped_card(&aerie_cuda_lib::Cuda, dir, name)
+    } else {
+        shipped_card(&aerie_cpu_lib::Cpu, dir, name)
     }
 }

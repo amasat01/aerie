@@ -59,28 +59,39 @@ leg_fmt() {
   n=$(git ls-files | grep -c '\.rs$'); echo "examined: $n rust files"; need fmt "$n"
 }
 
+# The workspace's lints (Cargo.toml: clippy's default and pedantic groups, missing docs, no unwrap or expect outside tests) are warnings, and
+# this leg counts every finding per package and lint and holds it to ci/lint_ratchet.txt (ci/lint_count.py): a finding beyond the file is red,
+# a clean package has no line, and a count below its line is red too, so the file only shrinks.
 leg_clippy() {
   build_env || return 1
-  cargo clippy --release -j "$JOBS" --workspace --all-targets -- -D warnings >"$out" 2>&1
+  command -v python3 >/dev/null 2>&1 || { echo "RED: python3 is not on PATH (ci/lint_count.py reads the clippy output)"; return 1; }
+  cargo clippy --release -j "$JOBS" --workspace --all-targets --no-deps --keep-going --message-format=json >"$out" 2>"$out.err"
   rc=$?
-  grep -E "^(warning|error)" "$out" | sort | uniq -c | sort -rn | head -8
-  n=$(git ls-files | grep -c '\.rs$'); echo "examined: clippy over $n rust files, warnings denied"
-  [ $rc -eq 0 ] || { echo "RED: clippy"; return 1; }; need clippy "$n"
+  python3 ci/lint_count.py ci/lint_ratchet.txt <"$out" >"$out.lint"; lint_rc=$?
+  cat "$out.lint"
+  [ $rc -eq 0 ] || { grep -E "^error" "$out.err" | head -3; echo "RED: clippy did not finish"; return 1; }
+  [ $lint_rc -eq 0 ] || { echo "RED: clippy findings differ from ci/lint_ratchet.txt"; return 1; }
+  n=$(git ls-files | grep -c '\.rs$'); need clippy "$n"
 }
 
-# Every test file must contribute tests: a file that contributes none is red. A test that
-# checks nothing says so with one `skipped: <test>: <reason> [<variable>]` line (tests/common/mod.rs); the count is shown, and a skip on a
-# variable that is set in this environment (stated but not honoured) is red.
+# Every test file of every crate (<crate>/tests/<file>.rs) must contribute tests: a file that contributes none is red, and the count of a
+# file is read from the listing of its own crate, so a file of one crate is never satisfied by a file of another that has the same name.
+# A test that checks nothing says so with one `skipped: <test>: <reason> [<variable>]` line (tests/common/mod.rs): the leg lists each
+# skipped test and is SKIPPED, not green, when there is one; a skip on a variable that is set in this environment (stated but not
+# honoured) is red.
 leg_test() {
   build_env || return 1
   cargo test --release -j "$JOBS" --workspace --no-fail-fast -- --nocapture >"$out" 2>&1
   rc=$?; n=$(passed); grep -E "FAILED|panicked|^error" "$out" | head -5
-  per_file=$(awk '/^ *Running tests\// { name = $2 } /^running [0-9]+ tests?$/ && name != "" { print name, $2; name = "" }' "$out")
   files=; empty=
-  for f in replay/tests/*.rs; do
-    count=$(echo "$per_file" | awk -v f="${f#replay/}" '$1 == f { c = $2 } END { print c + 0 }')
-    files="$files $(basename "$f" .rs)=$count"
-    [ "$count" -gt 0 ] || empty="$empty $f"
+  for dir in $(git ls-files | grep -E '/tests/[^/]+\.rs$' | sed 's|/tests/[^/]*$||' | sort -u); do
+    pkg=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$dir/Cargo.toml" | head -1)
+    cargo test --release -j "$JOBS" -p "$pkg" --tests -- --list >"$out.list" 2>&1
+    for f in $(git ls-files "$dir/tests" | grep -E '/tests/[^/]+\.rs$'); do
+      count=$(awk -v f="tests/$(basename "$f")" '$1 == "Running" { on = ($2 == f); next } on && /: test$/ { c++ } END { print c + 0 }' "$out.list")
+      files="$files $pkg/$(basename "$f" .rs)=$count"
+      [ "$count" -gt 0 ] || empty="$empty $f"
+    done
   done
   skips=$(grep -o 'skipped: ' "$out" | grep -c .); test_skips=$skips
   echo "examined: $n tests passed, $skips skipped; per file:$files"
@@ -90,7 +101,8 @@ leg_test() {
     eval "state=\${$v+set}"
     [ "$state" != set ] || { echo "RED: a test was skipped on $v, which is set"; return 1; }
   done
-  need test "$n"
+  need test "$n" || return 1
+  [ "$skips" -eq 0 ] || { grep -o 'skipped: .*' "$out" | sort | uniq -c | head -12; echo "$skips tests skipped"; leg_skips=$((leg_skips + 1)); }
 }
 
 # each built library exports its entry and, when it carries the runtime door, exactly the door functions of that runtime; no library
@@ -116,6 +128,10 @@ door_root() {
   done
 }
 
+# The checks test_binding.py passes in a full run without a device (532 in the run that set it); a run below it did not run a group of rows.
+BINDING_ROWS_FLOOR=500
+binding_not_run=0
+
 # builds the binding for the interpreter $1 (its headers $2; empty: the interpreter's own) and runs binding/test_binding.py on it
 # (the built binding first on PYTHONPATH, then the caller's own entries: an optional library a row asks for, such as Warp, comes from there)
 build_and_test_binding() {
@@ -132,14 +148,22 @@ build_and_test_binding() {
   (cd binding && PYTHONPATH="build${PYTHONPATH:+:$PYTHONPATH}" AERIE_DIST="$PWD/../dist" HOST_LIB="$PWD/../dist/$host/lib$host.$ext" CUDA_LIB="$PWD/../dist/$device/lib$device.$ext" ABI1_LIB="build/libabi1.$ext" \
     CONTRACT0_LIB="build/libcontract0.$ext" "$1" test_binding.py) >"$out" 2>&1 || { tail -5 "$out"; echo "RED: test_binding.py"; return 1; }
   line=$(grep -E "^test_binding: [0-9]+ checks passed" "$out"); echo "examined: $line"
-  need binding "$(echo "$line" | tr -dc '0-9 ' | awk '{print $1 + 0}')"
+  checks=$(echo "$line" | tr -dc '0-9 ' | awk '{print $1 + 0}')
+  need binding "$checks" || return 1
+  # a run that skipped a group of rows (a missing module) lands far below the floor; rows that need a device or a library of the machine are
+  # printed `not run: <why>` and make the leg SKIPPED, never green
+  [ "$checks" -ge "$BINDING_ROWS_FLOOR" ] || { grep -E "^(not run|skipped):" "$out" | head -5; echo "RED: $checks checks passed, fewer than the floor of $BINDING_ROWS_FLOOR: a group of rows did not run"; return 1; }
+  notrun=$(grep -c '^not run: ' "$out")
+  [ "$notrun" -eq 0 ] || { grep '^not run: ' "$out" | head -8; echo "$notrun rows not run"; }
+  binding_not_run=$notrun
 }
 
 # the binding's build and its gate, then its tests; it must print GATE GREEN
 leg_binding() {
   build_env || return 1
   [ -n "$PYTHON" ] || { echo "RED: PYTHON is not set"; return 1; }
-  build_and_test_binding "$PYTHON" ""
+  build_and_test_binding "$PYTHON" "" || return 1
+  [ "$binding_not_run" -eq 0 ] || leg_skips=$((leg_skips + 1))
 }
 
 # the same for Python 3.12, the floor of the binding's stable ABI, with NumPy 2.2.5 or newer: older releases import every DLPack
@@ -152,7 +176,8 @@ leg_floor() {
   "$floor" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))' || { echo "RED: $floor is not Python 3.12"; return 1; }
   "$floor" -c 'import numpy, sys; sys.exit(tuple(int(x) for x in numpy.__version__.split(".")[:3]) < (2, 2, 5))' \
     || { echo "RED: $floor has no NumPy 2.2.5 or newer, which the rows that write into an imported array need"; return 1; }
-  build_and_test_binding "$floor" "${FLOOR_INCLUDE:-}"
+  build_and_test_binding "$floor" "${FLOOR_INCLUDE:-}" || return 1
+  [ "$binding_not_run" -eq 0 ] || leg_skips=$((leg_skips + 1))
 }
 
 # the abi number has one source: the header's define. The loader and the table test read it from there.
@@ -244,12 +269,13 @@ leg_tidy() {
   tfiles=$(git ls-files loader binding/template | grep '\.c$')
   n=$(echo "$tfiles" | grep -c .); echo "examined: $n C files of loader/ and binding/template/ with .clang-tidy"; need tidy "$n" || return 1
   # shellcheck disable=SC2086
-  "$CLANG_TIDY" $tfiles -- -std=c11 -Icontract -Ibinding/template -I"$pyinc" -I"$AERIE_EAGLE_SRC" -I"$AERIE_EAGLE_SRC/eagle/door/test/c_shim" -I../raptor/rs/ir/include >"$out" 2>&1 \
+  "$CLANG_TIDY" $tfiles -- -std=c11 -Icontract -Ibinding/template -I"$pyinc" -I"$AERIE_EAGLE_SRC" -I../raptor/rs/ir/include >"$out" 2>&1 \
     || { grep -E "error|warning" "$out" | head -5; echo "RED: clang-tidy"; return 1; }
 }
 
 # The base crates name no backend: no file of components/lowering, components/toolkit or components/manifest holds a word of
-# ci/base_words.txt (the rule of matching and the one accepted token are stated in that file).
+# ci/base_words.txt (the rule of matching and the accepted tokens are stated in that file). It checks backend, tool, image and architecture
+# words only: `host` and `device` are the two target kinds the base crates are written for and are not checked.
 leg_words() {
   files=$(git ls-files components/lowering components/toolkit components/manifest | grep -E '\.(rs|json|toml|md)$')
   n=$(echo "$files" | grep -c .); echo "examined: $n files of the three base crates"; need words "$n" || return 1
@@ -261,7 +287,7 @@ leg_words() {
     sed $strip "$f" | grep -n -i -E -f "$out.words" | sed "s|^|$f:|" >>"$out.hits"
   done
   hits=$(grep -c . "$out.hits")
-  echo "examined: $(grep -c . "$out.words") words, $hits hits"
+  echo "examined: $(grep -c . "$out.words") words, $hits hits; $(grep -c '^accept ' ci/base_words.txt) accepted tokens; not checked: host and device, the two target kinds the base is written for"
   [ "$hits" -eq 0 ] || { head -8 "$out.hits"; echo "RED: the base names a backend"; return 1; }
 }
 
@@ -298,6 +324,6 @@ for l in $legs; do
     if [ "$leg_skips" -gt "$before" ]; then skipped="$skipped $l"; else green="$green $l"; fi
   else red="$red $l"; fi
 done
-echo "skipped in total: $test_skips test(s), $leg_skips leg(s) (python3.12 / clang-format)"
+echo "skipped in total: $test_skips test(s), $leg_skips leg(s) (python3.12 / clang-format / not run rows)"
 echo "GREEN:$green"; [ -z "$skipped" ] || echo "SKIPPED:$skipped"; [ -z "$red" ] || echo "RED:$red"
 [ -z "$red" ]

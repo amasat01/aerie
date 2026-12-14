@@ -10,6 +10,7 @@ use rcore::json::J;
 use rcore::sha256;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -195,8 +196,9 @@ impl Toolkit {
         let args = wire::texts(table, "args", "reserved_names")?;
         let key = sha256::hex(
             format!(
-                "toolkit.reserved/1\0{}\0{probe}\0{}",
+                "toolkit.reserved/2\0{}\0{}\0{probe}\0{}",
                 tool.identity,
+                machine.environment,
                 args.join("\0")
             )
             .as_bytes(),
@@ -209,9 +211,8 @@ impl Toolkit {
             return Ok(hit);
         }
         let dir = scratch_dir()?;
-        let outcome = self.preprocess(machine, tool, &args, &probe, root, &dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        let names = declared_names(&outcome?);
+        let names =
+            declared_names(&self.preprocess(machine, tool, &args, &probe, root, dir.as_ref())?);
         if let Ok(mut memo) = MEMO.lock() {
             memo.get_or_insert_with(HashMap::new)
                 .insert(key, names.clone());
@@ -260,16 +261,59 @@ impl Toolkit {
     }
 }
 
-/// A fresh private folder for one probe.
-pub(crate) fn scratch_dir() -> Done<PathBuf> {
-    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "toolkit-probe-{}-{}",
-        std::process::id(),
-        COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).map_err(|e| Refusal::io("cannot create", &dir, &e))?;
-    Ok(dir)
+/// A private folder of one probe, removed with whatever the probe left in it when it is dropped.
+pub(crate) struct ProbeDir(PathBuf);
+
+impl ProbeDir {
+    /// Makes the folder `path`, mode 0700, and only where there is none: a path that exists (planted, or made by another library of
+    /// the process) is an error, never reused.
+    fn create_named(path: &Path) -> std::io::Result<ProbeDir> {
+        std::fs::DirBuilder::new().mode(0o700).create(path)?;
+        Ok(ProbeDir(path.to_path_buf()))
+    }
+}
+
+impl AsRef<Path> for ProbeDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A fresh private folder for one probe or witness, in the system's temporary folder, under a name nobody can foresee: the
+/// witness is a program written there and run, so its folder must be new and out of reach of every other process and every other
+/// copy of this crate in the same process (each backend library carries its own).
+pub(crate) fn scratch_dir() -> Done<ProbeDir> {
+    /// How many unpredictable names are tried before the temporary folder is given up on.
+    const TRIES: usize = 16;
+    for _ in 0..TRIES {
+        let mut bytes = [0_u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut source| std::io::Read::read_exact(&mut source, &mut bytes))
+            .map_err(|e| Refusal::io("cannot read", Path::new("/dev/urandom"), &e))?;
+        let name = bytes.iter().fold(String::new(), |mut text, b| {
+            let _ = write!(text, "{b:02x}");
+            text
+        });
+        let path = std::env::temp_dir().join(format!("toolkit-probe-{name}"));
+        match ProbeDir::create_named(&path) {
+            Ok(dir) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(Refusal::io("cannot create", &path, &e)),
+        }
+    }
+    Err(Refusal::new(
+        Kind::Io,
+        format!(
+            "no new folder could be made in {}",
+            std::env::temp_dir().display()
+        ),
+    ))
 }
 
 /// The `names` of the answer as JSON.
@@ -308,5 +352,58 @@ mod tests {
     fn a_nested_block_is_read_on_its_own_and_a_statement_that_holds_a_brace_declares_nothing() {
         let text = "extern \"C\" { plain(int); extern \"C\" { inner(void); } after(void); }";
         assert_eq!(declared_names(text), ["inner", "plain"]);
+    }
+
+    /// Oracle: the folders a former numbering would have used (`toolkit-probe-<pid>-<n>`) are planted with a file in them, as a local
+    /// attacker or a second library of the process would leave them; the scratch folder is none of them, is empty, and is private.
+    #[test]
+    fn a_probe_folder_is_new_private_and_never_one_that_was_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let planted: Vec<PathBuf> = (0..64)
+            .map(|n| std::env::temp_dir().join(format!("toolkit-probe-{}-{n}", std::process::id())))
+            .collect();
+        for folder in &planted {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("planted"), b"x").unwrap();
+        }
+        let (first, second) = (scratch_dir().unwrap(), scratch_dir().unwrap());
+        let (a, b): (&Path, &Path) = (first.as_ref(), second.as_ref());
+        let mode = std::fs::metadata(a).unwrap().permissions().mode() & 0o777;
+        let empty = std::fs::read_dir(a).unwrap().count();
+        for folder in &planted {
+            assert!(
+                folder.join("planted").is_file(),
+                "a planted folder was touched"
+            );
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+        assert_ne!(a, b);
+        assert!(!planted.iter().any(|p| p == a || p == b));
+        assert_eq!(empty, 0, "the folder held something that was there before");
+        assert_eq!(mode, 0o700);
+    }
+
+    /// Oracle: a folder is made only where none is; a path that exists is refused and left as it was.
+    #[test]
+    fn a_folder_that_exists_is_refused_not_reused() {
+        let parent =
+            std::env::temp_dir().join(format!("toolkit-probe-parent-{}", std::process::id()));
+        std::fs::create_dir_all(&parent).unwrap();
+        let taken = parent.join("taken");
+        std::fs::create_dir_all(&taken).unwrap();
+        std::fs::write(taken.join("planted"), b"x").unwrap();
+        assert!(ProbeDir::create_named(&taken).is_err());
+        assert!(taken.join("planted").is_file());
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    /// Oracle: dropping the guard removes the folder with what the probe left in it.
+    #[test]
+    fn a_probe_folder_is_removed_when_its_guard_goes() {
+        let dir = scratch_dir().unwrap();
+        let path = PathBuf::from(AsRef::<Path>::as_ref(&dir));
+        std::fs::write(path.join("left"), b"x").unwrap();
+        drop(dir);
+        assert!(!path.exists());
     }
 }

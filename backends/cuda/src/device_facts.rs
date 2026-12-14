@@ -95,8 +95,8 @@ fn device_fusion_of_document(cards: &CardSet) -> Result<DeviceFusion, String> {
     })
 }
 
-/// The tool and the release of a device compiler identity (`<path> || <version line> || <digest>`): the file name of the path and
-/// the number after `release` in the version line (`Cuda compilation tools, release 12.6, V12.6.77` gives `nvcc`, `12.6`).
+/// The tool and the release of a device compiler: the file name of the identity's path (`<path> || <version line> || <digest>`) and
+/// the release the machine states (`major.minor`, the compiler's own `release` probe), which is never read out of the version line.
 fn device_tool(identity: &str, stated: Option<&str>) -> Result<(String, String), Failed> {
     let parts: Vec<&str> = identity.split(" || ").collect();
     if parts.len() != 3 {
@@ -105,32 +105,24 @@ fn device_tool(identity: &str, stated: Option<&str>) -> Result<(String, String),
         ));
     }
     let tool = parts[0].rsplit('/').next().unwrap_or(parts[0]);
-    let release: String = match stated {
-        Some(release) => {
-            let numbers: Vec<&str> = release.split('.').collect();
-            let whole = |n: &&str| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
-            if numbers.len() != 2 || !numbers.iter().all(whole) {
-                return Err(Failed::Bad(format!(
-                    "stated machine: device_release {release:?} is not major.minor"
-                )));
-            }
-            release.into()
-        }
-        None => parts[1]
-            .split("release ")
-            .nth(1)
-            .unwrap_or("")
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect(),
+    let Some(release) = stated else {
+        return Err(Failed::Bad(
+            "stated machine: the device compiler's release is not stated (device_release)".into(),
+        ));
     };
-    if tool.is_empty() || release.is_empty() {
+    let numbers: Vec<&str> = release.split('.').collect();
+    let whole = |n: &&str| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
+    if numbers.len() != 2 || !numbers.iter().all(whole) {
         return Err(Failed::Bad(format!(
-            "facts: the device compiler line {:?} names no tool or no release, and no device_release is stated",
-            parts[1]
+            "stated machine: device_release {release:?} is not major.minor"
         )));
     }
-    Ok((tool.into(), release))
+    if tool.is_empty() {
+        return Err(Failed::Bad(format!(
+            "facts: the device compiler identity {identity:?} names no tool"
+        )));
+    }
+    Ok((tool.into(), release.into()))
 }
 
 /// The physical (`sm_80`) and the virtual (`compute_80`) name of a device architecture, both made from the number the stated
@@ -228,6 +220,17 @@ pub fn device_text_compiler(cards: &CardSet) -> Result<String, Failed> {
     text_of(&card, file, "text_compiler").map_err(|reason| cards.defect(file, reason))
 }
 
+/// The release a device unit's text is written for when the machine has neither a device compiler nor a runtime compile library:
+/// the card states it beside `text_compiler` (`text_release`).
+///
+/// # Errors
+/// Refuses a card without the member.
+pub fn device_text_release(cards: &CardSet) -> Result<String, Failed> {
+    let file = "cuda_image.json";
+    let card = cards.json(file)?;
+    text_of(&card, file, "text_release").map_err(|reason| cards.defect(file, reason))
+}
+
 /// The compiler identity a device build is made under when the runtime compile library is the machine's device tool: the card's
 /// own statement of it (`runtime.compiler`), since the library has no executable to identify.
 ///
@@ -260,6 +263,7 @@ fn device_build(
         file,
         &[
             "text_compiler",
+            "text_release",
             "ptx_isa",
             "opt_levels",
             "default_opt_level",
@@ -388,6 +392,7 @@ mod tests {
         use aerie_lowering::facts::answer;
         let stated = Stated {
             device_arch: Some("sm_61".into()),
+            device_release: Some("12.6".into()),
             ..Stated::default()
         };
         let compiler =

@@ -1,6 +1,12 @@
 //! The tool side of the libraries as a caller that knows nothing of the target uses it: a device unit's text is written on a machine
 //! with no device compiler (only a build needs one), and the defines a host unit was compiled with reach the link of its set and the
 //! key of the build.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod common;
 mod fakes;
 use aerie_lowering::tool;

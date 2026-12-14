@@ -117,6 +117,37 @@ static int declare_dialects(rx_ctx* ctx, const ob_table* table, rx_ctx* inner, c
     return RX_OK;
 }
 
+/* A root line of the dump as the position check reads it: `root|#<position>`. */
+#define ROOT_LINE "\nroot|#"
+
+/* The first root line at or after `from` in the dump of `n_dump` bytes at `dump` (which is
+   length-delimited, not terminated), or NULL. */
+static const char* find_root_line(const char* from, const char* dump, size_t n_dump)
+{
+    const size_t len = sizeof ROOT_LINE - 1;
+    const char* end  = dump + n_dump;
+    for (; (size_t)(end - from) >= len; from++) {
+        if (memcmp(from, ROOT_LINE, len) == 0)
+            return from;
+    }
+    return NULL;
+}
+
+/* The decimal number after a root line's `#`, read within the dump; 0 with `*position` set, or
+   -1 when no digit comes before the end of the dump. */
+static int root_position(const char* line, const char* dump, size_t n_dump, size_t* position)
+{
+    const char* at  = line + sizeof ROOT_LINE - 1;
+    const char* end = dump + n_dump;
+    if (at >= end || *at < '0' || *at > '9')
+        return -1;
+    size_t value = 0;
+    for (; at < end && *at >= '0' && *at <= '9'; at++)
+        value = value * 10 + (size_t)(*at - '0');
+    *position = value;
+    return 0;
+}
+
 /* Loads the dump into the library's fresh context. The request names nodes by their position in
    the dump, so every root must come back with the position its `root|#<position>` line states:
    a context that numbered the nodes otherwise would make the request's handles name other nodes.
@@ -129,9 +160,8 @@ static int load_unit(rx_ctx* ctx, const ob_table* table, rx_ctx* inner, const ch
     if (status != RX_OK)
         return status;
     size_t roots = 0, got = 0;
-    for (const char* at = dump; (at = strstr(at, "\nroot|")) != NULL && at < dump + n_dump; at++) {
+    for (const char* at = dump; (at = find_root_line(at, dump, n_dump)) != NULL; at++)
         roots++;
-    }
     rx_node* handles = malloc((roots ? roots : 1) * sizeof *handles);
     if (!handles)
         return fail(ctx, RX_REFUSED, "load", "out of memory");
@@ -140,13 +170,14 @@ static int load_unit(rx_ctx* ctx, const ob_table* table, rx_ctx* inner, const ch
         status = forward(ctx, table, inner, status, "load");
     const char* at = dump;
     for (size_t i = 0; status == RX_OK && i < got; i++) {
-        at = strstr(at, "\nroot|#");
-        if (at == NULL || at >= dump + n_dump
-            || (size_t)handles[i] != (size_t)strtoull(at + 7, NULL, 10)) {
+        size_t position = 0;
+        at              = find_root_line(at, dump, n_dump);
+        if (at == NULL || root_position(at, dump, n_dump, &position) < 0
+            || (size_t)handles[i] != position) {
             status = fail(
                 ctx, RX_REFUSED, "load", "a node's handle differs from its position in the dump");
         } else {
-            at += 7;
+            at += sizeof ROOT_LINE - 1;
         }
     }
     if (status == RX_OK && kept != NULL)

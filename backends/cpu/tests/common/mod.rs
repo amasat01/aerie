@@ -58,7 +58,7 @@ pub fn runs(dir: &Path) -> usize {
 
 /// A tool table with one tool, `compiler`, found by the environment variable `var`.
 pub fn one_tool_table(var: &str) -> String {
-    format!("{{\"tools\":{{\"compiler\":{{\"rules\":[{{\"env\":\"{var}\",\"required\":true}}],\"fix\":\"set {var}\"}}}}}}")
+    format!("{{\"passed_variables\":[\"PATH\",\"CPATH\"],\"tools\":{{\"compiler\":{{\"rules\":[{{\"env\":\"{var}\",\"required\":true}}],\"fix\":\"set {var}\"}}}}}}")
 }
 
 /// A build request for the fake compiler.

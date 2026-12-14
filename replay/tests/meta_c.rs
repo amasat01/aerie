@@ -1,7 +1,13 @@
 //! The C source of the unit meta compiles against the runtime's headers as C11 and as C++17, follows the headers' member order, and
 //! builds a shared object whose only exported symbol is the meta function and whose data is read-only. The headers are found through
-//! AERIE_EAGLE_SRC, which names the include root that holds `eagle/door/eg_door.h` and `eagle/door/eg_unit_meta.h` (the tree's and the
+//! `AERIE_EAGLE_SRC`, which names the include root that holds `eagle/door/eg_door.h` and `eagle/door/eg_unit_meta.h` (the tree's and the
 //! installed form); without it each test prints that it skipped and passes.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod common;
 mod typed;
 use aerie_lowering::lower::meta_c;
@@ -18,9 +24,10 @@ fn door_dir() -> Option<PathBuf> {
     dir
 }
 
-/// A folder of this test's own under the system's temporary folder.
+/// A folder of this test's own under the system's temporary folder, named for this process too: gates of several work trees run
+/// at once and must not share one.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("aerie_meta_c_{name}"));
+    let dir = std::env::temp_dir().join(format!("aerie_meta_c_{}_{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch folder");
     dir
 }

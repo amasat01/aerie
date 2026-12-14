@@ -11,14 +11,29 @@ use std::time::{Duration, Instant};
 /// compiler binary is pure I/O), not a slow compiler; an answer is memoised, so it is paid once.
 pub const PROBE_SECONDS: u64 = 180;
 
-/// The sh program that lowers the soft address-space limit to its first argument (KiB) and starts the command. A failed `ulimit`
-/// (a cap above the inherited hard limit, or a system that cannot cap the address space) leaves the limit as it was and the
-/// command still runs: the timeout and the source budget bound it then.
-const CAP_PROGRAM: &str = r#"ulimit -S -v "$1" 2>/dev/null; shift; exec "$@""#;
+/// The resource number of the address-space limit: `RLIMIT_AS` of the system.
+#[cfg(target_os = "linux")]
+const RLIMIT_AS: i32 = 9;
+/// The resource number of the address-space limit: `RLIMIT_AS` of the system.
+#[cfg(not(target_os = "linux"))]
+const RLIMIT_AS: i32 = 5;
+
+/// The `struct rlimit` of POSIX: a soft and a hard limit.
+#[repr(C)]
+struct Rlimit {
+    /// The limit in force.
+    soft: u64,
+    /// The ceiling the soft limit may be raised to.
+    hard: u64,
+}
 
 extern "C" {
     /// POSIX `kill(2)`: a negative pid signals the whole process group.
     fn kill(pid: i32, sig: i32) -> i32;
+    /// POSIX `getrlimit(2)`.
+    fn getrlimit(resource: i32, limit: *mut Rlimit) -> i32;
+    /// POSIX `setrlimit(2)`.
+    fn setrlimit(resource: i32, limit: *const Rlimit) -> i32;
 }
 
 /// What a finished tool left.
@@ -26,6 +41,11 @@ extern "C" {
 pub struct Output {
     /// The exit code; `None` when a signal ended it.
     pub code: Option<i32>,
+    /// The signal that ended it, when one did.
+    pub signal: Option<i32>,
+    /// Whether the address-space cap was in force while it ran: a cap that was asked for and could not be set (a system that
+    /// cannot cap the address space, a cap above the hard limit) is not one, and nothing may be said to have passed it.
+    pub capped: bool,
     /// What it wrote to standard output.
     pub stdout: String,
     /// What it wrote to standard error.
@@ -41,9 +61,52 @@ fn drain<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<String> {
     })
 }
 
+/// The command of `argv` as it starts under `cap_bytes` of address space (0: none): the soft limit is set in the child before it
+/// starts, so a failure to set it is the start's own error and is seen here.
+fn command_of(
+    argv: &[String],
+    env: &HashMap<String, String, impl std::hash::BuildHasher>,
+    cap_bytes: u64,
+) -> Done<Command> {
+    let mut command = Command::new(
+        argv.first()
+            .ok_or_else(|| Refusal::bad("an empty command line"))?,
+    );
+    command
+        .args(&argv[1..])
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    if cap_bytes > 0 {
+        // SAFETY: the closure runs between fork and exec and calls only `getrlimit` and `setrlimit`, which are async-signal-safe
+        // and touch no memory but the two structures on its own stack.
+        unsafe {
+            command.pre_exec(move || {
+                let mut now = Rlimit { soft: 0, hard: 0 };
+                if getrlimit(RLIMIT_AS, &raw mut now) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let cap = Rlimit {
+                    soft: cap_bytes,
+                    hard: now.hard,
+                };
+                if setrlimit(RLIMIT_AS, &raw const cap) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(command)
+}
+
 /// Runs `argv` with exactly the variables of `env`, under `cap_bytes` of address space (0: none) and `timeout_seconds` (0: none).
-/// A program that cannot be started answers exit code 127, as a shell would. A timeout kills the tool's whole process group
-/// (a driver program starts its own stage programs) and refuses by name.
+/// The answer's `capped` says whether the cap was in force: where it cannot be set the tool runs without it. A program that cannot
+/// be started answers exit code 127, as a shell would. A timeout kills the tool's whole process group (a driver program starts its
+/// own stage programs) and refuses by name.
 ///
 /// # Errors
 /// Refuses with a [`Refusal`](crate::refusal::Refusal) that names what is wrong with the request or the tool.
@@ -53,37 +116,21 @@ pub fn run<S: std::hash::BuildHasher>(
     cap_bytes: u64,
     timeout_seconds: u64,
 ) -> Done<Output> {
-    let capped = cap_bytes > 0 && std::path::Path::new("/bin/sh").exists();
-    let mut command = if capped {
-        let mut c = Command::new("/bin/sh");
-        c.args([
-            "-c",
-            CAP_PROGRAM,
-            "sh",
-            &cap_bytes.div_ceil(1024).to_string(),
-        ])
-        .args(argv);
-        c
-    } else {
-        let mut c = Command::new(
-            argv.first()
-                .ok_or_else(|| Refusal::bad("an empty command line"))?,
-        );
-        c.args(&argv[1..]);
-        c
+    let mut capped = cap_bytes > 0;
+    let spawned = match command_of(argv, env, cap_bytes)?.spawn() {
+        Err(_) if capped => {
+            capped = false;
+            command_of(argv, env, 0)?.spawn()
+        }
+        other => other,
     };
-    command
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let mut child = match command.spawn() {
+    let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
             return Ok(Output {
                 code: Some(127),
+                signal: None,
+                capped: false,
                 stdout: String::new(),
                 stderr: format!("{}: {e}", argv[0]),
             })
@@ -122,6 +169,8 @@ pub fn run<S: std::hash::BuildHasher>(
     let join = |h: thread::JoinHandle<String>| h.join().unwrap_or_default();
     Ok(Output {
         code: status.code(),
+        signal: std::os::unix::process::ExitStatusExt::signal(&status),
+        capped,
         stdout: join(out),
         stderr: join(err),
     })
@@ -178,9 +227,25 @@ mod tests {
         assert_eq!(refused.kind, Kind::TimedOut);
     }
 
+    /// Oracle: the shell's own report of the limit it runs under, `ulimit -v` (a number of KiB, or `unlimited`).
     #[test]
-    fn a_capped_run_starts_the_command_through_the_cap_program() {
-        let done = run(&argv(&["/bin/sh", "-c", "echo capped"]), &env(), 1 << 40, 0).unwrap();
-        assert_eq!(done.stdout.trim(), "capped");
+    fn a_run_says_it_was_capped_exactly_when_the_tool_ran_under_the_cap() {
+        let done = run(&argv(&["/bin/sh", "-c", "ulimit -v"]), &env(), 1 << 40, 0).unwrap();
+        let limit = done.stdout.trim();
+        assert_eq!(done.capped, limit != "unlimited", "ulimit -v said {limit}");
+        let free = run(&argv(&["/bin/sh", "-c", "ulimit -v"]), &env(), 0, 0).unwrap();
+        assert!(!free.capped);
+    }
+
+    #[test]
+    fn a_tool_ended_by_a_signal_states_the_signal() {
+        let done = run(
+            &argv(&["/bin/sh", "-c", "kill -SEGV $$"]),
+            &env(),
+            1 << 40,
+            0,
+        )
+        .unwrap();
+        assert_eq!((done.code, done.signal), (None, Some(11)));
     }
 }

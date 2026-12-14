@@ -1,7 +1,13 @@
 //! The records and texts of the units the lowering writes for kernels as the front end asks for them (`tests/data/typed_calls.jsonl`):
 //! the stages of a split kernel, the block sums of a key, the units of an automatic dispatch group, the events of a stop rule, the
-//! entry names of a device unit and the matrix product of a dense contraction. The reference of each test is the property its name
+//! entry names of a device unit, the reverse of a kernel cut into stages and the matrix product of a dense contraction. The reference of each test is the property its name
 //! states, worked out from the kernel's own definition in `regen_typed_calls.py`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
 use aerie_lowering::lower::unit_meta::{
@@ -120,9 +126,12 @@ fn a_block_sum_sink_states_its_payload_as_its_keyed_record_and_a_sorted_scatter_
     // a scatter over a sorted index sums a scalar per segment: no keyed record and a sink of no payload
     let lowered = answer("by_segment_host");
     let meta = unit(&lowered, "by_segment");
-    assert!(meta.body.keyed.is_empty());
+    assert_eq!(
+        meta.body.keyed,
+        [] as [aerie_lowering::lower::unit_meta::Keyed; 0]
+    );
     let sink = meta.body.slots.iter().find(|s| s.name == "acc").unwrap();
-    assert!(sink.shape.is_empty());
+    assert_eq!(sink.shape, [] as [i64; 0]);
 }
 
 #[test]
@@ -432,5 +441,69 @@ fn a_plane_of_winner_lanes_is_stated_once_beside_the_plane_it_ranks_in_each_unit
         );
         let wanted = if lists { pair.clone() } else { vec![] };
         assert_eq!(ranked(&unit.meta), wanted, "{}", unit.meta.name);
+    }
+}
+
+/// Oracle: the kernel `whole_sum` of `regen_typed_calls.py` is cut at its whole-run sum into a lister and two stages, and its
+/// reverse is stated against the lister: every link of the reverse names a slot the lister holds, under the name the reverse's own
+/// slot has (or, for a cotangent and a gradient, that of the plane they belong to), and both targets build the same units.
+#[test]
+fn the_reverse_of_a_kernel_cut_at_a_whole_run_sum_is_stated_against_the_unit_that_lists_its_stages_on_both_targets(
+) {
+    let call = typed::calls()
+        .into_iter()
+        .find(|call| call.name == "whole_sum_reversed_host")
+        .expect("a line of the fixture");
+    let (device, host, merged) = lowered_for_both(&call);
+    assert_eq!(names(&device), names(&host));
+    assert_eq!(names(&merged), names(&host));
+    let primal = &merged.units[0].meta;
+    assert!(
+        !primal.stages.is_empty() && merged.units[0].texts.is_empty(),
+        "the first unit lists the stages of the primal: {:?}",
+        names(&merged)
+    );
+    let reverse = merged
+        .units
+        .iter()
+        .find(|u| {
+            u.meta
+                .derived
+                .as_ref()
+                .is_some_and(|d| d.role == DerivedRole::StepVjp)
+        })
+        .unwrap_or_else(|| panic!("no step reverse in {:?}", names(&merged)))
+        .meta
+        .clone();
+    let derived = reverse.derived.as_ref().unwrap();
+    assert_eq!(derived.of_unit, 0, "the primal is the lister");
+    let own = |at: usize| reverse.body.slots[at].name.as_str();
+    let primal_slot = |at: usize| primal.body.slots[at].name.as_str();
+    let linked: Vec<(&str, LinkForm, &str)> = derived
+        .links
+        .iter()
+        .map(|l| (own(l.slot), l.form, primal_slot(l.of_slot.unwrap())))
+        .collect();
+    for want in [
+        ("x", LinkForm::Value, "x"),
+        ("a", LinkForm::Value, "a"),
+        ("bar_total", LinkForm::AdjointIn, "total"),
+        ("bar_x", LinkForm::Grad, "x"),
+        ("bar_a", LinkForm::Grad, "a"),
+    ] {
+        assert!(linked.contains(&want), "{want:?} is not in {linked:?}");
+    }
+    assert!(derived
+        .links
+        .iter()
+        .all(|l| reverse.body.slots[l.slot].role != SlotRole::Nsamples));
+    for unit in merged.units.iter().filter(|u| !u.texts.is_empty()) {
+        let targets: Vec<Target> = unit.texts.iter().map(|t| t.target).collect();
+        assert_eq!(
+            targets,
+            [Target::Host, Target::Device],
+            "{}",
+            unit.meta.name
+        );
     }
 }

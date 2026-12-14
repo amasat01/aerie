@@ -13,6 +13,42 @@ static SCRATCH: AtomicU64 = AtomicU64::new(0);
 /// The file that marks a served folder as whole.
 const WHOLE: &str = ".whole";
 
+/// The digest of the files under `dir`: each file's path below `dir` and bytes, in path order. Reading a folder costs what its
+/// files weigh, so it is asked only for a header folder a request names by path.
+///
+/// # Errors
+/// Refuses a folder that cannot be read.
+pub(crate) fn folder_digest(dir: &Path) -> Done<String> {
+    let mut files = vec![];
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        let entries = fs::read_dir(&folder).map_err(|e| Refusal::io("cannot read", &folder, &e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut data = Vec::new();
+    for path in files {
+        let bytes = fs::read(&path).map_err(|e| Refusal::io("cannot read", &path, &e))?;
+        data.extend_from_slice(
+            path.strip_prefix(dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .as_bytes(),
+        );
+        data.push(0);
+        data.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        data.extend_from_slice(&bytes);
+    }
+    Ok(sha256::hex(&data))
+}
+
 /// One header tree: a name (the place `{include:<name>}` in an argv template stands for its folder) and its files as
 /// relative path and bytes.
 #[derive(Clone, Copy, Debug)]
@@ -47,7 +83,7 @@ impl HeaderTree {
     /// Refuses with a [`Refusal`](crate::refusal::Refusal) that names what is wrong with the request or the tool.
     pub fn serve(&self, root: &Path) -> Done<PathBuf> {
         let served = root.join("headers").join(self.digest());
-        if served.join(WHOLE).is_file() {
+        if served.join(WHOLE).is_file() && self.intact(&served) {
             return Ok(served);
         }
         let parent = root.join("headers");
@@ -64,11 +100,47 @@ impl HeaderTree {
         });
         let moved = written.and_then(|()| match fs::rename(&scratch, &served) {
             Ok(()) => Ok(()),
-            Err(_) if served.join(WHOLE).is_file() => Ok(()),
+            Err(_) if served.join(WHOLE).is_file() && self.intact(&served) => Ok(()),
+            Err(_) if served.exists() => Self::replace(&scratch, &served),
             Err(e) => Err(Refusal::io("cannot publish", &served, &e)),
         });
         let _ = fs::remove_dir_all(&scratch);
         moved.map(|()| served)
+    }
+
+    /// Whether the folder `dir` holds exactly the files and bytes of the tree: a served folder is read on every use, as a slot of the
+    /// store is, so a header edited, cut short or added after it was written is found and not compiled against.
+    fn intact(&self, dir: &Path) -> bool {
+        let mut seen = 0_usize;
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&folder) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path != dir.join(WHOLE) {
+                    seen += 1;
+                }
+            }
+        }
+        seen == self.files.len()
+            && self
+                .files
+                .iter()
+                .all(|(name, bytes)| fs::read(dir.join(name)).is_ok_and(|held| held == *bytes))
+    }
+
+    /// Puts the written copy `scratch` in the place of the damaged folder `served`: the damaged one is moved aside, then removed.
+    fn replace(scratch: &Path, served: &Path) -> Done<()> {
+        let aside = scratch.with_extension("damaged");
+        // another asker may have repaired it first: then the rename below finds a whole folder or fails by name
+        if fs::rename(served, &aside).is_ok() {
+            let _ = fs::remove_dir_all(&aside);
+        }
+        fs::rename(scratch, served).map_err(|e| Refusal::io("cannot publish", served, &e))
     }
 
     /// Writes every file of the tree under `dir`; a path that leaves the folder is refused.
@@ -175,5 +247,27 @@ mod tests {
             .unwrap_err()
             .message
             .contains("leaves its folder"));
+    }
+
+    /// Oracle: the embedded bytes are the truth; a served folder that was edited, cut short or given a file that is none of the
+    /// tree's is the tree again at the next use.
+    #[test]
+    fn a_served_folder_that_no_longer_holds_the_tree_is_served_again_whole() {
+        let r = root("damaged");
+        let folder = TREE.serve(&r).unwrap();
+        fs::write(folder.join("aether/a.h"), b"#define A 666\n").unwrap();
+        fs::write(folder.join("aether/stray.h"), b"#define S 1\n").unwrap();
+        assert_eq!(TREE.serve(&r).unwrap(), folder);
+        assert_eq!(
+            fs::read(folder.join("aether/a.h")).unwrap(),
+            b"#define A 1\n"
+        );
+        assert!(!folder.join("aether/stray.h").exists());
+        fs::write(folder.join("plugin/b.h"), b"").unwrap();
+        TREE.serve(&r).unwrap();
+        assert_eq!(
+            fs::read(folder.join("plugin/b.h")).unwrap(),
+            b"#define B 2\n"
+        );
     }
 }

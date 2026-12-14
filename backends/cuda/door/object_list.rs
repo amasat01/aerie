@@ -109,6 +109,6 @@ mod tests {
             "-gencode arch=compute_61,code=sm_61 -gencode arch=compute_90,code=sm_90 \
              -gencode arch=compute_90,code=compute_90"
         );
-        assert!(gencode(&[]).is_empty());
+        assert_eq!(gencode(&[]), [] as [std::string::String; 0]);
     }
 }

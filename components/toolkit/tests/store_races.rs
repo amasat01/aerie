@@ -36,10 +36,13 @@ fn child_builds_one_unit() {
     assert!(output_of(&answer).is_file());
 }
 
-/// A child process of this test binary that runs `child_builds_one_unit` against `dir`.
+/// A child process of this test binary that runs `child_builds_one_unit` against `dir`, under the variables the toolkit of
+/// `with_fake(dir, false)` has, so that both are the same key.
 fn child(dir: &Path) -> Command {
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args(["--exact", "child_builds_one_unit", "--test-threads=1"])
+        .env_clear()
+        .env("PATH", "/bin:/usr/bin")
         .env("TOOLKIT_CHILD_DIR", dir)
         .env("FAKE_CXX", dir.join("fakecc"))
         .process_group(0);
@@ -129,19 +132,15 @@ fn a_writer_killed_mid_compile_leaves_no_slot_and_the_next_build_completes() {
     assert_eq!(runs(&dir), 2);
 }
 
-/// Whether a file or folder whose name starts with `prefix` is anywhere under `dir`, outside the folder of kept probe answers
-/// (a build's slots are what the callers ask about).
+/// Whether a file or folder whose name starts with `prefix` is anywhere under `dir`.
 fn files_named(dir: &Path, prefix: &str) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    entries
-        .flatten()
-        .filter(|e| e.file_name() != "probes")
-        .any(|e| {
-            let found = e.file_name().to_string_lossy().starts_with(prefix);
-            found || (e.path().is_dir() && files_named(&e.path(), prefix))
-        })
+    entries.flatten().any(|e| {
+        let found = e.file_name().to_string_lossy().starts_with(prefix);
+        found || (e.path().is_dir() && files_named(&e.path(), prefix))
+    })
 }
 
 /// The largest number of fake compiler runs that overlapped, from the start and end lines the fake appends to `dir/log`.

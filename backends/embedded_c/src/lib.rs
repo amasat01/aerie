@@ -136,9 +136,6 @@ impl Backend for CBackend {
             .as_ref()
             .map_err(Clone::clone)
     }
-    fn state(&self, op: &str, root: &std::path::Path) -> Result<String, toolkit::Refusal> {
-        unit_build::state(&CBackend.toolkit()?.state(op, root)?, op, root)
-    }
     fn render(&self) -> Renderer {
         aether_writers::c_render
     }
@@ -161,5 +158,33 @@ mod tests {
     fn the_format_word_of_the_library_is_the_manifest_word() {
         assert_eq!(CBackend.format(), "c");
         assert!(include_str!("../aerie.json").contains("\"format\": \"c\""));
+    }
+
+    /// The variables this library's tools are given, in the order of the key.
+    const PASSED: [&str; 16] = [
+        "PATH",
+        "DEVELOPER_DIR",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "LIBRARY_PATH",
+        "COMPILER_PATH",
+        "GCC_EXEC_PREFIX",
+        "CCC_OVERRIDE_OPTIONS",
+        "CCC_ADD_ARGS",
+        "SOURCE_DATE_EPOCH",
+        "NVCC_PREPEND_FLAGS",
+        "NVCC_APPEND_FLAGS",
+    ];
+
+    /// Oracle: the list above, written out; the table states exactly it.
+    #[test]
+    fn the_shipped_table_states_the_variables_its_tools_are_given() {
+        let table = toolkit::wire::parse("the shipped table", TOOL_TABLE).unwrap();
+        let stated = toolkit::wire::texts(&table, "passed_variables", "the shipped table").unwrap();
+        assert_eq!(stated, PASSED);
     }
 }

@@ -7,9 +7,15 @@
 //! compiler) and the raptor sibling (`RAPTOR`, default the sibling folder), which holds the cpu wing's facts header and the door's
 //! row header for a host-only door.
 //!
-//! `AERIE_SANITIZE=thread` builds the door's objects with ThreadSanitizer (`-fsanitize=thread`, with debug info so that a report
-//! names file and line): the race gate of hawk loads the library into a ThreadSanitizer interpreter. The Rust code of the library
+//! `AERIE_SANITIZE=thread` builds the door's objects with `ThreadSanitizer` (`-fsanitize=thread`, with debug info so that a report
+//! names file and line): the race gate of hawk loads the library into a `ThreadSanitizer` interpreter. The Rust code of the library
 //! stays uninstrumented. Any other value is refused.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a build script stops the build by panicking, and the message is what cargo prints"
+)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,7 +25,7 @@ fn input(name: &str, holds: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: it names {holds}"))
 }
 
-/// The compiler flags `AERIE_SANITIZE` asks for: none when it is unset, the ThreadSanitizer flags for `thread`.
+/// The compiler flags `AERIE_SANITIZE` asks for: none when it is unset, the `ThreadSanitizer` flags for `thread`.
 fn sanitizer_flags() -> Vec<String> {
     println!("cargo:rerun-if-env-changed=AERIE_SANITIZE");
     match std::env::var("AERIE_SANITIZE").as_deref() {
@@ -66,7 +72,7 @@ fn dependencies(depfile: &Path) -> Vec<String> {
             // a backslash before a space belongs to the name
             '\\' if characters.peek() == Some(&' ') => name.push(characters.next().unwrap_or(' ')),
             c if c.is_whitespace() => {
-                names.extend((!name.is_empty()).then(|| std::mem::take(&mut name)))
+                names.extend((!name.is_empty()).then(|| std::mem::take(&mut name)));
             }
             c => name.push(c),
         }

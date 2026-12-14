@@ -2272,8 +2272,8 @@ def run(done, raises, not_run, backends):
     """
     cpu = backends["cpu"]
     # ---- the context: opening, refusals of the library, information ----
-    e = raises(ValueError, lambda: o.Door(0), "Door: a handle that is no opened backend")
-    assert "not an opened backend" in str(e), str(e)
+    e = raises(TypeError, lambda: o.Door(0), "Door: a handle that is no opened backend")
+    assert "expected a backend" in str(e), str(e)
     if "cuda" in backends:
         # the cuda library carries the door only when built with a CUDA toolkit (a Mac has none)
         try:

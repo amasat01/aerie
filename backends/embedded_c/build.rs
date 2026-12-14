@@ -1,6 +1,12 @@
 //! The library's identity, abi number and target id, fixed at build time: a C unit includes nothing of ours, so no header tree is
 //! embedded. The target id is the canonical spelling of the `request` of the manifest source, so the word the library checks a
 //! caller's target against is the one its manifest states.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a build script stops the build by panicking, and the message is what cargo prints"
+)]
+
 include!("../../components/lowering/build_support.rs");
 
 fn main() {

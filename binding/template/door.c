@@ -144,9 +144,24 @@ typedef struct {
 #undef X
 } DoorFunctions;
 
+/* An opened backend library, what backend_open answers: the one owner of the library record, so a
+ * caller can neither forge one from an integer nor use one after backend_close. */
+typedef struct {
+    PyObject_HEAD ob_backend* lib; /* NULL once closed */
+    /* Doors made from it whose context is not freed: the library is not unloaded under them. */
+    Py_ssize_t live_doors;
+    /* Calls of the library running with the interpreter lock released (aerie_backend_enter), the
+     * gate of its closing as the recipes are of a context's: COUNT_CLOSED once closed, so a call
+     * and a close are each one compare-exchange and of the two one is refused. */
+    _Atomic Py_ssize_t calls;
+} Backend;
+
+static PyTypeObject* backend_type = NULL;
+
 typedef struct {
     PyObject_HEAD DoorFunctions fn;
-    eg_ctx* ctx; /* NULL once the context is freed */
+    Backend* backend; /* strong reference: the library the functions of `fn` live in */
+    eg_ctx* ctx;      /* NULL once the context is freed */
     /* Held by the foreign-function handler from adopting a stream to putting the door's own back:
      * the stream scope and a plan's bindings belong to the context, so two calls must not
      * interleave on it. */
@@ -206,6 +221,10 @@ typedef struct {
     _Atomic(void*) ptr;
     Kind kind;
     _Atomic Py_ssize_t recipes; /* launch recipes that run this plan; it is not freed under them */
+    /* Set once a launch recipe was made for this plan: its calls bind the slots to a framework's
+     * buffers, which are gone when each call returns and which the door cannot unbind, so the plan
+     * is not launched, cleared or run from Python afterwards. */
+    _Atomic int framework_bound;
     _Atomic(struct HostNode*) node; /* a host node handle: the node's callables */
     struct HostNode** owned;        /* the host nodes whose callables this handle answers for */
     Py_ssize_t n_owned;
@@ -323,6 +342,17 @@ static int door_ready(Door* d)
     return 0;
 }
 
+/* Frees the context of the door, once: the library stays open until its last context is freed. */
+static void door_free_context(Door* d)
+{
+    if (!d->ctx)
+        return;
+    eg_ctx* ctx = d->ctx;
+    d->ctx      = NULL;
+    (void)WITHOUT_GIL(d->fn.eg_ctx_free(ctx));
+    d->backend->live_doors--;
+}
+
 /* ---- handles ------------------------------------------------------------------------------- */
 
 /* Remembers a host node an open recording has called (once per call; handle_owns ignores repeats).
@@ -385,6 +415,21 @@ static int handle_ptr_or_none(Door* d, PyObject* o, Kind kind, void** ptr)
         return 0;
     }
     return handle_ptr(d, o, kind, ptr);
+}
+
+/* As handle_ptr for a plan about to read or write the planes bound to it: refused by name when the
+ * plan served a launch recipe, whose calls leave the framework's freed buffers bound. */
+static int plan_ptr_in_use(Door* d, PyObject* o, void** ptr)
+{
+    if (handle_ptr(d, o, KIND_PLAN, ptr) < 0)
+        return -1;
+    if (atomic_load(&((Handle*)o)->framework_bound)) {
+        PyErr_SetString(PyExc_ValueError,
+            "the plan served a launch recipe: its slots stay bound to buffers the framework took "
+            "back, so it is not launched, cleared or run from here; free it");
+        return -1;
+    }
+    return 0;
 }
 
 /* Calls the door's free of the kind (every free is NULL-safe and answers OK). */
@@ -565,7 +610,9 @@ static int seq_handles(Door* d, PyObject* seq, Kind kind, void*** out, Py_ssize_
         return -1;
     }
     for (Py_ssize_t i = 0; i < *n; i++) {
-        if (handle_ptr(d, PyTuple_GetItem(t, i), kind, &v[i]) < 0) {
+        PyObject* item = PyTuple_GetItem(t, i);
+        if ((kind == KIND_PLAN ? plan_ptr_in_use(d, item, &v[i]) : handle_ptr(d, item, kind, &v[i]))
+            < 0) {
             Py_DECREF(t);
             PyMem_Free(v);
             return -1;
@@ -672,15 +719,13 @@ fail:
 
 /* ---- context ------------------------------------------------------------------------------- */
 
-/* The opened library behind `handle` (what backend_open answered), or NULL with the refusal raised
- * when the handle is 0 or the library states no runtime. */
-static ob_backend* runtime_library(unsigned long long handle)
+/* The opened library of `backend` (what backend_open answered), or NULL with the refusal raised
+ * when it is no backend, is closed, or the library states no runtime. */
+static ob_backend* runtime_library(PyObject* backend)
 {
-    if (handle == 0) {
-        PyErr_SetString(PyExc_ValueError, "Door: the backend handle is 0, not an opened backend");
+    ob_backend* lib;
+    if (aerie_backend_lib(backend, &lib) < 0)
         return NULL;
-    }
-    ob_backend* lib = (ob_backend*)(uintptr_t)handle;
     /* The first function tells a library without a runtime (nothing exported) from a broken one. */
     if (!ob_runtime_symbol(lib, "eg_ctx_new")) {
         PyErr_SetString(door_errors[EG_NOT_WRITTEN - 1],
@@ -693,16 +738,16 @@ static ob_backend* runtime_library(unsigned long long handle)
 static PyObject* Door_new(PyTypeObject* type, PyObject* args, PyObject* kw)
 {
     static char* names[] = { "backend", "device", NULL };
-    unsigned long long handle;
-    PyObject* device = Py_None;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "K|O", names, &handle, &device))
+    PyObject *backend, *device = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "O|O", names, &backend, &device))
         return NULL;
-    ob_backend* lib = runtime_library(handle);
+    ob_backend* lib = runtime_library(backend);
     if (!lib)
         return NULL;
     Door* d = (Door*)PyType_GenericAlloc(type, 0);
     if (!d)
         return NULL;
+    d->backend = (Backend*)Py_NewRef(backend);
     /* before any refusal: Door_dealloc destroys it */
     pthread_mutex_init(&d->launch_lock, NULL);
     pthread_mutex_init(&d->kept_lock, NULL);
@@ -728,6 +773,7 @@ static PyObject* Door_new(PyTypeObject* type, PyObject* args, PyObject* kw)
         PyErr_SetString(door_errors[EG_FAULT - 1], "the door made no context (out of memory)");
         goto fail;
     }
+    d->backend->live_doors++;
     if (st != EG_OK) {
         door_raise(d, st);
         goto fail;
@@ -745,8 +791,8 @@ static void Door_dealloc(PyObject* o)
 {
     PyTypeObject* t = Py_TYPE(o);
     Door* d         = (Door*)o;
-    if (d->ctx)
-        (void)WITHOUT_GIL(d->fn.eg_ctx_free(d->ctx));
+    door_free_context(d);
+    Py_XDECREF((PyObject*)d->backend);
     pthread_mutex_destroy(&d->launch_lock);
     pthread_mutex_destroy(&d->kept_lock);
     free(d->recorded);
@@ -766,12 +812,9 @@ static PyObject* m_ctx_free(PyObject* self, PyObject* args)
         PyErr_SetString(PyExc_ValueError, "the context serves launch recipes; free them first");
         return NULL;
     }
-    if (d->ctx) {
-        /* with a DLPack export outstanding the door only closes the context; the pointer is not
-         * used again either way */
-        (void)WITHOUT_GIL(d->fn.eg_ctx_free(d->ctx));
-        d->ctx = NULL;
-    }
+    /* with a DLPack export outstanding the door only closes the context; the pointer is not used
+     * again either way */
+    door_free_context(d);
     Py_RETURN_NONE;
 }
 
@@ -1151,8 +1194,7 @@ static PyObject* m_clear(PyObject* self, PyObject* args)
     void* plan;
     void* slots;
     Py_ssize_t n;
-    if (handle_ptr(d, oplan, KIND_PLAN, &plan) < 0
-        || seq_ints(oslots, sizeof(int32_t), &slots, &n) < 0)
+    if (plan_ptr_in_use(d, oplan, &plan) < 0 || seq_ints(oslots, sizeof(int32_t), &slots, &n) < 0)
         return NULL;
     int bad = door_check(d, WITHOUT_GIL(d->fn.eg_clear(d->ctx, plan, (int32_t)n, slots))) < 0;
     PyMem_Free(slots);
@@ -1187,7 +1229,7 @@ static PyObject* m_launch(PyObject* self, PyObject* args)
     void* plan;
     uint64_t tiles = 0;
     if (!PyArg_ParseTuple(args, "O", &oplan) || !door_ready(d)
-        || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
+        || plan_ptr_in_use(d, oplan, &plan) < 0)
         return NULL;
     if (door_check(d, WITHOUT_GIL(d->fn.eg_launch(d->ctx, plan, &tiles))) < 0)
         return NULL;
@@ -1204,7 +1246,7 @@ static PyObject* m_launch_block(PyObject* self, PyObject* args)
     unsigned long block;
     uint64_t tiles = 0;
     if (!PyArg_ParseTuple(args, "Ok", &oplan, &block) || !door_ready(d)
-        || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
+        || plan_ptr_in_use(d, oplan, &plan) < 0)
         return NULL;
     if (block > UINT32_MAX) {
         PyErr_SetString(PyExc_OverflowError, "block does not fit 32 bits");
@@ -2865,13 +2907,16 @@ static PyObject* host_view_list(
     return list;
 }
 
-/* Calls `callable` with `lists` (each a list of n borrowed tensors, or NULL entries) as views,
- * under the interpreter lock; the views are invalidated afterwards. Zero when it returned; else 1,
- * with the exception it raised kept on the node's Door for the FAULT the door answers. */
-static int32_t host_call_python(HostNode* node, PyObject* callable, int32_t n,
+/* Calls the node's callable (`vjp` selects the reverse's, else the forward's) with `lists` (each a
+ * list of n borrowed tensors, or NULL entries) as views, under the interpreter lock; the views are
+ * invalidated afterwards. Zero when it returned; else 1, with the exception it raised kept on the
+ * node's Door for the FAULT the door answers. The callable is read only once the lock is held: the
+ * garbage collector clears it under the lock, on another thread, when the node's cycle is freed. */
+static int32_t host_call_python(HostNode* node, int vjp, int32_t n,
     struct DLManagedTensorVersioned* const* const* lists, int n_lists)
 {
     PyGILState_STATE gil = PyGILState_Ensure();
+    PyObject* callable   = vjp ? node->vjp : node->fn;
     if (!callable) {
         PyErr_Format(PyExc_RuntimeError,
             "host node '%U': its callables were released by the garbage collector with the cycle "
@@ -2911,7 +2956,7 @@ static int32_t host_fn_trampoline(
     void* user, int32_t n, struct DLManagedTensorVersioned* const* planes)
 {
     HostNode* node = user;
-    return host_call_python(node, node->fn, n, &planes, 1);
+    return host_call_python(node, 0, n, &planes, 1);
 }
 
 static int32_t host_vjp_trampoline(void* user, int32_t n,
@@ -2921,7 +2966,7 @@ static int32_t host_vjp_trampoline(void* user, int32_t n,
 {
     HostNode* node                                         = user;
     struct DLManagedTensorVersioned* const* const lists[3] = { primals, adjoints_in, adjoints_out };
-    return host_call_python(node, node->vjp, n, lists, 3);
+    return host_call_python(node, 1, n, lists, 3);
 }
 
 /* Drops the node's references to its callables, once, when the door drops its last reference to
@@ -3802,6 +3847,7 @@ static Recipe* recipe_new(Door* d, Handle* plan, int32_t n_args, int32_t n_rets,
         recipe_release_memory(r);
         return NULL;
     }
+    atomic_store(&plan->framework_bound, 1);
     Py_INCREF((PyObject*)d);
     Py_INCREF((PyObject*)plan);
     return r;
@@ -4160,6 +4206,11 @@ static PyType_Slot door_slots[] = { { Py_tp_new, (void*)Door_new },
     { Py_tp_dealloc, (void*)Door_dealloc }, { Py_tp_methods, door_methods }, { 0, 0 } };
 static PyType_Spec door_spec
     = { "_aerie.Door", sizeof(Door), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE, door_slots };
+static void Backend_dealloc(PyObject* o);
+static PyType_Slot backend_slots[] = { { Py_tp_dealloc, (void*)Backend_dealloc }, { 0, 0 } };
+static PyType_Spec backend_spec    = { "_aerie.Backend", sizeof(Backend), 0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    backend_slots };
 static PyType_Slot handle_slots[]
     = { { Py_tp_dealloc, (void*)Handle_dealloc }, { Py_tp_traverse, (void*)Handle_traverse },
           { Py_tp_clear, (void*)Handle_clear }, { Py_tp_getset, handle_getset }, { 0, 0 } };
@@ -4173,14 +4224,11 @@ static PyType_Spec handle_spec = { "_aerie.Handle", sizeof(Handle), 0,
 static PyTypeObject* door_type = NULL;
 
 /* Fills `*info` with what the library states about itself through eg_library_info, which needs no
- * context; -1 with a refusal raised when the handle is not a library with a runtime or the library
- * lacks the call. */
+ * context; -1 with a refusal raised when `library` is not an open backend with a runtime or the
+ * library lacks the call. */
 static int library_facts(PyObject* library, struct eg_library_info* info)
 {
-    unsigned long long handle = PyLong_AsUnsignedLongLong(library);
-    if (handle == (unsigned long long)-1 && PyErr_Occurred())
-        return -1;
-    ob_backend* lib = runtime_library(handle);
+    ob_backend* lib = runtime_library(library);
     if (!lib)
         return -1;
     /* the one call that is made without a Door, so only its own slot is resolved */
@@ -4214,11 +4262,12 @@ static PyObject* m_library_info(PyObject* self, PyObject* args)
         "abi_minor", info.abi_minor, "device_type", info.device_type);
 }
 
-/* The doors made so far, {(library handle, device ordinal or None): Door}, in the order made. A
- * door is kept for as long as the module lives, which is as long as the library it was made from
- * stays open: a caller that closes a library has no further use for its doors. doors_lock guards
- * the table, and every access to it is made with the lock held, so the borrowed references the
- * lookups return stay valid while it is. The keys are tuples of integers and None, whose hash and
+/* The doors made so far, {(Backend, device ordinal or None): Door}, in the order made. A door is
+ * kept until its library is closed, which frees the contexts of its doors (aerie_backend_take).
+ * The key holds the Backend object itself, compared by identity, so a library opened after another
+ * was closed is never taken for it, whatever address its record has. doors_lock guards the table,
+ * and every access to it is made with the lock held, so the borrowed references the lookups return
+ * stay valid while it is. The keys are tuples of a Backend and an integer or None, whose hash and
  * comparison run no Python code, so holding the lock never waits on the interpreter. */
 static PyObject* doors_by_place   = NULL;
 static pthread_mutex_t doors_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4428,6 +4477,128 @@ static PyObject* m_doors_made(PyObject* self, PyObject* args)
     return result;
 }
 
+/* ---- backend handles ----------------------------------------------------------------------- */
+
+/* Dropping an open Backend leaves its library mapped, as dropping the integer it once was did: the
+ * library is unloaded by backend_close only. */
+static void Backend_dealloc(PyObject* o)
+{
+    PyTypeObject* t = Py_TYPE(o);
+    ((freefunc)PyType_GetSlot(t, Py_tp_free))(o);
+    Py_DECREF((PyObject*)t);
+}
+
+PyObject* aerie_backend_new(ob_backend* lib)
+{
+    Backend* b = (Backend*)PyType_GenericAlloc(backend_type, 0);
+    if (b)
+        b->lib = lib;
+    return (PyObject*)b;
+}
+
+int aerie_backend_lib(PyObject* o, ob_backend** lib)
+{
+    if (!PyObject_TypeCheck(o, backend_type)) {
+        PyObject* name = PyType_GetName(Py_TYPE(o));
+        if (name)
+            PyErr_Format(
+                PyExc_TypeError, "expected a backend that backend_open answered, not %U", name);
+        Py_XDECREF(name);
+        return -1;
+    }
+    *lib = ((Backend*)o)->lib;
+    if (!*lib) {
+        PyErr_SetString(PyExc_ValueError, "the backend is closed");
+        return -1;
+    }
+    return 0;
+}
+
+int aerie_backend_enter(PyObject* o, ob_backend** lib)
+{
+    if (aerie_backend_lib(o, lib) < 0)
+        return -1;
+    _Atomic Py_ssize_t* calls = &((Backend*)o)->calls;
+    Py_ssize_t seen           = atomic_load(calls);
+    while (seen != COUNT_CLOSED) {
+        if (atomic_compare_exchange_weak(calls, &seen, seen + 1))
+            return 0;
+    }
+    PyErr_SetString(PyExc_ValueError, "the backend is closed");
+    return -1;
+}
+
+void aerie_backend_leave(PyObject* o)
+{
+    atomic_fetch_sub(&((Backend*)o)->calls, 1);
+}
+
+/* Takes out of the table of doors the doors made from `b`, with their keys, as a list of Doors;
+ * NULL with the refusal raised when one serves launch recipes or a door made outside the table
+ * (Door(backend)) still holds a context, either of which keeps the library from being unloaded.
+ * Nothing is taken out when it refuses. */
+static PyObject* backend_take_doors(Backend* b)
+{
+    PyObject* mine = PyList_New(0);
+    PyObject* keys = PyList_New(0);
+    PyObject *key, *door;
+    Py_ssize_t at = 0, with_context = 0;
+    int refused = 0;
+    doors_acquire();
+    while (mine && keys && doors_by_place && PyDict_Next(doors_by_place, &at, &key, &door)) {
+        if (PyTuple_GetItem(key, 0) != (PyObject*)b)
+            continue;
+        refused |= atomic_load(&((Door*)door)->recipes) > 0;
+        with_context += ((Door*)door)->ctx != NULL;
+        if (PyList_Append(mine, door) < 0 || PyList_Append(keys, key) < 0)
+            Py_CLEAR(mine);
+    }
+    if (mine && keys && !refused && with_context == b->live_doors) {
+        for (Py_ssize_t i = 0; i < PyList_Size(keys); i++)
+            if (PyDict_DelItem(doors_by_place, PyList_GetItem(keys, i)) < 0)
+                Py_CLEAR(mine);
+    } else if (mine && keys) {
+        if (refused)
+            PyErr_SetString(
+                PyExc_ValueError, "the backend's context serves launch recipes; free them first");
+        else
+            PyErr_Format(PyExc_ValueError,
+                "the backend still has %zd open contexts made outside door_at; free them first",
+                b->live_doors - with_context);
+        Py_CLEAR(mine);
+    }
+    pthread_mutex_unlock(&doors_lock);
+    Py_XDECREF(keys);
+    return mine;
+}
+
+/* The library of an open backend, for backend_close: frees the contexts of its doors, which the
+ * unloaded library could not free, and marks the backend closed. -1 with the refusal raised when
+ * it is no backend, is closed already, or a context of it is in use. */
+int aerie_backend_take(PyObject* o, ob_backend** lib)
+{
+    if (aerie_backend_lib(o, lib) < 0)
+        return -1;
+    Backend* b = (Backend*)o;
+    if (!count_close(&b->calls)) {
+        PyErr_SetString(PyExc_ValueError, "the backend is in use by a call; wait for it to return");
+        return -1;
+    }
+    PyObject* doors = backend_take_doors(b);
+    if (!doors) {
+        atomic_store(&b->calls, 0); /* refused: the backend stays open */
+        return -1;
+    }
+    for (Py_ssize_t i = 0; i < PyList_Size(doors); i++) {
+        Door* d = (Door*)PyList_GetItem(doors, i);
+        (void)count_close(&d->recipes);
+        door_free_context(d);
+    }
+    Py_DECREF(doors);
+    ((Backend*)o)->lib = NULL;
+    return 0;
+}
+
 static PyMethodDef module_functions[] = { { "launch_target", m_launch_target, METH_NOARGS, NULL },
     { "launch_platform", m_launch_platform, METH_VARARGS, NULL },
     { "library_info", m_library_info, METH_VARARGS, NULL },
@@ -4572,14 +4743,17 @@ int aerie_add_door(PyObject* module)
         return -1;
     }
     host_view_type = (PyTypeObject*)PyType_FromSpec(&host_view_spec);
-    if (!host_view_type)
+    backend_type   = (PyTypeObject*)PyType_FromSpec(&backend_spec);
+    if (!host_view_type || !backend_type)
         return -1;
     door_type   = (PyTypeObject*)door;
     handle_type = (PyTypeObject*)handle;
     Py_INCREF(door);
     Py_INCREF(handle);
+    Py_INCREF((PyObject*)backend_type);
     if (PyModule_AddObject(module, "Door", door) < 0
-        || PyModule_AddObject(module, "Handle", handle) < 0)
+        || PyModule_AddObject(module, "Handle", handle) < 0
+        || PyModule_AddObject(module, "Backend", (PyObject*)backend_type) < 0)
         return -1;
 #define X(name)                                                                                    \
     if (PyModule_AddIntConstant(module, #name, (long)(name)) < 0)                                  \

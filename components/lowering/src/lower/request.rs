@@ -471,7 +471,10 @@ impl UnitSet {
             })?,
             None => vec![units.len()],
         };
-        if answers.iter().sum::<usize>() != units.len() {
+        let counted = answers
+            .iter()
+            .try_fold(0usize, |sum, n| sum.checked_add(*n));
+        if counted != Some(units.len()) {
             return Err(wrong(
                 "answers",
                 "the counts do not sum to the number of units",
@@ -643,11 +646,38 @@ fn facts_read(json: &Json) -> Result<Vec<(Target, String)>, Refusal> {
     let Json::Obj(items) = json else {
         return Err(wrong("facts", "not an object"));
     };
-    items
+    let answers: Vec<(Target, String)> = items
         .iter()
         .map(|(name, answer)| Ok((target_of(name, "facts")?, text_of(answer, "facts")?)))
-        .collect()
+        .collect::<Result<_, Refusal>>()?;
+    let targets = answers.iter().map(|(target, _)| *target).collect();
+    distinct("facts", targets)?;
+    Ok(answers)
 }
+
+/// Refuses a list that names one target twice: a build lowers each target once, and a second entry would be lowered, merged and
+/// built as a second copy.
+fn distinct(key: &str, targets: Vec<Target>) -> Result<Vec<Target>, Refusal> {
+    match targets
+        .iter()
+        .enumerate()
+        .find(|&(at, target)| targets[..at].contains(target))
+    {
+        Some((_, twice)) => Err(bad(format!(
+            "request key {key}: the target {} is named twice",
+            target_word(*twice)
+        ))),
+        None => Ok(targets),
+    }
+}
+/// The name of a kernel, which states its units: an empty one names none.
+fn kernel_name(json: &Json) -> Result<String, Refusal> {
+    match text_of(json, "name")? {
+        name if name.is_empty() => Err(bad("request key name: a kernel without a name")),
+        name => Ok(name),
+    }
+}
+
 /// A list of values, each read by `one`.
 pub(super) fn list_of<T>(
     json: &Json,
@@ -883,7 +913,18 @@ pub(super) fn read_part(keys: &mut Keys, into: &mut KernelRequest) -> Result<(),
         into.group = int_of(g, "group")?;
     }
     if let Some(p) = keys.opt("planes") {
-        into.planes = list_of(p, "planes", |n| text_of(n, "planes"))?;
+        let planes = list_of(p, "planes", |n| text_of(n, "planes"))?;
+        if let Some((at, plane)) = planes
+            .iter()
+            .enumerate()
+            .find(|&(at, plane)| planes[..at].contains(plane))
+        {
+            return Err(bad(format!(
+                "request key planes: the plane {plane} is stated twice (positions {} and {at})",
+                planes.iter().position(|p| p == plane).unwrap_or(0)
+            )));
+        }
+        into.planes = planes;
     }
     if let Some(s) = keys.opt("settings") {
         into.settings = Settings::read(s)?;
@@ -1224,16 +1265,19 @@ impl KernelRequest {
             return Err(unknown(format!("request version {version}")));
         }
         let mut request = KernelRequest {
-            name: text_of(keys.req("name")?, "name")?,
+            name: kernel_name(keys.req("name")?)?,
             scalar: member_of(&SCALARS, keys.req("scalar")?, "scalar")?,
-            targets: list_of(keys.req("targets")?, "targets", |t| {
-                target_member(t, "targets").map_err(|_| {
-                    bad(format!(
-                        "a target this library does not serve: {}",
-                        t.str().unwrap_or("not a name")
-                    ))
-                })
-            })?,
+            targets: distinct(
+                "targets",
+                list_of(keys.req("targets")?, "targets", |t| {
+                    target_member(t, "targets").map_err(|_| {
+                        bad(format!(
+                            "a target this library does not serve: {}",
+                            t.str().unwrap_or("not a name")
+                        ))
+                    })
+                })?,
+            )?,
             kind: RequestKind::read(keys.req("kind")?)?,
             body: Body::read(keys.req("body")?)?,
             one_step: None,
@@ -1261,7 +1305,10 @@ impl KernelRequest {
                 None => true,
             },
             companions: match keys.opt("companions") {
-                Some(list) => list_of(list, "companions", |t| target_member(t, "companions"))?,
+                Some(list) => distinct(
+                    "companions",
+                    list_of(list, "companions", |t| target_member(t, "companions"))?,
+                )?,
                 None => vec![],
             },
             peer: keys.opt("peer").map(peer_read).transpose()?,

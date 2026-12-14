@@ -1,4 +1,10 @@
 //! The library's identity and abi number, and the header trees it embeds, fixed at build time.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a build script stops the build by panicking, and the message is what cargo prints"
+)]
+
 include!("../../components/lowering/build_support.rs");
 
 fn main() {

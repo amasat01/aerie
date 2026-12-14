@@ -1,4 +1,10 @@
 //! The facts answer: the profile and instruction-set rules, the refusals by name, and the schema check of the data files.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use aerie_cpu_lib::host_state::{Probe, Stated};
 use aerie_cuda_lib::card::{device_build_of, DeviceCard};
 use aerie_cuda_lib::device_facts::device_fusion;
@@ -61,7 +67,7 @@ fn host_answer(
     Ok(without_commands(text))
 }
 
-/// The answer without its build commands, which are tested in host_build.rs: the machine record is what these tests read.
+/// The answer without its build commands, which are tested in `host_build.rs`: the machine record is what these tests read.
 fn without_commands(text: String) -> String {
     match text.find(r#","host_build":"#) {
         Some(at) => format!("{}}}", &text[..at]),
@@ -69,17 +75,30 @@ fn without_commands(text: String) -> String {
     }
 }
 
+/// A stated machine of a compiler that is not GCC, and nothing else.
+fn clang_stated() -> Stated {
+    Stated {
+        gcc: Some(false),
+        ..Stated::default()
+    }
+}
+
 /// A stated machine whose headers are in roots, which a host question must state.
 fn roots() -> Stated {
     Stated {
         headers: Some("roots".into()),
+        gcc: Some(false),
         ..Stated::default()
     }
 }
 
 /// The answer for the host target, or the refusal.
-fn host(isa: &str, line: &str) -> Result<String, String> {
-    host_answer(&shipped(), &identity(line), &machine(isa), &roots())
+fn host(isa: &str, line: &str, gcc: bool) -> Result<String, String> {
+    let stated = Stated {
+        gcc: Some(gcc),
+        ..roots()
+    };
+    host_answer(&shipped(), &identity(line), &machine(isa), &stated)
 }
 
 #[test]
@@ -88,21 +107,24 @@ fn arm_answers_follow_the_compiler() {
     let clang = format!(
         r#"{{"isa":"Arm64","vector_isa":"neon","exact_libm":true,"routed_pow":false,{weights}}}"#
     );
-    assert_eq!(host("arm64", "Apple clang version 21.0.0"), Ok(clang));
+    assert_eq!(
+        host("arm64", "Apple clang version 21.0.0", false),
+        Ok(clang)
+    );
     let gcc = format!(
         r#"{{"isa":"Arm64","vector_isa":"neon","exact_libm":true,"routed_pow":true,{weights}}}"#
     );
-    assert_eq!(host("arm64", "g++ (Ubuntu 11.4.0) 11.4.0"), Ok(gcc));
+    assert_eq!(host("arm64", "g++ (Ubuntu 11.4.0) 11.4.0", true), Ok(gcc));
 }
 
 #[test]
 fn x86_answers_follow_the_compiler() {
-    let gcc = host("x86_64", "g++ (Ubuntu 11.4.0) 11.4.0").unwrap();
+    let gcc = host("x86_64", "g++ (Ubuntu 11.4.0) 11.4.0", true).unwrap();
     assert!(
         gcc.contains(r#""isa":"X86_64","vector_isa":"avx2","exact_libm":false,"routed_pow":false"#),
         "{gcc}"
     );
-    let clang = host("x86_64", "Ubuntu clang version 14.0.0").unwrap();
+    let clang = host("x86_64", "Ubuntu clang version 14.0.0", false).unwrap();
     assert!(
         clang
             .contains(r#""isa":"X86_64","vector_isa":"avx2","exact_libm":true,"routed_pow":false"#),
@@ -159,7 +181,14 @@ fn caches_are_the_probes() {
 
 #[test]
 fn a_device_has_no_instruction_set() {
-    let text = answer(&shipped(), "cuda", &nvcc("12.6"), &machine("arm64"), "{}").unwrap();
+    let text = answer(
+        &shipped(),
+        "cuda",
+        &nvcc("12.6"),
+        &machine("arm64"),
+        r#"{"device_release":"12.6"}"#,
+    )
+    .unwrap();
     assert!(
         text.starts_with(r#"{"exact_libm":true,"routed_pow":false,"select_weight""#),
         "{text}"
@@ -170,7 +199,7 @@ fn a_device_has_no_instruction_set() {
 fn refusals_name_their_cause() {
     let refused = |why: Result<String, String>| why.unwrap_err();
     assert_eq!(
-        refused(host("riscv64", "gcc")),
+        refused(host("riscv64", "gcc", true)),
         "no card for the instruction set riscv64"
     );
     let other = answer(
@@ -187,7 +216,7 @@ fn refusals_name_their_cause() {
         &machine("arm64"),
         &Stated::default(),
     ));
-    assert!(bad.starts_with("the compiler identity is not"), "{bad}");
+    assert!(bad.contains("the compiler family is not stated"), "{bad}");
 }
 
 /// A copy of the data files in a folder of its own, with `file` replaced by `text`.
@@ -213,7 +242,7 @@ fn edited(file: &str, from: &str, to: &str) -> String {
 fn a_card_that_breaks_its_schema_is_refused_by_name() {
     let probe = machine("arm64");
     let ask =
-        |dir: &Path| host_answer(dir, &identity("clang"), &probe, &Stated::default()).unwrap_err();
+        |dir: &Path| host_answer(dir, &identity("clang"), &probe, &clang_stated()).unwrap_err();
     let extra = changed(
         "extra",
         "cpu.json",
@@ -261,7 +290,7 @@ fn a_stated_machine_replaces_the_probed_one() {
     let x86 = stated(
         "host",
         "g++ 11",
-        r#"{"headers":"roots","isa":"x86_64","vector_isa":"avx2"}"#,
+        r#"{"headers":"roots","gcc":true,"isa":"x86_64","vector_isa":"avx2"}"#,
     )
     .unwrap();
     assert!(
@@ -271,27 +300,36 @@ fn a_stated_machine_replaces_the_probed_one() {
     let portable = stated(
         "host",
         "g++ 11",
-        r#"{"headers":"served","isa":"x86_64","vector_isa":"avx2","host_profile":"portable"}"#,
+        r#"{"headers":"served","gcc":true,"isa":"x86_64","vector_isa":"avx2","host_profile":"portable"}"#,
     )
     .unwrap();
     assert!(
         portable.contains(r#""isa":"X86_64","vector_isa":"avx2","exact_libm":true"#),
         "{portable}"
     );
-    let caches =
-        r#"{"headers":"roots","l1d_bytes":32768,"l2_bytes":1048576,"cache_source":"stated"}"#;
+    let caches = r#"{"headers":"roots","gcc":false,"l1d_bytes":32768,"l2_bytes":1048576,"cache_source":"stated"}"#;
     let text = stated("host", "clang", caches).unwrap();
     assert!(text.contains(r#""caches":{"l1d_bytes":32768,"l2_bytes":1048576,"source":"stated"}"#));
-    let device = stated("cuda", &line("12.6"), r#"{"device_arch":"sm_61"}"#).unwrap();
+    let device = stated(
+        "cuda",
+        &line("12.6"),
+        r#"{"device_release":"12.6","device_arch":"sm_61"}"#,
+    )
+    .unwrap();
     assert!(
         device.contains(r#""select_weight":{"float64":4,"float32":1}"#),
         "{device}"
     );
     assert!(device.contains(r#""device_arch":"sm_61""#), "{device}");
-    let unstated = stated("cuda", &line("12.6"), "{}").unwrap();
+    let unstated = stated("cuda", &line("12.6"), r#"{"device_release":"12.6"}"#).unwrap();
     assert!(unstated.contains(r#""device_arch":"sm_61""#), "{unstated}");
     assert!(unstated.contains(r#""select_weight":{"float64":1,"float32":1}"#));
-    let other = stated("cuda", &line("12.6"), r#"{"device_arch":"sm_80"}"#).unwrap();
+    let other = stated(
+        "cuda",
+        &line("12.6"),
+        r#"{"device_release":"12.6","device_arch":"sm_80"}"#,
+    )
+    .unwrap();
     assert!(
         other.contains(r#""select_weight":{"float64":1,"float32":1}"#),
         "{other}"
@@ -315,10 +353,11 @@ fn a_stated_machine_is_refused_by_name() {
         "stated machine: caches need l1d_bytes, l2_bytes and cache_source"
     );
     assert_eq!(
-        why("gcc", r#"{"host_profile":"fast"}"#),
+        why("gcc", r#"{"gcc":true,"host_profile":"fast"}"#),
         "unknown host profile fast"
     );
-    let vector = r#"{"isa":"x86_64","vector_isa":"avx2","host_profile":"native-vector-math"}"#;
+    let vector =
+        r#"{"gcc":false,"isa":"x86_64","vector_isa":"avx2","host_profile":"native-vector-math"}"#;
     assert_eq!(
         why("clang", vector),
         "host profile native-vector-math needs a GCC compiler"
@@ -347,7 +386,7 @@ fn a_device_answer_states_the_compile_command_as_data() {
         "cuda",
         &nvcc("12.9"),
         &machine("arm64"),
-        r#"{"device_arch":"sm_80"}"#,
+        r#"{"device_release":"12.9","device_arch":"sm_80"}"#,
     )
     .unwrap();
     // no driver is stated, so the image is a cubin, and its compile asks for the resource figures
@@ -366,7 +405,7 @@ fn a_device_answer_states_the_compile_command_as_data() {
 
 #[test]
 fn an_unknown_release_is_refused_naming_the_release_and_the_file() {
-    let why = stated("cuda", &line("11.8"), "{}").unwrap_err();
+    let why = stated("cuda", &line("11.8"), r#"{"device_release":"11.8"}"#).unwrap_err();
     assert!(why.starts_with("facts"), "{why}");
     assert!(
         why.contains("11.8") && why.contains("cuda_image.json"),
@@ -374,20 +413,22 @@ fn an_unknown_release_is_refused_naming_the_release_and_the_file() {
     );
 }
 
-/// The first version line of the device compiler driver names no release (the release is on a later line of its output), so a
-/// build under it states the release: the answer is then the one of a line that names the same release, and without the stated
-/// release the line is refused by name.
+/// The release of the device compiler is the machine's stated fact (the compiler's own `release` probe), never read out of its
+/// version line: the answer is the same under any line, and a machine that states no release is refused by name.
 #[test]
 fn a_device_compiler_line_without_a_release_takes_the_stated_one() {
     let driver = "nvcc: NVIDIA (R) Cuda compiler driver";
     let said = stated("cuda", driver, r#"{"device_release":"12.6"}"#).unwrap();
-    assert_eq!(said, stated("cuda", &line("12.6"), "{}").unwrap());
+    assert_eq!(
+        said,
+        stated("cuda", &line("12.6"), r#"{"device_release":"12.6"}"#).unwrap()
+    );
     // the stated release wins over the one a line names
     let other = stated("cuda", &line("12.9"), r#"{"device_release":"12.6"}"#).unwrap();
     assert_eq!(other, said);
     assert_eq!(
-        stated("cuda", driver, "{}").unwrap_err(),
-        format!("facts: the device compiler line {driver:?} names no tool or no release, and no device_release is stated")
+        stated("cuda", &line("12.6"), "{}").unwrap_err(),
+        "stated machine: the device compiler's release is not stated (device_release)"
     );
     for bad in ["12", "12.x", "12.6.77", ""] {
         let record = format!(r#"{{"device_release":"{bad}"}}"#);
@@ -481,7 +522,7 @@ fn device_card_stating(old: &str, new: &str) -> Result<DeviceCard, String> {
 fn a_wide_row_stated_in_the_device_build_card_is_read_and_a_malformed_one_is_refused_by_name() {
     let row = r#"{"cc": "sm_80", "dtype": "float32", "slice_min": 64, "team_min": 64, "tile_bytes": 8192}"#;
     let kept = device_card_stating("\"wide_rows\": []", "\"wide_rows\": []").unwrap();
-    assert!(kept.wide_rows.is_empty());
+    assert_eq!(kept.wide_rows, [] as [aerie_cuda_lib::card::WideRow; 0]);
     let stated =
         device_card_stating("\"wide_rows\": []", &format!("\"wide_rows\": [{row}]")).unwrap();
     assert_eq!(stated.wide_rows[0].tile_bytes, 8192);
@@ -509,7 +550,7 @@ fn the_contraction_and_the_rows_of_the_device_thread_box_are_read_and_a_bad_one_
     };
     let kept = device_card_stating("\"float32\": \"gemm\"", "\"float32\": \"gemm\"").unwrap();
     assert_eq!(route(&kept, "float32").as_deref(), Some("gemm"));
-    assert!(kept.box_rows.is_empty());
+    assert_eq!(kept.box_rows, [] as [aerie_cuda_lib::card::BoxRow; 0]);
     let direct = device_card_stating("\"float32\": \"gemm\"", "\"float32\": \"direct\"").unwrap();
     assert_eq!(route(&direct, "float32").as_deref(), Some("direct"));
     let why = device_card_stating("\"float32\": \"gemm\"", "\"float32\": \"blas\"").unwrap_err();
@@ -564,8 +605,9 @@ fn the_card_decides_the_route_of_a_contraction_per_scalar_type_and_architecture(
 }
 
 /// The compile argv of the host answer for the profile `profile` under the compiler `line` on `isa`.
-fn contraction_flags(isa: &str, line: &str, profile: Option<&str>) -> Vec<String> {
+fn contraction_flags(isa: &str, line: &str, gcc: bool, profile: Option<&str>) -> Vec<String> {
     let stated = Stated {
+        gcc: Some(gcc),
         host_profile: profile.map(Into::into),
         ..roots()
     };
@@ -587,7 +629,7 @@ fn contraction_flags(isa: &str, line: &str, profile: Option<&str>) -> Vec<String
 fn the_exact_profiles_compile_with_contraction_off_and_the_default_with_it_fast() {
     for profile in ["native", "portable"] {
         assert_eq!(
-            contraction_flags("arm64", "Apple clang version 21.0.0", Some(profile)),
+            contraction_flags("arm64", "Apple clang version 21.0.0", false, Some(profile)),
             ["-ffp-contract=off"]
         );
     }
@@ -595,12 +637,13 @@ fn the_exact_profiles_compile_with_contraction_off_and_the_default_with_it_fast(
         contraction_flags(
             "x86_64",
             "g++ (Ubuntu 11.4.0) 11.4.0",
+            true,
             Some("native-vector-math-nofma")
         ),
         ["-ffp-contract=off"]
     );
     assert_eq!(
-        contraction_flags("arm64", "Apple clang version 21.0.0", None),
+        contraction_flags("arm64", "Apple clang version 21.0.0", false, None),
         ["-ffp-contract=fast"]
     );
 }
@@ -612,5 +655,5 @@ fn the_probe_of_this_machine_states_its_caches() {
         .caches
         .expect("this machine states its cache sizes");
     assert!(caches.l1d_bytes > 0 && caches.l2_bytes >= caches.l1d_bytes);
-    assert!(!caches.source.is_empty());
+    assert_ne!(caches.source, "");
 }

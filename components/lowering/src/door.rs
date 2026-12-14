@@ -64,7 +64,7 @@ pub struct AerieV1 {
         *mut usize,
     ) -> c_int,
     /// Lowers the kernel whose IR the context holds, from a request (JSON), into the answer (JSON): the units, their texts per
-    /// target and their typed meta, from the data files beside the library. The caller-buffer protocol: RX_TRUNC with the length filled in when the buffer is too small.
+    /// target and their typed meta, from the data files beside the library. The caller-buffer protocol: `RX_TRUNC` with the length filled in when the buffer is too small.
     pub lower:
         extern "C" fn(*mut Ctx, *const c_char, usize, *mut c_char, usize, *mut usize) -> c_int,
     /// Writes the C++ text of a set of units built into one library (the exports block and the library record over the units) from
@@ -147,7 +147,7 @@ unsafe impl Send for AerieV1 {}
 
 /// Renders through the writer crate once and writes text, body, entry and meta one after the other into the buffer, their
 /// lengths into `lens` (four numbers); a refusal becomes the context's last error, as for the door's own functions. A buffer
-/// that is too small gets RX_TRUNC with the lengths filled in.
+/// that is too small gets `RX_TRUNC` with the lengths filled in.
 extern "C" fn render<B: Backend>(
     ctx: *mut Ctx,
     walk: u32,

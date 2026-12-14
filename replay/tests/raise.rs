@@ -1,7 +1,12 @@
 //! The raise entry of the cpu library: the kernels of the example project are raised through the entry table with the library's own
 //! compiler, trace headers and recording archive, and their IR digests are the ones the command-line tool gives for the same request.
 //! Needs `CXX` (the compiler the tool is run with) and the built tool, as `tests/raise/run.sh` of the aether checkout builds it.
-#![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use aerie_lowering::door::AerieV1;
 use aether_writers::contract::types::Target;
 use raptor_ir::canon::{rx_canonical, rx_digest};
@@ -46,7 +51,7 @@ fn raise(request: &str) -> Result<String, (String, String)> {
         request.len(),
         buf.as_mut_ptr(),
         buf.len(),
-        &mut len,
+        &raw mut len,
     );
     if status == RX_TRUNC {
         buf = vec![0 as c_char; len];
@@ -56,7 +61,7 @@ fn raise(request: &str) -> Result<String, (String, String)> {
             request.len(),
             buf.as_mut_ptr(),
             buf.len(),
-            &mut len,
+            &raw mut len,
         );
     }
     let done = if status == RX_OK {
@@ -101,7 +106,7 @@ fn digest(ir: &str) -> String {
             ir.len(),
             roots.as_mut_ptr(),
             roots.len(),
-            &mut count,
+            &raw mut count,
         );
         assert_eq!(loaded, RX_OK, "load: {}", said());
         let walked = rx_canonical(
@@ -111,7 +116,7 @@ fn digest(ir: &str) -> String {
             c"()".as_ptr(),
             std::ptr::null(),
             c"()".as_ptr(),
-            &mut walk,
+            &raw mut walk,
         );
         assert_eq!(walked, RX_OK, "canonical: {}", said());
         assert_eq!(
@@ -280,7 +285,7 @@ fn author(ir: &str, name: &str) -> Result<(usize, String), String> {
             ir.len(),
             roots.as_mut_ptr(),
             roots.len(),
-            &mut count,
+            &raw mut count,
         );
         assert_eq!(loaded, RX_OK, "load");
         let ask = |buf: &mut Vec<c_char>, len: &mut usize| {

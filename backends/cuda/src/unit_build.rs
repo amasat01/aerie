@@ -39,10 +39,14 @@ pub(crate) fn stated_machine(cards: &CardSet, machine: &Json) -> Result<(String,
             .and_then(|d| text(d, "driver_release"))
             .map(|a| Json::Str(a.into())),
     );
-    let release = tool
-        .and_then(|t| text(t, "release"))
-        .or_else(|| stated.get("runtime").and_then(|r| text(r, "version")));
-    put("device_release", release.map(|r| Json::Str(r.into())));
+    let release = match tool {
+        Some(tool) => text(tool, "release").map(String::from),
+        None => match stated.get("runtime") {
+            Some(runtime) => text(runtime, "version").map(String::from),
+            None => Some(device_facts::device_text_release(cards)?),
+        },
+    };
+    put("device_release", release.map(Json::Str));
     let runtime_only = tool.is_none() && stated.get("runtime").is_some();
     put("device_runtime", runtime_only.then_some(Json::Bool(true)));
     Ok((identity, Json::Obj(out).to_text()))

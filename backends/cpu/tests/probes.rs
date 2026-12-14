@@ -13,7 +13,7 @@ const OWN: HeaderTree = HeaderTree {
 const WITNESS: &str = include_str!("data/gcc_masked_call.cpp");
 
 fn table() -> String {
-    r#"{"tools":{"compiler":{"rules":[{"path":"clang++"},{"path":"c++"},{"path":"g++"}]}},
+    r#"{"passed_variables":["PATH"],"tools":{"compiler":{"rules":[{"path":"clang++"},{"path":"c++"},{"path":"g++"}]}},
         "reserved_names":{"tool":"compiler","args":["-E","-P","-x","c++","-std=c++17","-I{include:own}","{source}"],
                           "system_headers":["cstdlib","cstdio","cstring","cmath","unistd.h"]}}"#
         .to_string()

@@ -10,18 +10,26 @@ is the oracle of the values read through each export and through each callable's
 """
 
 import faulthandler
+import gc
+import json
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 
 import numpy as np
 
 import _aerie as o
-from test_door import Export
+from test_door import FIXTURE, Export, digest
 
 THREADS = 6
 NODE_THREADS = 2
 ROUNDS = 3000
 # a deadlock fails the run with every thread's stack instead of hanging it
 HANG_SECONDS = 120
+# the rounds of the replay against the collector: each makes a cycle, replays it and collects it
+REPLAY_ROUNDS = 400
 
 
 def churn(door, start, seed, failures):
@@ -56,8 +64,8 @@ def call_node(door, node, start, failures):
         failures.append(failure)
 
 
-def run(done, backends):
-    """Run every row on a context of the cpu library."""
+def run(done, backends, lib_path):
+    """Run every row on a context of the cpu library at `lib_path`."""
     door = o.Door(backends["cpu"])
     start = threading.Barrier(THREADS + NODE_THREADS)
     failures = []
@@ -90,3 +98,171 @@ def run(done, backends):
         f" free {THREADS * ROUNDS} planes while {NODE_THREADS} run a host node {ROUNDS} times,"
         " on one context, without a deadlock"
     )
+    replay_in_child(lib_path)
+    done.append(
+        f"host_call: {REPLAY_ROUNDS} runners replay a host node while the collector frees its cycle"
+        ":"
+        " none crashes, and a callable the collector released is refused by name"
+    )
+
+
+class Step:
+    """A host node's callable that reaches the graph of its node through its owner."""
+
+    def __init__(self, owner):
+        """Hold the owner."""
+        self.owner = owner
+
+    def __call__(self, views):
+        """Do nothing: the row is about when the trampoline reads the callable."""
+
+
+class Owner:
+    """The caller's object: its attributes keep the graph that keeps the callable."""
+
+
+def replay_while_collected(backend, rounds):
+    """Replay runners whose host-node callables a collection releases meanwhile; return the
+    refusals the replays ended with.
+
+    Each round records a graph of a host node whose callable reaches the graph's handle (a cycle),
+    gives the graph to a runner as a step and drops every other reference. A thread runs the runner
+    while this one collects: the trampoline must read the callable under the interpreter lock, or it
+    calls a callable the collection freed (a crash, in the child). A replay that finds the callable
+    released is refused by name, which is the only other answer.
+    """
+    door = o.Door(backend)
+    unit = door.unit_load(FIXTURE, "count1", digest(0xD1))
+    cell = door.plane_wrap(np.zeros(1))
+    index = np.arange(200)
+    refusals = []
+    for _ in range(rounds):
+        owner = Owner()
+        node = door.host_node("replay", Step(owner))
+        door.record_begin()
+        door.host_call(node, [cell], [o.EG_ACCESS_READ])
+        owner.graph = door.record_end()
+        door.host_node_free(node)
+        # fresh arrays: a run leaves the active set done, and the next would replay nothing
+        arrays = [np.zeros(200), (2 + index % 9).astype(float), np.zeros(200, dtype=np.bool_)]
+        plan = door.plan_new(unit, o.EG_STRUCTURE_HOST_SERIAL, 0, 200)
+        door.bind(plan, [0, 1, 2], [door.plane_wrap(a) for a in arrays])
+        runner = door.runner_new([plan], 1000, steps=[(owner.graph, 0)])
+        del owner, node
+        worker = threading.Thread(target=door_run, args=(door, runner, refusals))
+        worker.start()
+        while worker.is_alive():
+            gc.collect()
+        worker.join()
+    door.ctx_free()
+    return refusals
+
+
+# a unit text the compiler needs seconds for: each assertion evaluates a loop of 400000 steps
+SLOW_UNIT = (
+    "constexpr long spin(long seed) {\n"
+    "  long v = seed;\n"
+    "  for (long i = 0; i < 400000; i++) v = v * 3 % 1000003 + i;\n"
+    "  return v;\n"
+    "}\n"
+    + "".join(f"static_assert(spin({k}) > 0);\n" for k in range(1, 3))
+    + 'extern "C" int u() { return 1; }\n'
+)
+# the longest the bystander may be stopped, as a share of the compile's own duration
+MAX_STOP_SHARE = 0.25
+
+
+def compile_leaves_other_threads_running(done, lib_path):
+    """A compile through the backend leaves the other threads running and the backend open.
+
+    A bystander thread ticks every millisecond, noting the clock, while another builds a slow unit.
+    The oracle of the interpreter lock being free is the longest gap between two ticks that overlaps
+    the build: a call that holds the lock stops the bystander for the whole compile, and the
+    compile's duration, read from the clock around the call, says how long that would be.
+    """
+    c = o.Ctx()
+    lib = c.backend_open(lib_path)
+    root = tempfile.mkdtemp(prefix="aerie_unlocked_")
+    ask = json.dumps({"target": "host", "options": {}, "opt_level": "O0", "root": root})
+    machine = json.loads(c.backend_machine(lib, ask))
+    assert machine["tools_absent"] is None, machine["tools_absent"]
+    unit = json.dumps({"name": "slow", "text": SLOW_UNIT, "machine": machine})
+    ticks, window, outcome = [], [], []
+    inside, stop = threading.Event(), threading.Event()
+
+    def build():
+        inside.set()
+        window.append(time.monotonic())
+        try:
+            outcome.append(c.backend_build(lib, unit, root))
+        except BaseException as failure:  # handed to the caller
+            outcome.append(failure)
+        window.append(time.monotonic())
+
+    def tick():
+        while not stop.is_set():
+            ticks.append(time.monotonic())
+            time.sleep(0.001)
+
+    bystander = threading.Thread(target=tick)
+    builder = threading.Thread(target=build)
+    bystander.start()
+    builder.start()
+    inside.wait()
+    time.sleep(
+        0.2
+    )  # the builder is inside the compile when this ends (the bystander ticks meanwhile)
+    refused = None
+    try:
+        c.backend_close(lib)
+    except ValueError as why:
+        refused = str(why)
+    builder.join()
+    stop.set()
+    bystander.join()
+    begin, end = window
+    assert isinstance(outcome[0], str), outcome
+    assert end - begin > 0.5, f"the compile took {end - begin:.3f} s: too short to say anything"
+    stopped = max(
+        (
+            later - earlier
+            for earlier, later in zip(ticks, ticks[1:])
+            if earlier < end and later > begin
+        ),
+        default=end - begin,
+    )
+    assert stopped < MAX_STOP_SHARE * (end - begin), (
+        f"another thread was stopped for {stopped:.2f} s of a {end - begin:.2f} s compile"
+    )
+    assert refused is not None and "in use" in refused, refused
+    c.backend_close(lib)
+    done.append("backend_build: a compile leaves the other threads running and the backend open")
+
+
+def door_run(door, runner, refusals):
+    """Run the runner; a callable the collector released is refused, which is the right answer."""
+    try:
+        door.run(runner)
+    except BaseException as refusal:  # reported to the caller, which names what it may be
+        refusals.append(f"{type(refusal).__name__}: {refusal}")
+
+
+def replay_in_child(lib_path):
+    """Run replay_while_collected in a child interpreter: a freed callable called may crash it."""
+    run = subprocess.run(
+        [sys.executable, __file__, lib_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, (
+        f"the replay against the collector ended with {run.returncode}: {run.stderr}"
+    )
+    for refusal in run.stdout.splitlines():
+        assert "released by the garbage collector" in refusal, f"a replay failed: {refusal}"
+
+
+if __name__ == "__main__":
+    opened = o.Ctx().backend_open(sys.argv[1])
+    for refusal in sorted(set(replay_while_collected(opened, REPLAY_ROUNDS))):
+        print(refusal)

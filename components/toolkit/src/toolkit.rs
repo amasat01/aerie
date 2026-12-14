@@ -124,13 +124,7 @@ impl Toolkit {
     pub fn machine(&self, ask: &str) -> Done<String> {
         let ask = wire::parse("the machine ask", ask)?;
         let env = self.env.fresh();
-        let found = discover::find(
-            &self.spec,
-            &env,
-            ask.get("root").and_then(J::str).map(Path::new),
-            &self.answers,
-            &self.grammars,
-        )?;
+        let found = discover::find(&self.spec, &env, &self.answers, &self.grammars)?;
         let (runtime, absent) = self.runtime_for(&found)?;
         let tools = J::Obj(
             found
@@ -183,8 +177,9 @@ impl Toolkit {
         let terms = wire::texts(&ask, "key_terms", "the machine ask")?;
         let key = sha256::hex(
             format!(
-                "toolkit.machine/3\0{}\0{}",
+                "toolkit.machine/4\0{}\0{}\0{}",
                 wire::render(&stated),
+                found.environment,
                 terms.join("\0")
             )
             .as_bytes(),
@@ -213,13 +208,7 @@ impl Toolkit {
     /// # Errors
     /// Refuses a malformed table, and a tool the machine does not have, with the reason `machine` gives for its absence.
     pub fn tool_path(&self, name: &str) -> Done<PathBuf> {
-        let found = discover::find(
-            &self.spec,
-            &self.env.fresh(),
-            None,
-            &self.answers,
-            &self.grammars,
-        )?;
+        let found = discover::find(&self.spec, &self.env.fresh(), &self.answers, &self.grammars)?;
         found
             .tool(name)
             .map(|tool| tool.path.clone())
@@ -300,7 +289,7 @@ impl Toolkit {
     }
 
     /// The counters of this process (`op` `"stats"`: `{"hits", "misses", "tool_runs", "damaged"}`) or their reset (`op` `"reset"`, which
-    /// also forgets the tool probes this toolkit memoised; the slots on disk stay). `root` is the store's root, unused by both ops today and
+    /// also forgets the tool probes this toolkit memoised). `root` is the store's root, unused by both ops today and
     /// part of the door's shape for ops that read it.
     ///
     /// # Errors
@@ -328,14 +317,8 @@ impl Toolkit {
     }
 
     /// The tools of the table, found, or the refusal that names what is missing.
-    pub(crate) fn tools(&self, root: Option<&Path>) -> Done<Machine> {
-        let machine = discover::find(
-            &self.spec,
-            &self.env.fresh(),
-            root,
-            &self.answers,
-            &self.grammars,
-        )?;
+    pub(crate) fn tools(&self) -> Done<Machine> {
+        let machine = discover::find(&self.spec, &self.env.fresh(), &self.answers, &self.grammars)?;
         match &machine.absent {
             Some(reason) => Err(Refusal::new(
                 crate::refusal::Kind::ToolAbsent,
@@ -478,9 +461,13 @@ mod tests {
         fn nothing(_: &str, _: &[u8]) -> J {
             wire::obj(vec![])
         }
-        let toolkit = Toolkit::new(r#"{"tools":{}}"#, &[], Env::from_pairs(&[]))
-            .unwrap()
-            .with_grammar("known", nothing);
+        let toolkit = Toolkit::new(
+            r#"{"passed_variables":["PATH"],"tools":{}}"#,
+            &[],
+            Env::from_pairs(&[]),
+        )
+        .unwrap()
+        .with_grammar("known", nothing);
         assert_eq!(wire::render(&toolkit.figures(None, "", &[]).unwrap()), "{}");
         assert!(toolkit.figures(Some("known"), "", &[]).is_ok());
         let why = toolkit.figures(Some("nope"), "", &[]).unwrap_err();

@@ -1,5 +1,11 @@
 //! The entry table of each library: abi, name, identity, the render call that reaches the writer crate, the facts entry and its
 //! refusals, and the refusal of the target the other library serves.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use aerie_lowering::door::AerieV1;
 use aether_writers::contract::types::Target;
 use std::ffi::{c_char, CStr};
@@ -11,14 +17,14 @@ const LIBRARIES: [(Target, &str, &CStr, &CStr, &CStr); 2] = [
         "cpu",
         c"host",
         c"c++ || Apple clang version 21.0.0 || 0",
-        c"{\"headers\":\"roots\"}",
+        c"{\"headers\":\"roots\",\"gcc\":false}",
     ),
     (
         Target::Device,
         "cuda",
         c"cuda",
         c"/usr/local/cuda/bin/nvcc || Cuda compilation tools, release 12.6, V12.6.77 || 0",
-        c"{}",
+        c"{\"device_release\":\"12.6\"}",
     ),
 ];
 
@@ -55,7 +61,7 @@ fn table_forwards_and_identifies(t: &AerieV1, name: &str) {
         (t.render)(
             c,
             0,
-            j.as_ptr() as *const c_char,
+            j.as_ptr().cast::<c_char>(),
             j.len(),
             std::ptr::null_mut(),
             0,
@@ -110,7 +116,7 @@ fn a_facts_question_for_the_other_librarys_target_is_refused_by_name() {
             stated.as_ptr(),
             buf.as_mut_ptr(),
             buf.len(),
-            &mut len,
+            &raw mut len,
         );
         assert_eq!(status, 2, "{name} asked for {other_name}'s target");
         let why = unsafe { CStr::from_ptr((t.last_error)(c)) }
@@ -162,7 +168,7 @@ fn facts_entry_answers_and_refuses(
         std::ptr::null(),
         buf.as_mut_ptr(),
         buf.len(),
-        &mut len,
+        &raw mut len,
     );
     assert_eq!(refused, 2);
     let why = unsafe { CStr::from_ptr((t.last_error)(c)) }
@@ -178,7 +184,7 @@ fn facts_entry_answers_and_refuses(
         stated.as_ptr(),
         buf.as_mut_ptr(),
         buf.len(),
-        &mut len,
+        &raw mut len,
     );
     assert_eq!(malformed, 2);
     let none = c"/nonexistent/aerie_facts";
@@ -190,7 +196,7 @@ fn facts_entry_answers_and_refuses(
         std::ptr::null(),
         buf.as_mut_ptr(),
         buf.len(),
-        &mut len,
+        &raw mut len,
     );
     assert_eq!(missing, 4);
     let why = unsafe { CStr::from_ptr((t.last_error)(c)) };
@@ -210,7 +216,7 @@ fn render_refusal(contract: &str, walk: u32) -> (i32, String) {
     let t = table(Target::Host);
     let c = (t.ctx_new)();
     let mut lens = [0usize; 4];
-    let json = contract.as_ptr() as *const c_char;
+    let json = contract.as_ptr().cast::<c_char>();
     let status = (t.render)(
         c,
         walk,

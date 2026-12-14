@@ -11,6 +11,12 @@
 //!
 //! A line the old code refused (an unknown profile or level, a vector profile its compiler cannot build) must be refused by the
 //! facts question too. Nothing is adjusted: a difference is printed and fails the test.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use aether_writers::contract::{Contract, Json};
 
 /// The recorded old argv, one JSON line for each combination: fixed reference data of the build rules, which no tool of this tree
@@ -38,6 +44,7 @@ fn stated(row: &Json) -> String {
         format!("\"headers\":\"{}\"", text("headers")),
         format!("\"isa\":\"{isa}\""),
         format!("\"vector_isa\":\"{vector}\""),
+        format!("\"gcc\":{}", text("compiler") == "gcc"),
     ];
     for (key, stated) in [
         ("profile", "host_profile"),
@@ -48,8 +55,14 @@ fn stated(row: &Json) -> String {
             members.push(format!("\"{stated}\":\"{}\"", text(key)));
         }
     }
-    if !text("gcc_release").is_empty() {
-        members.push(format!("\"gcc_release\":\"{}\"", text("gcc_release")));
+    // a compiler's macros state a release as major and minor: a recorded major alone is minor 0, and a recorded release that
+    // cannot be read is one that is not stated
+    let release = match text("family").as_str() {
+        "gcc-13-major-only" => "13.0".to_string(),
+        _ => text("gcc_release"),
+    };
+    if !release.is_empty() {
+        members.push(format!("\"gcc_release\":\"{release}\""));
     }
     format!("{{{}}}", members.join(","))
 }
@@ -128,7 +141,7 @@ fn the_commands_of_every_recorded_combination_are_the_old_ones() {
             _ => false,
         };
         if good {
-            equal += 1
+            equal += 1;
         } else if shown.len() < 5 {
             shown.push(line.to_string());
         }
@@ -145,33 +158,24 @@ fn the_commands_of_every_recorded_combination_are_the_old_ones() {
 }
 
 #[test]
-fn a_gcc_release_is_read_from_the_identity_when_none_is_stated() {
+fn a_stated_gcc_release_decides_the_masked_call_flag() {
     let dir = aerie_replay::merged_facts();
-    let state = |witness: &str| {
-        let text = format!("{{\"headers\":\"roots\",\"isa\":\"x86_64\",\"vector_isa\":\"avx2\",\"host_profile\":\"native-vector-math\",\"masked_call_witness\":\"{witness}\"}}");
-        aerie_replay::host_stated(&text).unwrap()
-    };
-    let flag = |identity: &str, witness: &str| {
+    let flag = |release: &str, witness: &str| {
+        let text = format!("{{\"headers\":\"roots\",\"isa\":\"x86_64\",\"vector_isa\":\"avx2\",\"host_profile\":\"native-vector-math\",\"gcc\":true,\"gcc_release\":\"{release}\",\"masked_call_witness\":\"{witness}\"}}");
         let answer = aerie_replay::answer_host(
             &dir,
-            identity,
+            "g++ || g++ || 0",
             &aerie_cpu_lib::host_state::probe(),
-            &state(witness),
+            &aerie_replay::host_stated(&text).unwrap(),
         )
         .unwrap();
         answer.contains("-DAETHER_HVM_MASKED=1")
     };
-    assert!(flag(
-        "g++ || g++ (Ubuntu 13.2.0-23ubuntu4) 13.2.0 || 0",
-        "fixed"
-    ));
-    assert!(!flag(
-        "g++ || g++ (Ubuntu 13.2.0-23ubuntu4) 13.2.0 || 0",
-        "miscompile"
-    ));
-    assert!(!flag("g++ || g++ (GCC) 13.4.0 || 0", "fixed"));
-    assert!(flag("g++ || g++ (GCC) 13 || 0", "fixed"));
-    assert!(!flag("g++ || g++ 11 || 0", "fixed"));
+    assert!(flag("13.2", "fixed"));
+    assert!(!flag("13.2", "miscompile"));
+    assert!(!flag("13.4", "fixed"));
+    assert!(flag("13.0", "fixed"));
+    assert!(!flag("11.0", "fixed"));
 }
 
 #[test]
@@ -188,13 +192,14 @@ fn headers_are_required_and_closed() {
         .map_err(String::from)
         .unwrap_err()
     };
-    assert!(refusal("{}").contains("needs headers"));
-    assert!(refusal(r#"{"headers":"both"}"#).contains("headers both is not roots or served"));
+    assert!(refusal(r#"{"gcc":false}"#).contains("needs headers"));
+    assert!(refusal(r#"{"gcc":false,"headers":"both"}"#)
+        .contains("headers both is not roots or served"));
 }
 
 #[test]
 fn the_unit_and_the_set_compile_each_have_one_place_for_defines() {
-    let state = aerie_replay::host_stated(r#"{"headers":"served"}"#).unwrap();
+    let state = aerie_replay::host_stated(r#"{"headers":"served","gcc":false}"#).unwrap();
     let dir = aerie_replay::merged_facts();
     let answer = aerie_replay::answer_host(
         &dir,

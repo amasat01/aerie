@@ -115,11 +115,12 @@ pub fn host_build_of(docs: &CardSet) -> Result<BuildNumbers, Refusal> {
 /// bytes overrun a worker's stack and end the process.
 fn group_local_scratch_bytes(top: &mut Keys) -> Result<i64, Refusal> {
     let bytes = number(top, "group_local_scratch_bytes")?;
-    match bytes > 0 {
-        true => Ok(bytes),
-        false => Err(fault(format!(
+    if bytes > 0 {
+        Ok(bytes)
+    } else {
+        Err(fault(format!(
             "facts: group_local_scratch_bytes {bytes} must be positive"
-        ))),
+        )))
     }
 }
 

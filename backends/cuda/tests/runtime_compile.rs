@@ -56,7 +56,7 @@ int fakeArchList(int* out) {{ out[0] = 61; out[1] = 75; out[2] = 80; return 0; }
 /// A table with no offline compiler rule that can match, the runtime library `library` standing in for the tool `compiler`.
 fn table(library: &str) -> String {
     format!(
-        r#"{{"tools":{{"compiler":{{"rules":[{{"env":"FAKE_NVCC","required":false}},{{"path":"no-such-offline-compiler"}}],"fix":"install the toolkit"}}}},
+        r#"{{"passed_variables":["PATH","NVCC_PREPEND_FLAGS","NVCC_APPEND_FLAGS"],"tools":{{"compiler":{{"rules":[{{"env":"FAKE_NVCC","required":false}},{{"path":"no-such-offline-compiler"}}],"fix":"install the toolkit"}}}},
           "runtime_compile":{{"replaces":"compiler","libraries":["{library}"],"library_folders":[],"install_hint":"install the runtime library","force":{{"env":"FORCE","tool":"offline","runtime":"runtime"}},
             "calls":{{"version":"fakeVersion","arch_count":"fakeArchCount","arch_list":"fakeArchList","create":"fakeCreate","compile":"fakeCompile",
               "log_size":"fakeLogSize","log":"fakeLog","destroy":"fakeDestroy",

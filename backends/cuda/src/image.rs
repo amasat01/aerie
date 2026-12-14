@@ -97,13 +97,15 @@ mod tests {
     use crate::device_state::Stated;
     use aerie_lowering::facts::answer;
 
-    /// The command of an image for a compiler version line and an architecture, from the shipped facts.
-    fn command(line: &str, arch: &str, format: Form) -> Result<ImageCommand, String> {
+    /// The command of an image for a compiler release (as its `release` probe states it) and an architecture, from the shipped facts.
+    fn command(release: &str, arch: &str, format: Form) -> Result<ImageCommand, String> {
         let dir = crate::testing::shipped();
         let stated = Stated {
             device_arch: Some(arch.into()),
+            device_release: Some(release.into()),
             ..Stated::default()
         };
+        let line = format!("Cuda compilation tools, release {release}, V{release}.77");
         let identity = format!("/usr/local/cuda/bin/nvcc || {line} || 0");
         let facts =
             answer(&dir, &crate::Cuda, &identity, &[], &(), &stated).map_err(String::from)?;
@@ -112,8 +114,6 @@ mod tests {
 
     #[test]
     fn the_command_is_the_stated_flags_and_the_releases_ptx_version() {
-        let line =
-            |release: &str| format!("Cuda compilation tools, release {release}, V{release}.77");
         let common = "-O3 -Xptxas -O3 -Wno-deprecated-gpu-targets";
         // the PTX version of each release, as the release table of the vendor's PTX reference states it
         let rows = [
@@ -132,7 +132,7 @@ mod tests {
             let name = format!("nvcc {release}");
             for (arch, cc) in [("sm_61", "61"), ("sm_80", "80")] {
                 let flags = |format: Form| {
-                    let got = command(&line(release), arch, format).unwrap();
+                    let got = command(release, arch, format).unwrap();
                     assert_eq!(got.compiler, name);
                     (got.flags, got.isa_version)
                 };
@@ -150,12 +150,7 @@ mod tests {
 
     #[test]
     fn a_release_without_a_row_is_refused_by_name() {
-        let why = command(
-            "Cuda compilation tools, release 11.8, V11.8.89",
-            "sm_61",
-            Form::Ptx,
-        )
-        .unwrap_err();
+        let why = command("11.8", "sm_61", Form::Ptx).unwrap_err();
         assert!(why.starts_with("facts"), "{why}");
         assert!(
             why.contains("11.8") && why.contains("cuda_image.json"),

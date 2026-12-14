@@ -12,32 +12,6 @@ use std::path::Path;
 use toolkit::store::{Built, Store};
 use toolkit::{wire, Refusal};
 
-/// The tool side's answer to `stats` or `reset`, widened over the folder of the headers the check compiles read: `stats` adds
-/// `c_headers`, the number of headers kept under `root`, and `reset` removes the folder.
-///
-/// # Errors
-/// Refuses a folder that cannot be read or removed, and an answer that is not JSON.
-pub(crate) fn state(answer: &str, op: &str, root: &Path) -> Result<String, Refusal> {
-    let folder = root.join("c_headers");
-    let mut members = match wire::parse("the tool side's answer", answer)? {
-        J::Obj(members) => members,
-        _ => return Err(refuse("the tool side's answer is not an object")),
-    };
-    match op {
-        "stats" => {
-            let kept = fs::read_dir(&folder).map_or(0, Iterator::count);
-            members.push(("c_headers".to_string(), wire::n(kept as u64)));
-        }
-        _ => {
-            if folder.exists() {
-                fs::remove_dir_all(&folder)
-                    .map_err(|why| refuse(format!("{}: {why}", folder.display())))?;
-            }
-        }
-    }
-    Ok(wire::render(&J::Obj(members)))
-}
-
 /// The compiler identity and the stated machine a machine answer stands for: the compiler's identity line and the level of the
 /// check compile the ask resolved.
 pub(crate) fn stated_machine(machine: &Json) -> Result<(String, String), Failed> {
@@ -96,10 +70,7 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
         return Err(refuse(hits.join("\n")));
     }
     let key = text(machine, "key").unwrap_or("");
-    let headers = root.join("c_headers").join(sha256::hex(header.as_bytes()));
-    fs::create_dir_all(&headers).map_err(|why| refuse(format!("{}: {why}", headers.display())))?;
-    fs::write(headers.join(format!("{name}.h")), header)
-        .map_err(|why| refuse(format!("{name}.h: {why}")))?;
+    let headers = header_dir(root, name, header)?;
     let argv: Vec<String> = recipe
         .arr()
         .iter()
@@ -108,17 +79,7 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
         .collect();
     let mut checked = None;
     let mut checks = vec![];
-    for std in ["c99", "c11"] {
-        let words: Vec<String> = argv
-            .iter()
-            .map(|w| {
-                if w == "-std=c99" {
-                    format!("-std={std}")
-                } else {
-                    w.clone()
-                }
-            })
-            .collect();
+    for (std, words) in check_argvs(&argv)? {
         let check = wire::obj(vec![
             ("name", wire::s(name)),
             ("text", wire::s(source)),
@@ -138,7 +99,7 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
             "the toolkit's answer",
             &CBackend.toolkit()?.build(&wire::render(&check), root)?,
         )?;
-        checks.push(check_row(std, &words));
+        checks.push(check_row(std, &words, &answer));
         checked = match checked {
             None => Some(answer),
             Some(first) => {
@@ -205,17 +166,60 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
     ])))
 }
 
+/// The argv of the check compile under each dialect, the card's with its `{std}` place filled: a card that states no such place
+/// would make the two checks one command, and the report would still list both.
+fn check_argvs(card: &[String]) -> Result<Vec<(&'static str, Vec<String>)>, Refusal> {
+    if !card.iter().any(|w| w.contains("{std}")) {
+        return Err(refuse(
+            "the check compile of the card states no {std} place, so the C99 and the C11 checks would be one command",
+        ));
+    }
+    Ok(["c99", "c11"]
+        .into_iter()
+        .map(|std| (std, card.iter().map(|w| w.replace("{std}", std)).collect()))
+        .collect())
+}
+
+/// The folder that holds the unit's header for the check compiles: a slot of the store, published whole and checked on every use,
+/// so that a second build of the unit never rewrites a file another build is reading.
+fn header_dir(root: &Path, name: &str, header: &str) -> Result<std::path::PathBuf, Refusal> {
+    let file = format!("{name}.h");
+    let slot = Store::new(root).get_or_build(
+        &sha256::hex(format!("c-header/1\n{file}\n{header}").as_bytes()),
+        |scratch| {
+            fs::write(scratch.join(&file), header)
+                .map_err(|why| Refusal::bad(format!("{file}: {why}")))?;
+            Ok(Built {
+                files: vec![file.clone()],
+                meta: J::Null,
+            })
+        },
+    )?;
+    Ok(slot.dir)
+}
+
 /// One check compile's row of the report: the dialect it ran under, its argv (the paths the tool side fills are left as places, so
 /// the same unit gives the same bytes) and the diagnostics it left, which a clean check has none of.
-fn check_row(std: &str, argv: &[String]) -> Json {
+fn check_row(std: &str, argv: &[String], answer: &J) -> Json {
     Json::Obj(vec![
         ("std".into(), Json::Str(std.into())),
         (
             "argv".into(),
             Json::Arr(argv.iter().cloned().map(Json::Str).collect()),
         ),
-        ("diagnostics".into(), Json::Num("0".into())),
+        (
+            "diagnostics".into(),
+            Json::Num(diagnostics_of(answer).to_string()),
+        ),
     ])
+}
+
+/// The lines of complaint the check compile's tool wrote while it succeeded, as the toolkit's answer states them.
+fn diagnostics_of(answer: &J) -> u64 {
+    answer
+        .get("report")
+        .and_then(|r| r.get("complaint_lines"))
+        .map_or(0, |n| u64::try_from(n.int()).unwrap_or(0))
 }
 
 /// The keys of the report, in the order the old embedded report wrote them.
@@ -497,5 +501,61 @@ impl Profile {
             }));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_two_checks_are_the_cards_command_under_each_dialect() {
+        let card: Vec<String> = ["{compiler}", "-std={std}", "-c", "{source}"]
+            .map(String::from)
+            .to_vec();
+        let checks = check_argvs(&card).unwrap();
+        assert_eq!(
+            checks[0],
+            (
+                "c99",
+                vec![
+                    "{compiler}".into(),
+                    "-std=c99".into(),
+                    "-c".into(),
+                    "{source}".into()
+                ]
+            )
+        );
+        assert_eq!(checks[1].1[1], "-std=c11");
+        let fixed: Vec<String> = ["{compiler}", "-std=c99"].map(String::from).to_vec();
+        assert!(check_argvs(&fixed)
+            .unwrap_err()
+            .to_string()
+            .contains("{std}"));
+    }
+
+    #[test]
+    fn a_header_is_published_once_and_a_second_build_leaves_the_file_alone() {
+        let root = std::env::temp_dir().join(format!("embedded-header-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let first = header_dir(&root, "u", "int a;").unwrap();
+        let file = first.join("u.h");
+        let before = fs::metadata(&file).unwrap().modified().unwrap();
+        let second = header_dir(&root, "u", "int a;").unwrap();
+        assert_eq!(first, second);
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), before);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "int a;");
+        assert_ne!(header_dir(&root, "u", "int b;").unwrap(), first);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn diagnostics_are_the_complaint_lines_the_tool_wrote() {
+        let answer = wire::obj(vec![(
+            "report",
+            wire::obj(vec![("complaint_lines", wire::n(3))]),
+        )]);
+        assert_eq!(diagnostics_of(&answer), 3);
+        assert_eq!(diagnostics_of(&wire::obj(vec![])), 0);
     }
 }

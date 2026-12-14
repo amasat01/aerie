@@ -1,4 +1,22 @@
 {
+  "passed_variables": [
+    "PATH",
+    "DEVELOPER_DIR",
+    "SDKROOT",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "LIBRARY_PATH",
+    "COMPILER_PATH",
+    "GCC_EXEC_PREFIX",
+    "CCC_OVERRIDE_OPTIONS",
+    "CCC_ADD_ARGS",
+    "SOURCE_DATE_EPOCH",
+    "NVCC_PREPEND_FLAGS",
+    "NVCC_APPEND_FLAGS"
+  ],
   "tools": {
     "compiler": {
       "rules": [
@@ -28,7 +46,6 @@
   },
   "process_env": {
     "strip_flags": {"vars": ["NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS"], "flags": ["-ccbin", "--compiler-bindir"]},
-    "remove": ["NVCC_CCBIN"],
     "path_prepend": ["compiler"],
     "root_of": {"CUDA_PATH": "compiler"}
   },

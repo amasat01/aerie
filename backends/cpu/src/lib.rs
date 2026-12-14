@@ -212,4 +212,18 @@ mod tests {
             "aerie.json states another format word"
         );
     }
+
+    /// Oracle: the toolkit's own answer for a machine with no compiler (`tools_absent` is a text); the ask for the default options
+    /// of such a machine is answered with none, where it used to be refused as a bad request.
+    #[test]
+    fn a_machine_without_a_compiler_gets_no_default_options_and_no_refusal() {
+        let env = Env::from_pairs(&[("PATH", "/no-such-folder-for-the-test")]);
+        let toolkit = Toolkit::new(TOOL_TABLE, trees::TREES, env)
+            .map(register)
+            .unwrap();
+        let cards = CardSet::new(&testing::shipped(), &[], &CARDS);
+        let ask = Json::Obj(vec![]);
+        let added = unit_build::default_options(&cards, &toolkit, &ask, &Json::Obj(vec![]));
+        assert_eq!(added.unwrap(), vec![]);
+    }
 }

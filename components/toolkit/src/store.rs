@@ -206,29 +206,23 @@ impl Store {
     /// # Errors
     /// Refuses with a [`Refusal`](crate::refusal::Refusal) that names what is wrong with the request or the tool.
     pub fn get_or_build(&self, key: &str, build: impl FnOnce(&Path) -> Done<Built>) -> Done<Entry> {
-        self.slot_built(key, build, true)
+        self.get_or_build_holding(key, |_| true, build)
     }
 
-    /// As [`Store::get_or_build`], for a slot that is no build (a kept probe answer): the hit and miss counters do not count it.
-    pub(crate) fn keep(&self, key: &str, build: impl FnOnce(&Path) -> Done<Built>) -> Done<Entry> {
-        self.slot_built(key, build, false)
-    }
-
-    /// The slot of `key`, built when no asker has built it; `counted` says whether the hit and miss counters see it.
-    fn slot_built(
+    /// As [`Store::get_or_build`], for a slot whose key cannot cover everything its build read: `holds` is asked of every slot found,
+    /// and one it refuses is built again, as a damaged one is.
+    ///
+    /// # Errors
+    /// Refuses with a [`Refusal`](crate::refusal::Refusal) that names what is wrong with the request or the tool.
+    pub fn get_or_build_holding(
         &self,
         key: &str,
+        holds: impl Fn(&Entry) -> bool,
         build: impl FnOnce(&Path) -> Done<Built>,
-        counted: bool,
     ) -> Done<Entry> {
-        let count = |counter: &AtomicU64| {
-            if counted {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-        };
         let slot = self.slot(key)?;
-        if let Some(entry) = Self::find(&slot) {
-            count(&HITS);
+        if let Some(entry) = Self::find(&slot).filter(|e| holds(e)) {
+            HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(entry);
         }
         let parent = slot.parent().unwrap_or(&self.root);
@@ -239,18 +233,22 @@ impl Store {
         lock.lock()
             .map_err(|e| Refusal::io("cannot lock", &lock_path, &e))?;
         match Self::inspect(&slot) {
-            Lookup::Whole(entry) => {
-                count(&HITS);
+            Lookup::Whole(entry) if holds(&entry) => {
+                HITS.fetch_add(1, Ordering::Relaxed);
                 return Ok(entry);
             }
+            Lookup::Whole(_) => {
+                // what the build read has changed under the same key: no record is trusted while the rebuild is under way
+                let _ = fs::remove_file(slot.join("record.json"));
+            }
             Lookup::Absent(Absence::Damaged(_)) => {
-                count(&DAMAGED);
+                DAMAGED.fetch_add(1, Ordering::Relaxed);
                 // No record is trusted while the rebuild is under way, so a builder that dies leaves no damaged slot to serve.
                 let _ = fs::remove_file(slot.join("record.json"));
             }
             Lookup::Absent(_) => {}
         }
-        count(&MISSES);
+        MISSES.fetch_add(1, Ordering::Relaxed);
         publish(&slot, build)
     }
 }

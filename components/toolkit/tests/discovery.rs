@@ -7,7 +7,7 @@ use rcore::json::J;
 use std::fs;
 use toolkit::{wire, Env, Toolkit};
 
-const TABLE: &str = r#"{"tools":{"compiler":{"rules":[
+const TABLE: &str = r#"{"passed_variables":["PATH","TOOL_FLAGS","TOOL_MORE_FLAGS"],"tools":{"compiler":{"rules":[
     {"env":"TEST_CXX","required":true},{"path":"fakecc"}],"fix":"install fakecc or set TEST_CXX"}}}"#;
 
 fn ask(tk: &Toolkit) -> J {
@@ -168,12 +168,12 @@ fn a_tool_that_cannot_be_started_is_absent_with_the_operating_systems_error() {
 
 /// A device-shaped table: the device compiler with two probes, its host compiler from a flag in the environment (a folder resolves
 /// to the `g++` inside it) else the device compiler's own table entry, and the environment adjustments.
-const DEVICE_TABLE: &str = r#"{"tools":{
+const DEVICE_TABLE: &str = r#"{"passed_variables":["PATH","TOOL_FLAGS","TOOL_MORE_FLAGS"],"tools":{
   "compiler":{"rules":[{"env":"FAKE_TOOL","required":true}],"probes":[
      {"name":"release","args":["--version"],"after":"release ","as":"version"},
      {"name":"archs","args":["--list-gpu-arch"],"after":"compute_","as":"int_list"}]},
-  "host_compiler":{"rules":[{"env_flag":{"var":"TOOL_PREPEND_FLAGS","flags":["-hostbin"]},"dir_child":"g++"}]}},
- "process_env":{"strip_flags":{"vars":["TOOL_PREPEND_FLAGS"],"flags":["-hostbin"]},"remove":["TOOL_HOSTBIN"],
+  "host_compiler":{"rules":[{"env_flag":{"var":"TOOL_FLAGS","flags":["-hostbin"]},"dir_child":"g++"}]}},
+ "process_env":{"strip_flags":{"vars":["TOOL_FLAGS"],"flags":["-hostbin"]},
    "path_prepend":["compiler"],"root_of":{"KIT_PATH":"compiler"}}}"#;
 
 #[test]
@@ -185,7 +185,7 @@ fn a_device_table_finds_the_host_compiler_in_a_flag_and_runs_tools_in_the_adjust
         &format!(
             "#!/bin/sh\ncase \"$1\" in --version) echo 'Kit compilation tools, release 12.6, V12.6.20'; exit 0;; \
              --list-gpu-arch) printf 'compute_75\\ncompute_61\\ncompute_75\\n'; exit 0;; esac\n\
-             echo \"$TOOL_PREPEND_FLAGS|$TOOL_HOSTBIN|$KIT_PATH|$PATH\" > \"{}/env.txt\"\ntouch \"$2\"\n",
+             echo \"$TOOL_FLAGS|$KIT_PATH|$PATH\" > \"{}/env.txt\"\ntouch \"$2\"\n",
             dir.display()
         ),
     );
@@ -193,8 +193,7 @@ fn a_device_table_finds_the_host_compiler_in_a_flag_and_runs_tools_in_the_adjust
     let flags = format!("-O2 -hostbin {}", dir.join("hostcc").display());
     let env = Env::from_pairs(&[
         ("FAKE_TOOL", devtool.to_str().unwrap()),
-        ("TOOL_PREPEND_FLAGS", &flags),
-        ("TOOL_HOSTBIN", "/elsewhere"),
+        ("TOOL_FLAGS", &flags),
         ("PATH", "/bin:/usr/bin"),
     ]);
     let tk = Toolkit::new(DEVICE_TABLE, &[], env).unwrap();
@@ -211,23 +210,23 @@ fn a_device_table_finds_the_host_compiler_in_a_flag_and_runs_tools_in_the_adjust
             .and_then(J::str),
         Some(dir.join("hostcc/g++").to_str().unwrap())
     );
-    // the devtool run sees no -hostbin and no TOOL_HOSTBIN, the toolkit's bin first on PATH and KIT_PATH at its root
+    // the devtool run sees no -hostbin, the toolkit's bin first on PATH and KIT_PATH at its root
     let request = r#"{"name":"k","text":"","source_suffix":".cu","output_suffix":".img","template":["{compiler}","-image","{output}"]}"#;
     tk.build(request, &dir.join("store")).unwrap();
     let seen = fs::read_to_string(dir.join("env.txt")).unwrap();
-    let parts: Vec<&str> = seen.trim().splitn(4, '|').collect();
-    assert_eq!(parts[..3], ["-O2", "", dir.join("kit").to_str().unwrap()]);
+    let parts: Vec<&str> = seen.trim().splitn(3, '|').collect();
+    assert_eq!(parts[..2], ["-O2", dir.join("kit").to_str().unwrap()]);
     assert!(
-        parts[3].starts_with(&format!("{}:", dir.join("kit/bin").display())),
+        parts[2].starts_with(&format!("{}:", dir.join("kit/bin").display())),
         "{}",
-        parts[3]
+        parts[2]
     );
 }
 
 #[test]
 fn the_absence_of_a_host_compiler_names_every_compiler_tried_in_order() {
     let dir = scratch("tried");
-    let table = r#"{"tools":{"compiler":{"rules":[{"env":"HAWK_CXX","required":true},{"env":"CXX","first_word":true},{"path":"g++"},{"path":"otherc++"}],
+    let table = r#"{"passed_variables":["PATH","TOOL_FLAGS","TOOL_MORE_FLAGS"],"tools":{"compiler":{"rules":[{"env":"HAWK_CXX","required":true},{"env":"CXX","first_word":true},{"path":"g++"},{"path":"otherc++"}],
         "fix":"install g++ or set HAWK_CXX=/path/to/c++"}}}"#;
     let env = Env::from_pairs(&[("PATH", dir.to_str().unwrap()), ("CXX", "no-such-cxx -m64")]);
     let answer = ask(&Toolkit::new(table, &[], env).unwrap());
@@ -249,7 +248,7 @@ fn a_host_compiler_in_a_quoted_flag_value_with_a_space_in_its_path_is_found() {
     let flags = format!("-O2 -hostbin '{}' -g", dir.join("my hostcc").display());
     let env = Env::from_pairs(&[
         ("FAKE_TOOL", devtool.to_str().unwrap()),
-        ("TOOL_PREPEND_FLAGS", &flags),
+        ("TOOL_FLAGS", &flags),
         ("PATH", "/bin:/usr/bin"),
     ]);
     let answer = ask(&Toolkit::new(DEVICE_TABLE, &[], env).unwrap());

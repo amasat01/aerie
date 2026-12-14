@@ -2,6 +2,12 @@
 //! records they state for the slots they link to, against the runtime owner's own hand-stated records of the same kernels
 //! (`eagle/door/test/derived/*_meta.c` in the runtime's tree, which `AERIE_EAGLE_SRC` names), and the meta compiled as C and as C++17.
 //! Without the tree each test says so and skips.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod common;
 mod typed;
 use std::collections::BTreeMap;

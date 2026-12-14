@@ -1,5 +1,11 @@
 //! The shipped cards of the two libraries, read through each library's own crate: the device card's fold and wide numbers and the
 //! build numbers each target states.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use aerie_cpu_lib::card::HostCards;
 use aerie_cuda_lib::card::device_build;
 use aerie_lowering::facts::CardSet;

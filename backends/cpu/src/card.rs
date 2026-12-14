@@ -117,11 +117,12 @@ pub fn host_build_of(docs: &CardSet) -> Result<BuildNumbers, Refusal> {
 /// bytes overrun a worker's stack and end the process.
 fn group_local_scratch_bytes(top: &mut Keys) -> Result<i64, Refusal> {
     let bytes = number(top, "group_local_scratch_bytes")?;
-    match bytes > 0 {
-        true => Ok(bytes),
-        false => Err(fault(format!(
+    if bytes > 0 {
+        Ok(bytes)
+    } else {
+        Err(fault(format!(
             "facts: group_local_scratch_bytes {bytes} must be positive"
-        ))),
+        )))
     }
 }
 
@@ -208,7 +209,7 @@ mod tests {
     #[test]
     fn the_host_card_states_no_warp_rows() {
         let host = host_build(crate::testing::text("build.json")).unwrap();
-        assert!(host.warp_entries.is_empty());
+        assert_eq!(host.warp_entries, [] as [raptor_wings::team::WarpEntry; 0]);
     }
 
     /// Oracle: the shipped host card states the `lanes` regime and the rows (4, 8), (4, 4), (2, 8); a regime the unit record has no

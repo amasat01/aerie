@@ -566,10 +566,7 @@ fn derived_units(
 /// Whether `units` are a reverse of one step cut into stages: the entry-less unit that lists the stages first, then the stages. The
 /// runtime runs that form of a step reverse (it makes the planes the stages share), and its derived record is the lister's.
 fn is_cut(units: &[UnitAnswer], role: unit_meta::DerivedRole) -> bool {
-    role == unit_meta::DerivedRole::StepVjp
-        && units
-            .first()
-            .is_some_and(|lister| lister.texts.is_empty() && !lister.meta.stages.is_empty())
+    role == unit_meta::DerivedRole::StepVjp && segment::lists_stages(units)
 }
 
 /// The units one kernel lowers to, with their meta; the first kernel of a table keeps the self-check exports in its texts, the
@@ -784,22 +781,33 @@ fn write_target(
     })
 }
 
-/// Refuses a sink handle that is no node of the context: the request names the nodes it writes, and the lowering indexes them.
+/// Every body the request writes: its own bodies, then those of each derived kernel; the lowering indexes the nodes they name.
+fn members_of<'a>(request: &'a KernelRequest, out: &mut Vec<&'a Member>) {
+    match &request.body {
+        Body::Plain(member) => out.push(member),
+        Body::Chain(members) | Body::Fused(members) => out.extend(members),
+    }
+    out.extend(&request.one_step);
+    for derived in &request.derived {
+        members_of(&derived.request, out);
+    }
+}
+
+/// Refuses a sink handle that is no node of the context, in the request's bodies and in those of its derived kernels: the request
+/// names the nodes it writes, and the lowering indexes them.
 fn known_sinks(ctx: *mut Ctx, request: &KernelRequest) -> Result<(), Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let nodes = unsafe { ctx.as_ref() }
         .ok_or_else(|| fault("a null context"))?
         .nodes
         .len();
-    let members: Vec<&Member> = match &request.body {
-        Body::Plain(member) => vec![member],
-        Body::Chain(members) | Body::Fused(members) => members.iter().collect(),
-    };
-    let steps = request.one_step.iter().chain(members);
-    for sink in steps.flat_map(|member| member.sinks.iter()) {
-        if *sink as usize >= nodes {
+    let mut members = Vec::new();
+    members_of(request, &mut members);
+    for member in members {
+        if let Some(sink) = member.sinks.iter().find(|&&sink| sink as usize >= nodes) {
             return Err(bad(format!(
-                "request key sinks: node {sink} is not in the context ({nodes} nodes)"
+                "request key sinks: node {sink} of {:?} is not in the context ({nodes} nodes)",
+                member.name
             )));
         }
     }

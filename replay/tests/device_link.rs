@@ -1,6 +1,12 @@
 //! A unit built for the device and the host links with its device image defined in the library, under the symbols the unit's meta
 //! names, a host-only unit links with none, and a unit built for the device alone is linked by the device library. The device
 //! compiler is a script that writes a fixed image; the host compiler and the symbol tool are the machine's.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod common;
 mod fakes;
 use aerie_lowering::lower::unit_meta::image_symbols;

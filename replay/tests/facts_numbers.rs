@@ -1,7 +1,12 @@
 //! The machine numbers the two libraries state as facts, read from their own facts files: the team dimension limit, the cell row
 //! width and the scatter chunk cap. Oracle: the numbers of the files as shipped (4096; a row of one warp on the device and a power
 //! of two on the host; at least one chunk).
-#![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use rcore::json::{self, J};
 use std::path::Path;
 

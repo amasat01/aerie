@@ -12,6 +12,14 @@ import sys
 import tempfile
 import threading
 
+# The door rows hand arrays over, so they need NumPy: a run without it has not run them, and
+# the unguarded import fails the script here, naming the missing module.
+import numpy  # noqa: F401
+import test_backend_handles
+import test_door
+import test_door_serving
+import test_door_threads
+
 import _aerie as o
 
 LEAF = (
@@ -122,7 +130,7 @@ assert foreign.code == "foreign_node", foreign.code
 pub = sorted(
     n
     for n in dir(o)
-    if not n.startswith("_") and not n.startswith("EG_") and n not in ("Door", "Handle")
+    if not n.startswith("_") and not n.startswith("EG_") and n not in ("Backend", "Door", "Handle")
 )
 assert pub == [
     "ABI_VERSION",
@@ -1193,36 +1201,32 @@ with tempfile.TemporaryDirectory() as root:
     head = "target 'tpu' is served by no backend found; the served targets are ('host',) "
     assert str(e).startswith(head + f"(searched: {good}, {wings}); refused: "), str(e)
 
+# the door is the runtime of the cpu library: two opened handles of it, and the cuda
+# library's, which has none
+backends = {"cpu": c.backend_open(lib_path), "second": c.backend_open(lib_path)}
+if os.environ.get("CUDA_LIB"):
+    backends["cuda"] = c.backend_open(os.environ["CUDA_LIB"])
+test_door.run(done, raises, not_run, backends)
+
+test_door_serving.run(done, raises, not_run, backends)
+
+test_backend_handles.run(done, lib_path)
+
+test_door_threads.run(done, backends, lib_path)
+test_door_threads.compile_leaves_other_threads_running(done, lib_path)
+recipe_versus_free(done, backends["second"])
 try:
-    import numpy  # noqa: F401
+    import jax  # noqa: F401
 except ImportError:
-    print("skipped: the door rows: numpy is not installed for this interpreter")
+    not_run.append("the launch-recipe rows: jax is not installed for this interpreter")
 else:
-    import test_door
+    import test_launch_recipe
 
-    # the door is the runtime of the cpu library: two opened handles of it, and the cuda
-    # library's, which has none
-    backends = {"cpu": c.backend_open(lib_path), "second": c.backend_open(lib_path)}
-    if os.environ.get("CUDA_LIB"):
-        backends["cuda"] = c.backend_open(os.environ["CUDA_LIB"])
-    test_door.run(done, raises, not_run, backends)
-    import test_door_serving
-
-    test_door_serving.run(done, raises, not_run, backends)
-    import test_door_threads
-
-    test_door_threads.run(done, backends)
-    recipe_versus_free(done, backends["second"])
-    try:
-        import jax  # noqa: F401
-    except ImportError:
-        not_run.append("the launch-recipe rows: jax is not installed for this interpreter")
-    else:
-        import test_launch_recipe
-
-        test_launch_recipe.run(done, raises, backends)
-    for opened in backends.values():
-        c.backend_close(opened)
+    test_launch_recipe.run(done, raises, backends)
+# a library is not unloaded under a context: the doors the rows dropped are collected first
+gc.collect()
+for opened in backends.values():
+    c.backend_close(opened)
 print("\n".join("ok: " + d for d in done))
 if not_run:
     print("\n".join("not run: " + r for r in not_run))

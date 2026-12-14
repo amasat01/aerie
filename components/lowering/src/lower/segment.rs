@@ -201,8 +201,16 @@ fn branches(
     Ok(Some((units, ours)))
 }
 
+/// Whether `units` are one kernel cut into stages: the unit that lists the stages comes first and has no entry of its own. Its
+/// slots are what the caller binds over the whole kernel, the table a derived unit of the kernel is stated against.
+pub(super) fn lists_stages(units: &[UnitAnswer]) -> bool {
+    units
+        .first()
+        .is_some_and(|lister| lister.texts.is_empty() && !lister.meta.stages.is_empty())
+}
+
 /// The unit a kernel's units are planned as, which is the unit its derived units are stated against: for a kernel of one unit that
-/// unit; for the units of one segmented group with a static selector the first branch unit with the slots the runtime joins to it
+/// unit; for a kernel cut into stages the unit that lists them; for the units of one segmented group with a static selector the first branch unit with the slots the runtime joins to it
 /// when it loads the group (its own slots, then each other member's slot that no earlier slot names, the group's own planes left
 /// out), so that the slot indices of a derived record are those of the plan the caller binds. Any other kernel of several units
 /// has no such table and is refused by name, as is a group whose selector the kernel writes (its sweep unit joins more planes).
@@ -219,8 +227,9 @@ pub(super) fn planned<'a>(
     let Some(group) = group else {
         return match units {
             [_] => Ok(Cow::Borrowed(first)),
+            _ if lists_stages(units) => Ok(Cow::Borrowed(first)),
             _ => Err(not_written(format!(
-                "derived kernel {kernel}: a set over a kernel that lowers to {} units that are no dispatch group's",
+                "derived kernel {kernel}: a set over a kernel that lowers to {} units that are neither the stages of one cut kernel nor a dispatch group's",
                 units.len()
             ))),
         };

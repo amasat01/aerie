@@ -2,6 +2,12 @@
 //! `tests/data/typed_calls.jsonl`, lowered once asking for the texts of a single kernel (the exports block in the first text) and
 //! once for the texts of a set (no block anywhere). The compile and link legs need the aether tree beside the clones,
 //! `EAGLE_ROOT` and `AERIE_EAGLE_SRC`, and a system C++ compiler; each prints that it skipped when one is absent.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod common;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
@@ -179,7 +185,29 @@ impl Tools {
         let line = String::from_utf8_lossy(&version.stdout);
         let identity = format!("c++ || {} || 0", line.lines().next().unwrap_or(""));
         let facts_dir = aerie_replay::merged_facts();
-        let stated = aerie_replay::host_stated(r#"{"headers":"roots"}"#).unwrap();
+        // the family is what this compiler's predefined macros state, as the library's own probe reads them
+        let macros = Command::new("c++")
+            .args(["-dM", "-E", "-x", "c++", "/dev/null"])
+            .output()
+            .expect("the macros of the system compiler");
+        let macros = String::from_utf8_lossy(&macros.stdout);
+        let gcc = macros.contains("#define __GNUC__") && !macros.contains("#define __clang__");
+        let release = |name: &str| {
+            macros
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("#define {name} ")))
+                .unwrap_or("0")
+        };
+        let stated = if gcc {
+            format!(
+                r#"{{"headers":"roots","gcc":true,"gcc_release":"{}.{}"}}"#,
+                release("__GNUC__"),
+                release("__GNUC_MINOR__")
+            )
+        } else {
+            r#"{"headers":"roots","gcc":false}"#.to_string()
+        };
+        let stated = aerie_replay::host_stated(&stated).unwrap();
         let answer = aerie_replay::answer_host(
             &facts_dir,
             &identity,
@@ -208,7 +236,7 @@ impl Tools {
             match item {
                 "{compiler}" | "{host_compiler}" => argv.push("c++".into()),
                 "{objects}" => {
-                    argv.extend(objects.iter().map(|o| o.to_string_lossy().into_owned()))
+                    argv.extend(objects.iter().map(|o| o.to_string_lossy().into_owned()));
                 }
                 "{include:aether}" => argv.push(self.aether.to_string_lossy().into_owned()),
                 "{include:eagle}" => argv.push(self.eagle.to_string_lossy().into_owned()),
@@ -435,7 +463,7 @@ fn the_units_of_three_kernels_and_the_set_text_link_into_one_library_that_resolv
 fn embed_of(facts_dir: &Path) -> Result<Json, String> {
     let identity =
         "/usr/local/cuda/bin/nvcc || Cuda compilation tools, release 12.6, V12.6.77 || 0";
-    let stated = aerie_replay::device_stated("{}").unwrap();
+    let stated = aerie_replay::device_stated(r#"{"device_release":"12.6"}"#).unwrap();
     let answer = aerie_replay::answer_device(facts_dir, identity, &stated).map_err(String::from)?;
     let machine = aether_writers::contract::Contract::parse(&answer)
         .unwrap()
@@ -655,4 +683,21 @@ fn images_embedded_by_the_recipe_are_read_back_byte_for_byte_through_the_symbols
         "{said}"
     );
     println!("set_text: two embedded images read back byte for byte:\n{said}");
+}
+
+#[test]
+fn answer_counts_that_wrap_around_to_the_number_of_units_are_refused_by_name() {
+    let one = answer(KERNELS[0], true);
+    let mut text = input(&[&one]);
+    let units = one.units.len();
+    // two counts of 2^63 - 1 and a third that brings the sum, taken modulo 2^64, back to the number of units
+    let wild = format!(
+        r#""answers": [9223372036854775807, 9223372036854775807, {}]"#,
+        units + 2
+    );
+    let at = text.find(r#""answers""#).expect("the answers member");
+    let end = text[at..].find(']').expect("the end of the counts") + at + 1;
+    text.replace_range(at..end, &wild);
+    let why = set_text(&text).unwrap_err();
+    assert!(why.reason.contains("answers"), "{}", why.reason);
 }

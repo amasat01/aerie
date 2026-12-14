@@ -49,7 +49,8 @@ impl Toolkit {
     pub fn link(&self, request: &str, root: &Path) -> Done<String> {
         let req = wire::parse("the link request", request)?;
         let name = wire::text(&req, "name", "link request")?.to_string();
-        let machine = self.tools(Some(root))?;
+        crate::compile::one_component("name", &name, false)?;
+        let machine = self.tools()?;
         let store = Store::new(root);
         let (mut objects, mut keys) = (vec![], vec![]);
         for part in wire::need(&req, "parts", "link request")?.arr() {
@@ -69,7 +70,7 @@ impl Toolkit {
         }
         let template = wire::texts(wire::need(&req, "link", "link request")?, system()?, "link")?;
         let job = Job::linking(&req, &name, &template, &objects, &keys)?;
-        let key = self.job_key(&job, &machine);
+        let key = self.job_key(&job, &machine)?;
         let entry = store.get_or_build(&key, |scratch| {
             self.link_into(&job, &machine, root, scratch, &name)
         })?;
@@ -122,6 +123,12 @@ impl Toolkit {
         )?;
         let path = wire::text(image, "image", "image")?;
         let symbol = wire::text(image, "symbol", "image")?;
+        // the path is written into assembler text between quotes: one that could end the quote or the line is refused
+        if path.chars().any(|c| matches!(c, '"' | '\\' | '\n' | '\r')) {
+            return Err(Refusal::bad(format!(
+                "link request: the image path {path:?} holds a quote, a backslash or a line break"
+            )));
+        }
         let bytes = fs::read(path).map_err(|e| Refusal::io("cannot read", Path::new(path), &e))?;
         let text = source_text(recipe)?
             .replace("{size_symbol}", wire::text(image, "size_symbol", "image")?)

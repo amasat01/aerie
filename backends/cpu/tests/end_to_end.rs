@@ -10,8 +10,7 @@ const ANSWER: HeaderTree = HeaderTree {
     name: "answer",
     files: &[("answer.h", b"#define ANSWER 42\n")],
 };
-const TABLE: &str =
-    r#"{"tools":{"compiler":{"rules":[{"path":"clang++"},{"path":"c++"},{"path":"g++"}]}}}"#;
+const TABLE: &str = r#"{"passed_variables":["PATH"],"tools":{"compiler":{"rules":[{"path":"clang++"},{"path":"c++"},{"path":"g++"}]}}}"#;
 const RTLD_NOW: c_int = 2;
 
 extern "C" {

@@ -81,7 +81,8 @@ impl Toolkit {
     fn witness(&self, machine: &Machine, witness: &J, root: Option<&Path>) -> Done<J> {
         let source = wire::text(witness, "source", "witness")?;
         let mut terms = vec![
-            "toolkit.witness/1".to_string(),
+            "toolkit.witness/2".to_string(),
+            machine.environment.clone(),
             source.to_string(),
             self.processor_identity(),
         ];
@@ -122,9 +123,7 @@ impl Toolkit {
     /// Builds and runs the witness; a `ToolFailed` refusal says why it could not.
     fn measure(&self, machine: &Machine, witness: &J) -> Done<String> {
         let dir = scratch_dir()?;
-        let outcome = self.measure_in(machine, witness, &dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        outcome
+        self.measure_in(machine, witness, dir.as_ref())
     }
 
     /// `measure` in the folder `dir`.

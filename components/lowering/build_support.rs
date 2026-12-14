@@ -12,9 +12,9 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     entries.sort();
     for path in entries {
         if path.is_dir() {
-            files(&path, out)
+            files(&path, out);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path)
+            out.push(path);
         }
     }
 }

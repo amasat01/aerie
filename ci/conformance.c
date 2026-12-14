@@ -98,7 +98,7 @@ static void check_cards(rx_ctx* ctx, ob_backend* lib)
     }
 }
 
-/* The machine the library's tools run on: always stated; a tool the machine lacks is its reason, and what needs the tool is not run. */
+/* The machine the library's tools run on: always stated (what needs a tool the machine lacks is not run: check_build). */
 static void check_machine(rx_ctx* ctx, ob_backend* lib, const char* own)
 {
     char buf[1 << 16], ask[128];
@@ -109,10 +109,6 @@ static void check_machine(rx_ctx* ctx, ob_backend* lib, const char* own)
         return;
     }
     pass("the machine of its own target is stated with a tools_absent member");
-    if (strstr(buf, "\"tools_absent\":null"))
-        pass("the machine has the tools of the library");
-    else
-        not_run("units built through the library's tools", "the machine lacks them (the machine's own tools_absent says which)");
 }
 
 /* A library whose manifest states a runtime door says what it is through eg_library_info. */
@@ -314,6 +310,77 @@ static void check_concurrent_renders(ob_backend* lib, const char* own)
         pass(check);
 }
 
+/* Appends the JSON string form of the text to out (quotes included) and returns the new end, or NULL when it does not fit. */
+static char* json_string(char* out, const char* end, const char* text, size_t len)
+{
+    if (out + 2 > end)
+        return NULL;
+    *out++ = '"';
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        char piece[8];
+        int n = c == '"' || c == '\\' ? snprintf(piece, sizeof piece, "\\%c", c) : c < 0x20 ? snprintf(piece, sizeof piece, "\\u%04x", c) : snprintf(piece, sizeof piece, "%c", c);
+        if (out + n + 2 > end)
+            return NULL;
+        memcpy(out, piece, (size_t)n);
+        out += n;
+    }
+    *out++ = '"';
+    return out;
+}
+
+/* A machine that has the library's tools builds a unit through them: the unit is rendered by the library (the same one the threads render),
+   its text is built, an artifact is answered, and a second call for the same unit and machine is a hit that runs no tool. A machine
+   without the tools, and a library that serves a device target (whose unit needs a device), are NOT RUN rows with the reason. */
+static void check_build(rx_ctx* ctx, ob_backend* lib, const char* own, const char* units)
+{
+    const char* check = "a unit rendered by the library is built through its tools and the same unit is then a hit";
+    char machine[1 << 16], contract[2048];
+    size_t len, lens[4] = { 0, 0, 0, 0 };
+    char ask[128];
+    snprintf(ask, sizeof ask, "{\"target\":\"%s\"}", own);
+    if (ob_machine(ctx, lib, ask, machine, sizeof machine, &len) != RX_OK) {
+        fail(check, rx_last_error(ctx));
+        return;
+    }
+    if (!strstr(machine, "\"tools_absent\":null")) {
+        not_run(check, "the machine lacks the library's tools (the machine's own tools_absent says which)");
+        return;
+    }
+    if (strcmp(own, "host") != 0 && strcmp(own, "embeddedc") != 0) {
+        not_run(check, "the library serves a device target: its unit is built by the device rows");
+        return;
+    }
+    const int64_t sinks[] = { 3 };
+    snprintf(contract, sizeof contract, RENDER_CONTRACT, "conformance_unit");
+    static char rendered[1 << 20], unit[1 << 21], answer[1 << 16];
+    if (ob_render(ctx, lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", "[]", NULL, "[]", sinks, 1, contract, strlen(contract), rendered, sizeof rendered, lens) != RX_OK) {
+        fail(check, rx_last_error(ctx));
+        return;
+    }
+    char* end = unit + sizeof unit;
+    char* at = unit + snprintf(unit, sizeof unit, "{\"name\":\"conformance_unit\",\"text\":");
+    at = json_string(at, end, rendered, lens[0]);
+    if (!at || at + len + 16 > end) {
+        fail(check, "the rendered unit does not fit the build request");
+        return;
+    }
+    at += snprintf(at, (size_t)(end - at), ",\"machine\":%s}", machine);
+    if (ob_build(ctx, lib, unit, (size_t)(at - unit), units, answer, sizeof answer, &len) != RX_OK) {
+        fail(check, rx_last_error(ctx));
+        return;
+    }
+    if (!strstr(answer, "\"artifact\":\"") || !strstr(answer, "\"hit\":false")) {
+        fail(check, "the first build answered no artifact, or a hit");
+        return;
+    }
+    if (ob_build(ctx, lib, unit, (size_t)(at - unit), units, answer, sizeof answer, &len) != RX_OK || !strstr(answer, "\"hit\":true")) {
+        fail(check, "the second build of the same unit was not a hit");
+        return;
+    }
+    pass(check);
+}
+
 /* A dump of another IR version is refused by name at the library's door, by the two entries that load a dump (lowering and rendering),
    before they read anything else of the request: the text names the version asked, so a caller sees what to regenerate. */
 static void check_dump_version_refusals(ob_backend* lib)
@@ -331,8 +398,8 @@ static void check_dump_version_refusals(ob_backend* lib)
 
 int main(int argc, char** argv)
 {
-    if (argc != 7) {
-        fprintf(stderr, "usage: conformance <library> <manifest folder> <runtime 0|1> <device 0|1> <abi-1 fixture> <contract-0 fixture>\n");
+    if (argc != 8) {
+        fprintf(stderr, "usage: conformance <library> <manifest folder> <runtime 0|1> <device 0|1> <abi-1 fixture> <contract-0 fixture> <folder for built units>\n");
         return 2;
     }
     rx_ctx* ctx = rx_ctx_new();
@@ -353,7 +420,9 @@ int main(int argc, char** argv)
     verdict(ctx, strstr(buf, target) != NULL, "the roster names the library as the table does");
     int named = ob_identity(ctx, lib, id) == RX_OK && ob_identity(ctx, lib, again) == RX_OK;
     int hex = named && strlen(id) == 64 && strspn(id, "0123456789abcdef") == 64;
-    verdict(ctx, hex && strcmp(id, again) == 0, "the identity is 64 hex digits and the same on a second ask");
+    verdict(ctx, hex && strcmp(id, again) == 0, "the identity is 64 hex digits and is answered the same twice");
+    if (hex)
+        printf("IDENTITY %s\n", id);
     /* The library's own target id: the one request of its first manifest row, in its canonical spelling. */
     const char* request = strstr(buf, "\"request\":\"");
     int own_ok = 0;
@@ -372,6 +441,7 @@ int main(int argc, char** argv)
     check_dump_version_refusals(lib);
     check_concurrent_refusals(lib, own);
     check_concurrent_renders(lib, own);
+    check_build(ctx, lib, own, argv[7]);
     if (argv[3][0] == '1') {
         check_runtime(ctx, lib, name, argv[4][0] == '1');
         check_runtime_door_version(lib);

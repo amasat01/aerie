@@ -10,6 +10,12 @@
 //! without a toolkit can therefore never answer that it runs. The decision is made here once: this script sets the cfg
 //! `device_runtime` for the library's own code and hands the root to the door package, whose build script compiles and links the
 //! objects.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a build script stops the build by panicking, and the message is what cargo prints"
+)]
+
 include!("../../components/lowering/build_support.rs");
 use toolkit::{discover, wire, Env};
 
@@ -21,7 +27,7 @@ fn toolkit_root(here: &Path) -> Option<PathBuf> {
     let table = std::fs::read_to_string(here.join("facts/tools.json")).expect("facts/tools.json");
     let spec = wire::parse("the tool table", &table).unwrap_or_else(|why| panic!("{why}"));
     let env = Env::process();
-    let machine = discover::find(&spec, &env, None, &discover::Answers::default(), &[])
+    let machine = discover::find(&spec, &env, &discover::Answers::default(), &[])
         .unwrap_or_else(|why| panic!("{why}"));
     machine.tool("compiler")?;
     let vars = discover::child_env(&spec, &env, &machine).unwrap_or_else(|why| panic!("{why}"));

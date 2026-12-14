@@ -2,6 +2,12 @@
 //! are accepted and every refusal carries the old text, over slugs, packs and wire lists (including every wire role the
 //! manifest names). The oracle is `tests/data/quantity.json`, written by raptor's
 //! `rs/support/tests/tools/gen_data_oracle.py`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use raptor_ir::quantity::quantity_check;
 use raptor_ir::record::Fault;
 use rcore::json::{self, J};

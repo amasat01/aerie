@@ -62,7 +62,7 @@ ASKS_SEGMENTED_SET = ("mix_auto_set_host",)
 RECORDED = ("pend_recorded_host", "timed_recorded_host")
 #: The lines built reversible: the reverse unit a launch of the kernel in a recorded graph takes
 #: goes in the request beside it.
-REVERSED = ("keyed_store_reversed_host",)
+REVERSED = ("keyed_store_reversed_host", "whole_sum_reversed_host")
 #: The members of a request that state the machine of the run that wrote it.
 MACHINE_MEMBERS = ("machine", "reserved_names")
 
@@ -70,6 +70,11 @@ MACHINE_MEMBERS = ("machine", "reserved_names")
 @kernel
 def keyed_store(x: Scalar, key: Index, y: Mutable[Scalar]):
     hawk.scatter(y)[key] = 2.0 * x
+
+
+@kernel
+def whole_sum(x: Scalar, a: Param, total: Mutable[Scalar]):
+    total = a * hawk.sum(x * x)
 
 
 # a name that is a keyword of the language the device text is written in:
@@ -365,6 +370,7 @@ def calls() -> list:
         ("pend_recorded_host", pend, "host", None),
         ("timed_recorded_host", timed, "host", None),
         ("keyed_store_reversed_host", keyed_store, "host", None),
+        ("whole_sum_reversed_host", whole_sum, "host", None),
         ("double_device", double, "cuda", None),
     ]
 
@@ -392,7 +398,6 @@ def written(name: str, one, target: str, settings) -> dict:
                 options={},
                 opt_level="",
                 root=pathlib.Path(root),
-                sizes=None,
                 tools_needed=False,
                 recordings=bundle._recordings(
                     [one], STEPS_PER_RECORD if name in RECORDED else None, reverse=name in REVERSED

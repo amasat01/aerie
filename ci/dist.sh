@@ -4,7 +4,8 @@
 # Usage: sh ci/dist.sh   (from the repository root; the build needs the AERIE_*_HEADERS variables the gate exports)
 # aerie.json is the manifest source of the library with the door number (contract/aerie.h, the one source of it) and the version
 # of ci/version.sh put in. A manifest source may hold a line `@RUNTIME@`: it becomes the runtime member when the built library
-# carries the runtime door (it defines eg_ctx_new), else the line is dropped, so the manifest states what the library has.
+# carries the runtime door (it defines eg_ctx_new), else the line is dropped. What the library must carry is stated apart from the library
+# (ci/backends.sh, backend_runtime_expected): a library that disagrees stops this script, so the manifest cannot just follow a lost door.
 set -e
 cd "$(dirname "$0")/.."
 . ./ci/export_rules.sh
@@ -20,7 +21,10 @@ for id in $(backend_ids); do
   rm -rf "$folder"; mkdir -p "$folder"
   cp target/release/lib$name.$ext "$folder/"
   cp -R backends/$id/facts "$folder/facts"
-  if [ "$(defined_names "$folder/lib$name.$ext" | door_mode)" = "with the device runtime" ]; then
+  if [ "$(defined_names "$folder/lib$name.$ext" | door_mode)" = "with the device runtime" ]; then have=yes; else have=no; fi
+  [ "$have" = "$(backend_runtime_expected "$id")" ] \
+    || { echo "RED: lib$name.$ext carries the runtime door: $have, its manifest source and the machine's toolkit say: $(backend_runtime_expected "$id")" >&2; exit 1; }
+  if [ "$have" = yes ]; then
     runtime='s/@RUNTIME@/"runtime": "eagle-door\/1",/'
   else
     runtime='/@RUNTIME@/d'

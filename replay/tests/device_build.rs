@@ -6,6 +6,12 @@
 //!
 //! A line the old code refused (an unknown optimisation level) must be refused by the facts question too; for such a line what is
 //! compared is that both refuse, not their words, which are each side's own.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use aether_writers::contract::{Contract, Json};
 
 /// The recorded old behaviour, one JSON line for each combination: fixed reference data of the build rules, which no tool of this
@@ -87,7 +93,7 @@ fn the_image_form_and_the_compile_of_every_recorded_combination_are_the_old_ones
             _ => false,
         };
         if good {
-            equal += 1
+            equal += 1;
         } else if shown.len() < 5 {
             shown.push(line.to_string());
         }

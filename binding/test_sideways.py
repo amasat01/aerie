@@ -10,11 +10,11 @@ import tempfile
 
 HOST_COMPILER = "c++ || Apple clang version 21.0.0 || 0"
 HOST_STATED = (
-    '{"headers": "roots", "isa": "arm64", "l1d_bytes": 131072, "l2_bytes": 16777216,'
+    '{"headers": "roots", "gcc": false, "isa": "arm64", "l1d_bytes": 131072, "l2_bytes": 16777216,'
     ' "cache_source": "stated"}'
 )
 CUDA_COMPILER = "/usr/local/cuda/bin/nvcc || Cuda compilation tools, release 12.6, V12.6.77 || 0"
-CUDA_STATED = '{"device_arch": "sm_80"}'
+CUDA_STATED = '{"device_release": "12.6", "device_arch": "sm_80"}'
 # for each library: the target it serves, the compiler and stated machine of its facts question,
 # and the documents it ships
 ASKS = {

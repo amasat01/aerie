@@ -21,6 +21,7 @@ use raptor_wings::team::WarpEntry;
 impl DeviceCard {
     /// The build numbers of the device, with the caller's settings at their defaults. The device text has no tile, no uniform run
     /// and no blend.
+    #[must_use]
     pub fn build(&self) -> Build {
         Build {
             form: FormSettings {
@@ -144,6 +145,7 @@ impl DeviceCard {
     /// The route of a contraction of the scalar type `scalar` (`float32` or `float64`) on the architecture `arch`: the row of the
     /// card's thread box rows for that architecture and type that states a route, else the card's route for the type, else
     /// `Gemm`. A row matches on architecture and type only: the library is told no device name.
+    #[must_use]
     pub fn contraction_route(&self, arch: &str, scalar: &str) -> ContractionRoute {
         let word = self
             .box_rows
@@ -237,7 +239,7 @@ pub struct BoxTile {
 const BOX_SCALARS: [&str; 2] = ["float64", "float32"];
 
 /// Splits the device's `thread_box` section: the lane counts by scalar type and the rest of the section's keys, left in the keys.
-fn split_thread_box<'a>(json: &'a Json) -> Result<(Json, Keys<'a>), Refusal> {
+fn split_thread_box(json: &Json) -> Result<(Json, Keys<'_>), Refusal> {
     let mut keys = Keys::of(json, "thread_box")?;
     let mut lanes = vec![];
     for scalar in BOX_SCALARS {
@@ -844,8 +846,8 @@ mod tests {
     }
 
     /// Oracle: the old rule of the warp form: a float32 row always, a float64 row only where the architecture's FP64 rate is at least
-    /// an eighth of its FP32 rate (sm_80 and sm_90 at 1:2; sm_61 at 1:32 and sm_89 at 1:64 are not), the default architecture being
-    /// sm_61.
+    /// an eighth of its FP32 rate (`sm_80` and `sm_90` at 1:2; `sm_61` at 1:32 and `sm_89` at 1:64 are not), the default architecture being
+    /// `sm_61`.
     #[test]
     fn a_double_warp_row_is_kept_only_where_fp64_is_fast() {
         let card = shipped();
@@ -873,7 +875,7 @@ mod tests {
             ),
             (r#"[[1, 32, "float32", []]]"#, "a kind is not text"),
             (r#"[["eigh", 32, "float32", [1]]]"#, "an output is not text"),
-            (r#"{}"#, "not a list"),
+            (r"{}", "not a list"),
         ] {
             let broken = text.replacen(rows, bad, 1);
             assert_ne!(broken, text);
@@ -998,6 +1000,7 @@ mod tests {
     fn facts_of_arch(arch: Option<&str>, stated: &[(String, String)]) -> String {
         let machine = Stated {
             device_arch: arch.map(String::from),
+            device_release: Some("12.6".into()),
             ..Stated::default()
         };
         let compiler =
@@ -1074,7 +1077,7 @@ mod tests {
     }
 
     /// Oracle: the old tests of the class choice (`test_build_cards.py`): with a class measured on capability 70 beside the shipped
-    /// one, sm_61 is its own class, sm_75 (FP64 1:32, 1024 threads) is one step from Pascal and sm_80 (1:2, 2048 threads) is nearest
+    /// one, `sm_61` is its own class, `sm_75` (FP64 1:32, 1024 threads) is one step from Pascal and `sm_80` (1:2, 2048 threads) is nearest
     /// the class of capability 70.
     #[test]
     fn the_answer_names_the_wide_class_nearest_the_architecture_of_the_device_facts() {

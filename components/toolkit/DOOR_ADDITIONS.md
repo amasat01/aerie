@@ -150,9 +150,12 @@ the bytes (`include_bytes!`); a served tree is written once under `<root>/header
 
 ## 5. The tool table (`facts/tools.json` of each AERIE; data only)
 
-`{"tools": {name: {"rules": [...], "fix": "<how to put the tool in place>", "identity_args": ["--version"], "probes": [...]}},
+`{"passed_variables": [names], "tools": {name: {"rules": [...], "fix": "<how to put the tool in place>", "identity_args": ["--version"], "probes": [...]}},
 "process_env": {...}, "limits": {...}}`; tools are found in the table's order and a tool may use an earlier one.
 
+- `passed_variables`: the variables of the process that the tools are given, in the order of the key. Every other variable is left
+  out; each of these, set or unset, is a term of the key of what a tool makes, so an empty value and an absent variable are two terms.
+  The member is required; a table without it is refused by name. The toolkit holds no list of its own.
 - Rules, tried in order: `{"env": "VAR", "required": bool, "first_word": bool}` (required: an explicit override, refuses when it does
   not resolve; first_word: the first word of the value, as `$CXX` is), `{"path": "name"}` (on `PATH`), `{"env_flag": {"var", "flags":
   [...]}}` (the value after a flag inside a variable that holds flags), `{"tool": "other"}`; any rule may add `"dir_child": "g++"`

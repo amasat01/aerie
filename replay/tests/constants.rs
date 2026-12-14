@@ -1,5 +1,11 @@
 //! The constants the core owns equal the values the front end imports. The oracle is `tests/data/constants.json`, written by raptor's
 //! `rs/support/tests/tools/gen_data_oracle.py` from `raptor.ir`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use raptor_ir::consts::names;
 use rcore::json::{self, J};
 use std::fs;

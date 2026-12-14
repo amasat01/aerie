@@ -21,6 +21,19 @@ backend_runtime() {
   else echo never; fi
 }
 
+# Whether the library of backend $1 must carry the runtime door, from the manifest source and the machine and never from the built library:
+# `yes` when the source states the runtime, `no` when it does not, and for a source with the @RUNTIME@ line `yes` exactly when a CUDA
+# toolkit is found the way the library's build script finds it (HAWK_NVCC, else nvcc on PATH; HAWK_DEVICE_COMPILER=nvrtc selects none).
+backend_runtime_expected() {
+  case $(backend_runtime "$1") in
+    always) echo yes ;;
+    never) echo no ;;
+    *)
+      if [ "${HAWK_DEVICE_COMPILER:-}" != nvrtc ] && { [ -n "${HAWK_NVCC:-}" ] || command -v nvcc >/dev/null 2>&1; }; then echo yes; else echo no; fi
+      ;;
+  esac
+}
+
 # The folder of the backend whose first target has entry $1 (host or device): the one the binding's tests open for that kind.
 backend_with_entry() {
   grep -l "\"entry\": \"$1\"" backends/*/aerie.json | head -1 | xargs dirname | xargs basename

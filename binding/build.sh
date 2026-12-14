@@ -19,8 +19,6 @@ repo=$(cd "$here/.." && pwd)
 # (eagle/door/eg_door.h) and the DLPack header it vendors (plugin/dlpack.h), and the fixtures' sources are its door's own.
 : "${AERIE_EAGLE_SRC:?set AERIE_EAGLE_SRC to the eagle source root}"
 eagle=$AERIE_EAGLE_SRC
-# the vendored dlpack.h spells <cstdint>; the door repository's own C shim folder maps that name to <stdint.h>
-shim=$eagle/eagle/door/test/c_shim
 raptor=${RAPTOR:-$repo/../raptor}
 lib=${RX_LIB:-$raptor/target/release/libraptor_wings.a}
 inc=${RX_INC:-$raptor/rs/ir/include}
@@ -38,7 +36,7 @@ mkdir -p "$here/build"
 "$gen" $hdrs --header "$repo/contract/aerie.h" --generated "$here/build/_aerie.c"
 for f in "$here/build/_aerie.c" "$here/template/types.c" "$here/template/door.c" "$repo/loader/loader.c"; do
   # shellcheck disable=SC2086
-  clang $san -std=c11 -O2 -fPIC -Wall -Wextra -Werror -I"$here/template" -I"$inc" -I"$wings_inc" -I"$repo/contract" -I"$eagle" -I"$shim" -I"$py" -c "$f" -o "$here/build/$(basename "$f" .c).o"
+  clang $san -std=c11 -O2 -fPIC -Wall -Wextra -Werror -I"$here/template" -I"$inc" -I"$wings_inc" -I"$repo/contract" -I"$eagle" -I"$py" -c "$f" -o "$here/build/$(basename "$f" .c).o"
 done
 # The link leaves unresolved symbols to the import (dynamic lookup, a version script), so a static library older than the headers the
 # wrappers were generated from would only fail when the module loads. Every rx_ / rw_ function the objects call must be defined by it.

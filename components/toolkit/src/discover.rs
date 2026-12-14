@@ -2,18 +2,17 @@
 //! `PATH`, a flag inside another variable, another tool), then the probes that state its identity and facts. Nothing here names a
 //! tool: the table does. A rule that cannot be satisfied falls through to the next, except an environment variable marked
 //! `required`, which is an explicit override and refuses when it does not resolve.
-use crate::refusal::{Done, Kind, Refusal};
+use crate::refusal::{Done, Refusal};
 use crate::registry::{names, Grammar};
 use crate::run;
 use crate::shellwords;
-use crate::store::{Built, Store};
 use crate::wire;
 use rcore::json::J;
 use rcore::sha256;
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 /// The environment variables of a discovery, a snapshot so a test can state its own. The snapshot of the process environment is
@@ -85,7 +84,9 @@ impl Env {
 pub struct Tool {
     /// The absolute path of the executable.
     pub path: PathBuf,
-    /// `<path>||<first line of its version text>||<16 hex digits of the whole text>`.
+    /// `<path>||<first line of its version text>||<16 hex digits of the resolved path and the whole text>`: what the tool says it is,
+    /// and where the file it really is lives, so a stub, a wrapper or a link that stays while the compiler behind it changes does not
+    /// keep the identity.
     pub identity: String,
     /// The probe results by probe name.
     pub facts: Vec<(String, J)>,
@@ -100,6 +101,8 @@ pub struct Machine {
     pub replaced: Vec<(String, String)>,
     /// Why a tool is missing (every missing tool's reason, in order), `None` when all are found or replaced.
     pub absent: Option<String>,
+    /// The digest of the environment the tools run under (the table's `passed_variables`): a term of every key whose result a tool made.
+    pub environment: String,
 }
 
 impl Machine {
@@ -163,13 +166,8 @@ fn swap_of(spec: &J, env: &Env, name: &str) -> Done<Option<Swap>> {
 ///
 /// # Errors
 /// Refuses a table that is malformed.
-pub fn find(
-    spec: &J,
-    env: &Env,
-    root: Option<&Path>,
-    answers: &Answers,
-    grammars: &[(&str, Grammar)],
-) -> Done<Machine> {
+pub fn find(spec: &J, env: &Env, answers: &Answers, grammars: &[(&str, Grammar)]) -> Done<Machine> {
+    let passed = passed_variables(spec)?;
     let mut machine = Machine::default();
     let mut missing: Vec<String> = vec![];
     for (name, tool_spec) in wire::need(spec, "tools", "tool table")?.obj() {
@@ -182,7 +180,7 @@ pub fn find(
             continue;
         }
         let found = match locate(name, tool_spec, env, &machine)? {
-            Ok(path) => describe(&path, tool_spec, env, root, answers, grammars)?,
+            Ok(path) => describe(&path, tool_spec, env, &passed, answers, grammars)?,
             Err(reason) => Err(reason),
         };
         match (found, swap) {
@@ -192,6 +190,7 @@ pub fn find(
         }
     }
     machine.absent = (!missing.is_empty()).then(|| missing.join("; "));
+    machine.environment = environment_digest(env, &passed);
     Ok(machine)
 }
 
@@ -330,11 +329,14 @@ fn resolve(value: &str, child: Option<&str>, env: &Env) -> Option<PathBuf> {
     found.and_then(|p| std::path::absolute(p).ok())
 }
 
-/// The key of a probe answer: the executable (path, size, modification time) and the arguments it was asked.
-type AnswerKey = (PathBuf, u64, u128, Vec<String>);
+/// The key of a probe answer: the executable (path, size, modification time), the arguments it was asked and the digest of the
+/// environment it was asked under.
+type AnswerKey = (PathBuf, u64, u128, Vec<String>, String);
 
-/// The probe answers of one toolkit: the same executable asked the same arguments answers once for as long as the toolkit lives.
-/// Each toolkit owns its own, so forgetting the answers of one leaves every other toolkit of the process undisturbed.
+/// The probe answers of one toolkit: the same executable asked the same arguments under the same environment answers once for as
+/// long as the toolkit lives. Each toolkit owns its own, so forgetting the answers of one leaves every other toolkit of the process
+/// undisturbed. Nothing is kept across processes: a stub's file stays the same while the compiler behind it changes (`xcode-select`,
+/// a shim), so no property of the file can say a kept answer still holds, and asking costs about a tenth of a second per process.
 #[derive(Debug, Default)]
 pub struct Answers(Mutex<HashMap<AnswerKey, String>>);
 
@@ -359,16 +361,14 @@ impl Answers {
     }
 }
 
-/// The standard output of `<path> <args>`, or why it did not run: the operating system's error when it could not be started,
-/// else the exit code and the tool's own complaint. A success is memoised per executable in `answers` and, when `root` is
-/// given, kept in the store under it, keyed on the executable's path, size and modification time, the arguments, the release
-/// of the operating system and the values of [`ANSWER_VARIABLES`], so a fresh process and a second process do not ask the tool again, and neither a replaced executable
-/// nor an updated system reads the old answer. Where the system's release cannot be asked, the answer is not kept.
+/// The standard output of `<path> <args>` under the closed environment of `env`, or why it did not run: the operating system's
+/// error when it could not be started, else the exit code and the tool's own complaint. A success is memoised per executable,
+/// arguments and environment in `answers`.
 fn probe(
     path: &Path,
     args: &[String],
     env: &Env,
-    root: Option<&Path>,
+    passed: &[String],
     answers: &Answers,
 ) -> Result<String, String> {
     let unreadable = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
@@ -379,106 +379,65 @@ fn probe(
         .duration_since(UNIX_EPOCH)
         .map_err(|e| unreadable(&e))?
         .as_nanos();
-    let key = (path.to_path_buf(), meta.len(), mtime, args.to_vec());
+    let key = (
+        path.to_path_buf(),
+        meta.len(),
+        mtime,
+        args.to_vec(),
+        environment_digest(env, passed),
+    );
     if let Some(hit) = answers.recall(&key) {
         return Ok(hit);
     }
-    let ask = || {
-        let mut command = vec![path.display().to_string()];
-        command.extend_from_slice(args);
-        let done = run::run(&command, env.vars(), 0, run::PROBE_SECONDS).map_err(|r| r.message)?;
-        if done.code == Some(0) {
-            return Ok(done.stdout);
-        }
+    let mut command = vec![path.display().to_string()];
+    command.extend_from_slice(args);
+    let done =
+        run::run(&command, &closed(env, passed), 0, run::PROBE_SECONDS).map_err(|r| r.message)?;
+    if done.code != Some(0) {
         let code = done
             .code
             .map_or("no exit code".to_string(), |c| format!("exit {c}"));
-        Err(format!("{code}: {}", done.stderr.trim()))
-    };
-    let answer = match (root, system_release()) {
-        (Some(root), Some(release)) => kept(root, release, env, &key, ask)?,
-        _ => ask()?,
-    };
-    answers.remember(key, answer.clone());
-    Ok(answer)
-}
-
-/// The release of the running operating system (`uname -rv`), asked once per process; `None` where it cannot be asked.
-/// A tool's answer can depend on the system it runs on (a compiler states its target with the system's release), so a kept
-/// answer belongs to one release.
-fn system_release() -> Option<&'static str> {
-    static RELEASE: OnceLock<Option<String>> = OnceLock::new();
-    RELEASE
-        .get_or_init(|| {
-            let done = std::process::Command::new("uname")
-                .arg("-rv")
-                .output()
-                .ok()?;
-            let text = String::from_utf8(done.stdout).ok()?;
-            (done.status.success() && !text.trim().is_empty()).then(|| text.trim().to_string())
-        })
-        .as_deref()
-}
-
-/// The variables whose value changes what a compiler states, and so belong to the key of a kept probe answer. Every other variable
-/// is left out on purpose: the key states what the answer depends on, not the whole environment.
-///
-/// | variable | what it changes |
-/// |---|---|
-/// | `DEVELOPER_DIR` | the toolchain the system's compiler stub runs, so its version text |
-/// | `SDKROOT` | the platform SDK the compiler reads; its predefined macros, or a refusal when the SDK is missing |
-/// | `MACOSX_DEPLOYMENT_TARGET` | the `__ENVIRONMENT_*_VERSION_MIN_REQUIRED__` predefined macros of the macro dump |
-const ANSWER_VARIABLES: [&str; 3] = ["DEVELOPER_DIR", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET"];
-
-/// The answer of `ask` for the probe `key` on the system of `release` under the values `env` gives [`ANSWER_VARIABLES`], kept as a slot of the store under `root/probes`: built
-/// once however many processes ask, published whole. A failed probe leaves no slot. A store that cannot be used (a read-only
-/// root) costs only the keeping.
-fn kept(
-    root: &Path,
-    release: &str,
-    env: &Env,
-    key: &AnswerKey,
-    ask: impl Fn() -> Result<String, String>,
-) -> Result<String, String> {
-    let (path, size, mtime, args) = key;
-    let mut terms = vec![
-        path.display().to_string(),
-        size.to_string(),
-        mtime.to_string(),
-        release.to_string(),
-    ];
-    // A set variable and an unset one are different terms, so an empty value is not read as absent.
-    terms.extend(
-        ANSWER_VARIABLES
-            .iter()
-            .map(|name| match env.vars().get(*name) {
-                Some(value) => format!("{name}={value}"),
-                None => format!("-{name}"),
-            }),
-    );
-    terms.extend_from_slice(args);
-    let slot = sha256::hex(terms.join("\0").as_bytes());
-    let failed = std::cell::RefCell::new(None);
-    let entry = Store::new(&root.join("probes")).keep(&slot, |_| {
-        ask()
-            .map_err(|why| {
-                *failed.borrow_mut() = Some(why);
-                Refusal::new(Kind::ToolFailed, "the probe failed")
-            })
-            .map(|text| Built {
-                files: vec![],
-                meta: wire::s(&text),
-            })
-    });
-    match (entry, failed.into_inner()) {
-        (Ok(slot), _) => slot
-            .meta
-            .str()
-            .map(String::from)
-            .ok_or_else(|| "a kept probe answer is not text".to_string()),
-        (Err(_), Some(why)) => Err(why),
-        (Err(_), None) => ask(),
+        return Err(format!("{code}: {}", done.stderr.trim()));
     }
+    answers.remember(key, done.stdout.clone());
+    Ok(done.stdout)
+}
+
+/// The variables the table states that its tools are given (member `passed_variables`): every other variable of the process is left
+/// out (the tool runs in a stated environment, not the one it happens to be started from), and each of these, set or unset, is a
+/// term of the key of what the tool makes. The list is the backend's: the base names no compiler's variable.
+///
+/// # Errors
+/// Refuses a table that does not state the member or whose member is not a list of names.
+fn passed_variables(spec: &J) -> Done<Vec<String>> {
+    wire::need(spec, "passed_variables", "the tool table")?;
+    wire::texts(spec, "passed_variables", "the tool table")
+}
+
+/// The variables a tool is also given that change where it works and not what it makes, so they are not in the key: the folder
+/// of its temporary files, the home folder it reads settings from and the folders its own shared libraries are found in.
+const PLUMBING_VARIABLES: [&str; 3] = ["HOME", "TMPDIR", "LD_LIBRARY_PATH"];
+
+/// The environment of a tool before the table's adjustments: the variables of `env` that the table `passed` states or plumbing.
+fn closed(env: &Env, passed: &[String]) -> HashMap<String, String> {
+    env.vars()
+        .iter()
+        .filter(|(name, _)| passed.contains(name) || PLUMBING_VARIABLES.contains(&name.as_str()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// The digest of the values `env` gives the `passed` variables, in the table's order. A variable that is set and one that is unset are different terms, so
+/// an empty value is not read as absent.
+fn environment_digest(env: &Env, passed: &[String]) -> String {
+    let terms: Vec<String> = passed
+        .iter()
+        .map(|name| match env.vars().get(name) {
+            Some(value) => format!("{name}={value}"),
+            None => format!("-{name}"),
+        })
+        .collect();
+    sha256::hex(terms.join("\0").as_bytes())
 }
 
 /// The identity of the tool at `path` and the facts of its probes, or the reason it cannot be asked.
@@ -486,7 +445,7 @@ fn describe(
     path: &Path,
     spec: &J,
     env: &Env,
-    root: Option<&Path>,
+    passed: &[String],
     answers: &Answers,
     grammars: &[(&str, Grammar)],
 ) -> Done<Result<Tool, String>> {
@@ -494,7 +453,7 @@ fn describe(
         Some(_) => wire::texts(spec, "identity_args", "tool")?,
         None => vec!["--version".to_string()],
     };
-    let text = match probe(path, &args, env, root, answers) {
+    let text = match probe(path, &args, env, passed, answers) {
         Ok(text) => text,
         Err(why) => {
             return Ok(Err(format!(
@@ -505,12 +464,23 @@ fn describe(
         }
     };
     let first = text.lines().next().unwrap_or("").trim();
-    let digest = &sha256::hex(text.as_bytes())[..16];
+    let real = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(e) => return Ok(Err(format!("{}: {e}", path.display()))),
+    };
+    let digest = &sha256::hex(format!("{}\0{text}", real.display()).as_bytes())[..16];
     let identity = format!("{}||{first}||{digest}", path.display());
     let mut facts = vec![];
     for p in spec.get("probes").map_or(&[][..], J::arr) {
         let name = wire::text(p, "name", "probe")?;
-        let answer = probe(path, &wire::texts(p, "args", "probe")?, env, root, answers).ok();
+        let answer = probe(
+            path,
+            &wire::texts(p, "args", "probe")?,
+            env,
+            passed,
+            answers,
+        )
+        .ok();
         facts.push((
             name.to_string(),
             read_probe(p, answer.as_deref(), grammars)?,
@@ -574,14 +544,14 @@ fn numbers_after(text: &str, marker: &str) -> Vec<u64> {
         .collect()
 }
 
-/// The environment a tool of `machine` runs under: `env` as the table's `process_env` adjusts it: `strip_flags` takes a flag and
-/// its value out of the listed variables (the one on the command line is the only one), `remove` drops variables, `path_prepend`
+/// The environment a tool of `machine` runs under: the closed environment of `env` (the table's `passed_variables`) as the table's `process_env` adjusts it: `strip_flags` takes a flag and
+/// its value out of the listed variables (the one on the command line is the only one), `path_prepend`
 /// puts the folder of a tool first on `PATH` and `root_of` names a variable that is the folder above that folder.
 ///
 /// # Errors
 /// Refuses with a [`Refusal`](crate::refusal::Refusal) that names what is wrong with the request or the tool.
 pub fn child_env(spec: &J, env: &Env, machine: &Machine) -> Done<HashMap<String, String>> {
-    let mut vars = env.vars().clone();
+    let mut vars = closed(env, &passed_variables(spec)?);
     let Some(rules) = spec.get("process_env") else {
         return Ok(vars);
     };
@@ -596,9 +566,6 @@ pub fn child_env(spec: &J, env: &Env, machine: &Machine) -> Done<HashMap<String,
                 vars.insert(var, rest);
             }
         }
-    }
-    for var in wire::texts(rules, "remove", "process_env")? {
-        vars.remove(&var);
     }
     for name in wire::texts(rules, "path_prepend", "process_env")? {
         let dir = tool_dir(machine, &name)?;
@@ -639,79 +606,6 @@ pub fn stated(tool: &Tool) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Oracle: the count of questions the asker was put; a kept answer is read without asking.
-    #[test]
-    fn a_kept_probe_answer_is_not_read_on_another_release_of_the_system() {
-        let root = std::env::temp_dir().join(format!("toolkit_release_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let env = Env::from_pairs(&[]);
-        let key = (PathBuf::from("/tool"), 1, 2, vec!["--version".to_string()]);
-        let asked = std::cell::Cell::new(0);
-        let ask = |text: &'static str| {
-            asked.set(asked.get() + 1);
-            Ok(text.to_string())
-        };
-        assert_eq!(
-            kept(&root, "release a", &env, &key, || ask("on a")).unwrap(),
-            "on a"
-        );
-        assert_eq!(
-            kept(&root, "release a", &env, &key, || ask("unasked")).unwrap(),
-            "on a"
-        );
-        assert_eq!(asked.get(), 1);
-        assert_eq!(
-            kept(&root, "release b", &env, &key, || ask("on b")).unwrap(),
-            "on b"
-        );
-        assert_eq!(asked.get(), 2);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// Oracle: the count of questions the asker was put; a kept answer is read without asking.
-    #[test]
-    fn a_kept_probe_answer_is_not_read_under_another_value_of_a_variable_that_changes_it() {
-        let root = std::env::temp_dir().join(format!("toolkit_variable_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let key = (PathBuf::from("/tool"), 1, 2, vec!["-dM".to_string()]);
-        let asked = std::cell::Cell::new(0);
-        let ask = |text: &'static str| {
-            asked.set(asked.get() + 1);
-            Ok(text.to_string())
-        };
-        let kept_under = |pairs: &[(&str, &str)], text: &'static str| {
-            kept(&root, "release", &Env::from_pairs(pairs), &key, || {
-                ask(text)
-            })
-            .unwrap()
-        };
-        assert_eq!(
-            kept_under(&[("MACOSX_DEPLOYMENT_TARGET", "12.0")], "on 12"),
-            "on 12"
-        );
-        assert_eq!(
-            kept_under(&[("MACOSX_DEPLOYMENT_TARGET", "12.0")], "unasked"),
-            "on 12"
-        );
-        assert_eq!(asked.get(), 1);
-        assert_eq!(
-            kept_under(&[("MACOSX_DEPLOYMENT_TARGET", "13.0")], "on 13"),
-            "on 13"
-        );
-        assert_eq!(kept_under(&[("SDKROOT", "/sdk")], "sdk"), "sdk");
-        assert_eq!(kept_under(&[("DEVELOPER_DIR", "/dev")], "dev"), "dev");
-        assert_eq!(
-            kept_under(&[("MACOSX_DEPLOYMENT_TARGET", "")], "empty"),
-            "empty"
-        );
-        assert_eq!(kept_under(&[], "none"), "none");
-        assert_eq!(asked.get(), 6);
-        // a variable no compiler answer depends on does not split the kept answer
-        assert_eq!(kept_under(&[("HOME", "/h")], "unasked"), "none");
-        assert_eq!(asked.get(), 6);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
 
     #[test]
     fn flags_are_read_and_removed_in_both_forms() {

@@ -1,6 +1,12 @@
 //! A caller's data documents travel in the request: stating the shipped text of every document changes no answer, and one
 //! changed number moves the decision it governs. The answers come from the library's lowering over the kernels of the typed
 //! fixture.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod typed;
 use aerie_cpu_lib::card::host_build_of;
 use aerie_cpu_lib::host_facts::host_fusion;
@@ -453,6 +459,9 @@ fn record(headers: bool, cards: &[(&str, String)]) -> String {
     let mut members = vec![];
     if headers {
         members.push(("headers".to_string(), Json::Str("roots".into())));
+        members.push(("gcc".to_string(), Json::Bool(false)));
+    } else {
+        members.push(("device_release".to_string(), Json::Str("12.6".into())));
     }
     let docs = cards
         .iter()

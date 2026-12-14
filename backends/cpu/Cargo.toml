@@ -21,3 +21,6 @@ rcore = { path = "../../../raptor/rs/core" }
 [build-dependencies]
 toolkit = { path = "../../components/toolkit" }
 rcore = { path = "../../../raptor/rs/core" }
+
+[lints]
+workspace = true

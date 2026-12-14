@@ -61,9 +61,17 @@ fn facts_of(target: Target, cards: &[(String, String)]) -> String {
         Target::Host => (
             "host",
             HOST_COMPILER,
-            vec![("headers".to_string(), Json::Str("roots".into()))],
+            // the fake host compiler is clang: its predefined macros state no GCC
+            vec![
+                ("headers".to_string(), Json::Str("roots".into())),
+                ("gcc".to_string(), Json::Bool(false)),
+            ],
         ),
-        Target::Device => ("cuda", DEVICE_COMPILER, vec![]),
+        Target::Device => (
+            "cuda",
+            DEVICE_COMPILER,
+            vec![("device_release".to_string(), Json::Str("12.6".into()))],
+        ),
     };
     if !cards.is_empty() {
         let docs = cards
@@ -92,18 +100,12 @@ fn target_of(call: &Call) -> Target {
     }
 }
 
-/// The request of the call for `target`, with the data documents `cards` stated in it (none: the shipped ones). `exports_block`
-/// asks for the self-check block in the unit texts, as a text compiled alone does.
-pub fn request_for(
-    call: &Call,
-    target: Target,
-    cards: &[(String, String)],
-    exports_block: bool,
-) -> KernelRequest {
+/// The members of the call's request for `target`, with the data documents `cards` stated in it: the request as the front end states
+/// it, with its one target and the facts the library of that target answers for the test's machine.
+fn members_of(call: &Call, target: Target, cards: &[(String, String)]) -> Vec<(String, Json)> {
     let Json::Obj(mut members) = call.request.clone() else {
         panic!("{}: the request is an object", call.name);
     };
-    let cards = own_cards(target, cards);
     members.retain(|(name, _)| name != "targets");
     members.push((
         "targets".into(),
@@ -114,9 +116,22 @@ pub fn request_for(
         "facts".into(),
         Json::Obj(vec![(
             format!("{target:?}"),
-            Json::Str(facts_of(target, &cards)),
+            Json::Str(facts_of(target, cards)),
         )]),
     ));
+    members
+}
+
+/// The request of the call for `target`, with the data documents `cards` stated in it (none: the shipped ones). `exports_block`
+/// asks for the self-check block in the unit texts, as a text compiled alone does.
+pub fn request_for(
+    call: &Call,
+    target: Target,
+    cards: &[(String, String)],
+    exports_block: bool,
+) -> KernelRequest {
+    let cards = own_cards(target, cards);
+    let members = members_of(call, target, &cards);
     let mut request =
         KernelRequest::from_json(&Json::Obj(members).to_text()).expect("the request reads");
     // the door takes the image format of a device build from the machine the front end states
@@ -126,9 +141,31 @@ pub fn request_for(
     request
 }
 
+/// A change to the members of a request.
+#[allow(
+    dead_code,
+    reason = "only the file that sweeps malformed requests uses it"
+)]
+pub type Mutation<'a> = &'a dyn Fn(&mut Vec<(String, Json)>);
+
+/// What the host library answers to the call's request after `mutate` has changed its members (a malformed request), or the reason
+/// of the refusal, which is the request reader's or the lowering's.
+#[allow(
+    dead_code,
+    reason = "only the file that sweeps malformed requests uses it"
+)]
+pub fn lowered_after(call: &Call, mutate: Mutation) -> Result<KernelAnswer, String> {
+    let mut members = members_of(call, Target::Host, &[]);
+    mutate(&mut members);
+    let request =
+        KernelRequest::from_json(&Json::Obj(members).to_text()).map_err(|why| why.reason)?;
+    run(call, &request)
+}
+
 /// What the library of the request's one target answers to `request` over the nodes of the call's dump, or its refusal's reason.
 pub fn run(call: &Call, request: &KernelRequest) -> Result<KernelAnswer, String> {
-    let target = request.targets[0];
+    // a request that names no target is lowered by the host library, which must refuse it
+    let target = request.targets.first().copied().unwrap_or(Target::Host);
     let ctx = rx_ctx_new();
     // SAFETY: `ctx` is the live context just made; the dump and the handle buffer outlive the calls.
     let loaded = unsafe {
@@ -140,7 +177,7 @@ pub fn run(call: &Call, request: &KernelRequest) -> Result<KernelAnswer, String>
             call.dump.len(),
             handles.as_mut_ptr(),
             handles.len(),
-            &mut n,
+            &raw mut n,
         )
     };
     assert_eq!(loaded, RX_OK, "{}: the dump loads", call.name);

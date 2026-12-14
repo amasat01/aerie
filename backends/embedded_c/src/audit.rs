@@ -119,7 +119,7 @@ fn file_hits(file: &str, text: &str, own_header: &str) -> Vec<String> {
     let mut hit = |line: usize, rule: &str, what: &str| {
         hits.push(format!(
             "{file}: the C target refuses line {line} under {rule}: {what}"
-        ))
+        ));
     };
     for line in comment_lines(text) {
         hit(line, "audit.comment", "a // comment; block comments only");
@@ -184,7 +184,10 @@ mod tests {
     /// Oracle: the rule list in the module text; the clean unit has no hit.
     #[test]
     fn a_clean_unit_has_no_hit() {
-        assert!(audit(CLEAN, "/* u.h */\n", "u").is_empty());
+        assert_eq!(
+            audit(CLEAN, "/* u.h */\n", "u"),
+            [] as [std::string::String; 0]
+        );
     }
 
     /// Oracle: one text per rule, each naming its rule.
@@ -207,6 +210,9 @@ mod tests {
     /// Oracle: words inside block comments and string literals are prose, not code.
     #[test]
     fn prose_is_not_read_as_code() {
-        assert!(audit("/* malloc goto */\nchar *s = \"free\";\n", "", "u").is_empty());
+        assert_eq!(
+            audit("/* malloc goto */\nchar *s = \"free\";\n", "", "u"),
+            [] as [std::string::String; 0]
+        );
     }
 }

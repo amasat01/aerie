@@ -95,6 +95,38 @@ def check_formula(door, done):
     kernel.close()
 
 
+def check_plan_after_call(door, done, raises):
+    """Row: a plan of a launch recipe stays bound to buffers the framework took back, so Python
+    does not launch, clear or run it, before or after the recipe is freed.
+    """
+    kernel = Kernel(door, "axpb", 0xA1, N)
+    door.bind(
+        kernel.plan, [], [], [kernel.slot["a"], kernel.slot["b"]], [uniform(2.0), uniform(1.0)]
+    )
+    number = door.launch_recipe(kernel.plan, [kernel.slot["x"]], [kernel.slot["y"]])
+    x = np.arange(float(N))
+    (got,) = call(number, [((N,), np.float64)], jnp.asarray(x))
+    assert (np.asarray(got) == 2.0 * x + 1.0).all()
+    uses = (
+        ("launch", lambda: door.launch(kernel.plan)),
+        ("launch_block", lambda: door.launch_block(kernel.plan, 1)),
+        ("clear", lambda: door.clear(kernel.plan, [kernel.slot["y"]])),
+        ("runner_new", lambda: door.runner_new([kernel.plan], 1)),
+    )
+
+    def refused(when):
+        """Check that every use of the plan is refused by name."""
+        for what, use in uses:
+            error = raises(ValueError, use, f"{what}: the plan of a launch recipe {when}")
+            assert "served a launch recipe" in str(error), str(error)
+
+    refused("while the recipe stands")
+    door.launch_recipe_free(number)
+    refused("after it is freed")
+    done.append("launch_recipe: a plan bound to the framework's buffers is refused by name")
+    kernel.close()
+
+
 def check_sum(door, done):
     """Row (c): a kernel that sums over samples returns the finished cell."""
     kernel = Kernel(door, "prefixsum", 0xBC, N)
@@ -321,6 +353,7 @@ def run(done, raises, backends):
         "launch_platform: the framework's platform name of a door's memory; another type is refused"
     )
     check_formula(door, done)
+    check_plan_after_call(door, done, raises)
     check_sum(door, done)
     check_state(door, done, raises)
     check_refusals(door, done, raises)

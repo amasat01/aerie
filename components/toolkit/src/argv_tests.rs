@@ -69,7 +69,7 @@ fn unit_template(card: &J, shape: &str, isa: &[&str]) -> Vec<String> {
 }
 
 fn toolkit(trees: &[HeaderTree]) -> Toolkit {
-    let spec = r#"{"tools":{"compiler":{"rules":[{"env":"CXX_FOR_TEST","required":true}]}}}"#;
+    let spec = r#"{"passed_variables":["PATH"],"tools":{"compiler":{"rules":[{"env":"CXX_FOR_TEST","required":true}]}}}"#;
     Toolkit::new(
         spec,
         trees,
@@ -104,7 +104,7 @@ fn a_served_unit_template_fills_to_the_hand_written_argv() {
     let argv = tk
         .argv_of(
             &job(&template, &["-g"]),
-            &tk.tools(None).unwrap(),
+            &tk.tools().unwrap(),
             &root,
             Path::new("/s"),
         )
@@ -145,7 +145,7 @@ fn a_roots_unit_template_puts_both_roots_before_the_defines_and_the_facts_includ
     let argv = tk
         .argv_of(
             &job(&template, &[]),
-            &tk.tools(None).unwrap(),
+            &tk.tools().unwrap(),
             &root,
             Path::new("/s"),
         )
@@ -194,7 +194,7 @@ fn a_link_template_fills_one_element_for_each_object() {
     let argv = tk
         .argv_of(
             &link,
-            &tk.tools(None).unwrap(),
+            &tk.tools().unwrap(),
             Path::new("/r"),
             Path::new("/s"),
         )
@@ -219,7 +219,7 @@ fn a_place_nobody_fills_is_refused_by_name() {
     let refused = tk
         .argv_of(
             &job(&template, &[]),
-            &tk.tools(None).unwrap(),
+            &tk.tools().unwrap(),
             Path::new("/r"),
             Path::new("/s"),
         )
@@ -234,7 +234,7 @@ fn a_place_nobody_fills_is_refused_by_name() {
 #[test]
 fn a_define_in_a_list_moves_the_key_of_the_build() {
     let tk = toolkit(&[FACTS, SERVED]);
-    let machine = tk.tools(None).unwrap();
+    let machine = tk.tools().unwrap();
     let with = |defines: &[&str]| {
         let request = wire::obj(vec![
             ("name", wire::s("u")),
@@ -243,6 +243,7 @@ fn a_define_in_a_list_moves_the_key_of_the_build() {
             ("lists", wire::obj(vec![("{defines}", wire::strs(defines))])),
         ]);
         tk.job_key(&Job::from_request(&request).unwrap(), &machine)
+            .unwrap()
     };
     assert_ne!(with(&["-DHAWK_FAST_ENTRIES=1"]), with(&[]));
     assert_eq!(

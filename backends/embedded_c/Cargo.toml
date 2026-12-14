@@ -21,3 +21,6 @@ rcore = { path = "../../../raptor/rs/core" }
 [build-dependencies]
 aerie_manifest = { path = "../../components/manifest" }
 rcore = { path = "../../../raptor/rs/core" }
+
+[lints]
+workspace = true

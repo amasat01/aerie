@@ -538,20 +538,61 @@ fn groups(params: &[P], g: usize) -> Vec<String> {
         .collect()
 }
 
+/// Whether the wrapper of `p` runs the library's call with the interpreter lock released: a call of an opened library whose
+/// arguments are all text and plain numbers, which the wrapper has copied or borrowed from objects the argument tuple keeps
+/// alive. Such a call runs a compiler or a store for seconds (`ob_build`, `ob_link`, `ob_raise`) and touches no Python object and
+/// no node of a context. It runs on a context of its own, so the refusals of two threads never meet, and the backend counts it, so
+/// `backend_close` is refused while it runs.
+fn unlocked(p: &Proto) -> bool {
+    let touches_context = |q: &P| {
+        matches!(
+            q,
+            P::NodeIn(_)
+                | P::NodeList(..)
+                | P::OptNode(_)
+                | P::GroupLen(_)
+                | P::OutNode
+                | P::OutNodeList
+        )
+    };
+    // opening and closing a library are the backend object's own business: they make and take the record the others count on
+    p.name.starts_with("ob_")
+        && p.name != "ob_close"
+        && !p.params.iter().any(|q| matches!(q, P::OutHandle))
+        && !p.params.iter().any(touches_context)
+}
+
 fn wrapper(p: &Proto) -> String {
+    let unlocked = unlocked(p);
     let mut decl = String::new();
     let (mut fmt, mut refs, mut conv, mut done) =
         (String::new(), vec![], String::new(), String::new());
-    let mut args: Vec<String> = vec!["s->c".into()];
+    let mut args: Vec<String> = vec!["cx".into()];
     let mut out: Option<&P> = None;
     let mut trail = false;
     for q in &p.params {
         match q {
             P::HandleIn(n) => {
-                decl += &format!("  unsigned long long a_{n};\n");
-                fmt += "K";
-                refs.push(format!("&a_{n}"));
-                args.push(format!("(ob_backend*)(uintptr_t)a_{n}"))
+                // a backend is the binding's own object, checked on every use; the close takes it
+                // (frees what was made from it, marks it closed) so the library is unloaded once
+                let check = if p.name == "ob_close" {
+                    "aerie_backend_take"
+                } else if unlocked {
+                    "aerie_backend_enter"
+                } else {
+                    "aerie_backend_lib"
+                };
+                decl += &format!("  PyObject* o_{n}; ob_backend* a_{n};\n");
+                fmt += "O";
+                refs.push(format!("&o_{n}"));
+                let entered = if unlocked {
+                    format!("  entered = o_{n};\n")
+                } else {
+                    String::new()
+                };
+                conv += &format!("  if ({check}(o_{n}, &a_{n}) < 0) goto done;\n");
+                conv += &entered;
+                args.push(format!("a_{n}"))
             }
             P::NodeIn(n) => {
                 decl += &format!("  PyObject* o_{n}; rx_node a_{n};\n");
@@ -648,7 +689,11 @@ fn wrapper(p: &Proto) -> String {
     let call = |extra: &[&str]| {
         let mut a = args.clone();
         a.extend(extra.iter().map(|x| x.to_string()));
-        format!("{}({})", p.name, a.join(", "))
+        if unlocked {
+            format!("WITHOUT_LOCK({}({}))", p.name, a.join(", "))
+        } else {
+            format!("{}({})", p.name, a.join(", "))
+        }
     };
     let parse = if fmt.is_empty() {
         "  if (!PyArg_ParseTuple(args, \"\")) return NULL;\n".to_string()
@@ -658,10 +703,18 @@ fn wrapper(p: &Proto) -> String {
             refs.join(", ")
         )
     };
+    if unlocked {
+        // the context of the call, made before the first conversion that can fail, and what the end of the wrapper gives back
+        decl += "  rx_ctx* cx = rx_ctx_new(); PyObject* entered = NULL;\n";
+        conv = format!("  (void)s;\n  if (!cx) {{ PyErr_NoMemory(); goto done; }}\n{conv}");
+        done += "  if (entered) aerie_backend_leave(entered);\n  rx_ctx_free(cx);\n";
+    } else {
+        decl += "  rx_ctx* cx = s->c;\n";
+    }
     let mut tail = String::new();
     match out {
-        None => tail += &format!("  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  Py_INCREF(Py_None); res = Py_None;\n", call(&[])),
-        Some(P::OutText) => tail += &format!("  char sb[256]; char* hb = NULL; size_t len = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hb = PyMem_Malloc(len + 1); if (!hb) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyUnicode_DecodeUTF8(hb ? hb : sb, (Py_ssize_t)len, \"strict\");\n  PyMem_Free(hb);\n", call(&["sb", "sizeof sb", "&len"]), call(&["hb", "len + 1", "&len"])),
+        None => tail += &format!("  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  Py_INCREF(Py_None); res = Py_None;\n", call(&[])),
+        Some(P::OutText) => tail += &format!("  char sb[256]; char* hb = NULL; size_t len = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hb = PyMem_Malloc(len + 1); if (!hb) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyUnicode_DecodeUTF8(hb ? hb : sb, (Py_ssize_t)len, \"strict\");\n  PyMem_Free(hb);\n", call(&["sb", "sizeof sb", "&len"]), call(&["hb", "len + 1", "&len"])),
         Some(P::OutNodes) => {
             let (first, again, made) = if trail {
                 (call(&["sn", "64", "&cnt", "&oc"]), call(&["hn", "cnt", "&cnt", "&oc"]), "Py_BuildValue(\"(NN)\", aerie_node_tuple(s, hn ? hn : sn, cnt), PyBool_FromLong(oc))")
@@ -669,13 +722,13 @@ fn wrapper(p: &Proto) -> String {
                 (call(&["sn", "64", "&cnt"]), call(&["hn", "cnt", "&cnt"]), "aerie_node_tuple(s, hn ? hn : sn, cnt)")
             };
             let flag = if trail { " int oc = 0;" } else { "" };
-            tail += &format!("  rx_node sn[64]; rx_node* hn = NULL; size_t cnt = 0;{flag}\n  st = {first};\n  if (st == RX_TRUNC) {{ hn = PyMem_Malloc((cnt ? cnt : 1) * sizeof(rx_node)); if (!hn) {{ PyErr_NoMemory(); goto done; }} st = {again}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(hn); goto done; }}\n  res = {made};\n  PyMem_Free(hn);\n")
+            tail += &format!("  rx_node sn[64]; rx_node* hn = NULL; size_t cnt = 0;{flag}\n  st = {first};\n  if (st == RX_TRUNC) {{ hn = PyMem_Malloc((cnt ? cnt : 1) * sizeof(rx_node)); if (!hn) {{ PyErr_NoMemory(); goto done; }} st = {again}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hn); goto done; }}\n  res = {made};\n  PyMem_Free(hn);\n")
         }
-        Some(P::OutCompensated) => tail += &format!("  rw_compensated_target ot; memset(&ot, 0, sizeof ot); char sb[256]; char* hb = NULL; size_t len = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hb = PyMem_Malloc(len + 1); if (!hb) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(hb); goto done; }}\n  if (!ot.found) {{ Py_INCREF(Py_None); res = Py_None; }}\n  else res = Py_BuildValue(\"(NN)\", PyUnicode_DecodeUTF8(hb ? hb : sb, (Py_ssize_t)len, \"strict\"), PyBool_FromLong(ot.own_column));\n  PyMem_Free(hb);\n", call(&["&ot", "sb", "sizeof sb", "&len"]), call(&["&ot", "hb", "len + 1", "&len"])),
-        Some(P::OutKeyRun) => tail += &format!("  rw_key_run ok; memset(&ok, 0, sizeof ok);\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = aerie_key_run_tuple(&ok);\n", call(&["&ok"])),
-        Some(P::OutGather) => tail += &format!("  rw_gather og; memset(&og, 0, sizeof og);\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = aerie_gather_tuple(s, &og);\n", call(&["&og"])),
-        Some(P::OutPlaneRows) => tail += &format!("  rw_plane_row sr[16]; rw_plane_row* hr = NULL; size_t cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hr = PyMem_Malloc((cnt ? cnt : 1) * sizeof(rw_plane_row)); if (!hr) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(hr); goto done; }}\n  res = aerie_rows_tuple(s, hr ? hr : sr, cnt);\n  PyMem_Free(hr);\n", call(&["sr", "16", "&cnt"]), call(&["hr", "cnt", "&cnt"])),
-        Some(P::OutFlags(list)) => tail += &format!("  int* fl = PyMem_Malloc((l_{list} ? (size_t)l_{list} : 1) * sizeof(int));\n  if (!fl) {{ PyErr_NoMemory(); goto done; }}\n  memset(fl, 0, (l_{list} ? (size_t)l_{list} : 1) * sizeof(int));\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(fl); goto done; }}\n  res = aerie_flags_tuple(fl, (size_t)l_{list});\n  PyMem_Free(fl);\n", call(&["fl"])),
+        Some(P::OutCompensated) => tail += &format!("  rw_compensated_target ot; memset(&ot, 0, sizeof ot); char sb[256]; char* hb = NULL; size_t len = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hb = PyMem_Malloc(len + 1); if (!hb) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hb); goto done; }}\n  if (!ot.found) {{ Py_INCREF(Py_None); res = Py_None; }}\n  else res = Py_BuildValue(\"(NN)\", PyUnicode_DecodeUTF8(hb ? hb : sb, (Py_ssize_t)len, \"strict\"), PyBool_FromLong(ot.own_column));\n  PyMem_Free(hb);\n", call(&["&ot", "sb", "sizeof sb", "&len"]), call(&["&ot", "hb", "len + 1", "&len"])),
+        Some(P::OutKeyRun) => tail += &format!("  rw_key_run ok; memset(&ok, 0, sizeof ok);\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_key_run_tuple(&ok);\n", call(&["&ok"])),
+        Some(P::OutGather) => tail += &format!("  rw_gather og; memset(&og, 0, sizeof og);\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_gather_tuple(s, &og);\n", call(&["&og"])),
+        Some(P::OutPlaneRows) => tail += &format!("  rw_plane_row sr[16]; rw_plane_row* hr = NULL; size_t cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hr = PyMem_Malloc((cnt ? cnt : 1) * sizeof(rw_plane_row)); if (!hr) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hr); goto done; }}\n  res = aerie_rows_tuple(s, hr ? hr : sr, cnt);\n  PyMem_Free(hr);\n", call(&["sr", "16", "&cnt"]), call(&["hr", "cnt", "&cnt"])),
+        Some(P::OutFlags(list)) => tail += &format!("  int* fl = PyMem_Malloc((l_{list} ? (size_t)l_{list} : 1) * sizeof(int));\n  if (!fl) {{ PyErr_NoMemory(); goto done; }}\n  memset(fl, 0, (l_{list} ? (size_t)l_{list} : 1) * sizeof(int));\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(fl); goto done; }}\n  res = aerie_flags_tuple(fl, (size_t)l_{list});\n  PyMem_Free(fl);\n", call(&["fl"])),
         Some(P::OutScalars(run)) => {
             let found = run[0].1 == "found";
             let (mut decls, mut extra, mut items) = (String::new(), vec![], String::new());
@@ -696,25 +749,25 @@ fn wrapper(p: &Proto) -> String {
             let refs: Vec<&str> = extra.iter().map(String::as_str).collect();
             let count = run.len() - usize::from(found);
             let none = if found { "  if (!r0) { Py_INCREF(Py_None); res = Py_None; goto done; }\n" } else { "" };
-            tail += &format!("{decls}\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n{none}  res = PyTuple_New({count});\n  if (!res) goto done;\n{items}", call(&refs));
+            tail += &format!("{decls}\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n{none}  res = PyTuple_New({count});\n  if (!res) goto done;\n{items}", call(&refs));
         }
-        Some(P::OutNodeList) => tail += &format!("  rx_node ob0 = 0; rx_node sn[64]; rx_node* hn = NULL; size_t cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hn = PyMem_Malloc((cnt ? cnt : 1) * sizeof(rx_node)); if (!hn) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(hn); goto done; }}\n  res = Py_BuildValue(\"(NN)\", aerie_wrap_node(s, ob0), aerie_node_tuple(s, hn ? hn : sn, cnt));\n  PyMem_Free(hn);\n", call(&["&ob0", "sn", "64", "&cnt"]), call(&["&ob0", "hn", "cnt", "&cnt"])),
-        Some(P::OutNode) => tail += &format!("  rx_node oh = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = aerie_wrap_node(s, oh);\n", call(&["&oh"])),
-        Some(P::OutInt) => tail += &format!("  int oi = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyBool_FromLong(oi);\n", call(&["&oi"])),
-        Some(P::OutParts) => tail += &format!("  size_t lens[4] = {{0}}; size_t cap = (size_t)1 << 20; char* hb = PyMem_Malloc(cap);\n  if (!hb) {{ PyErr_NoMemory(); goto done; }}\n  st = {};\n  if (st == RX_TRUNC) {{ cap = lens[0] + lens[1] + lens[2] + lens[3]; char* grown = PyMem_Realloc(hb, cap ? cap : 1); if (!grown) {{ PyErr_NoMemory(); PyMem_Free(hb); goto done; }} hb = grown; st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(hb); goto done; }}\n  res = aerie_parts_tuple(hb, lens);\n  PyMem_Free(hb);\n", call(&["hb", "cap", "lens"]), call(&["hb", "cap", "lens"])),
-        Some(P::OutHandle) => tail += &format!("  ob_backend* ob = NULL;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyLong_FromVoidPtr(ob);\n", call(&["&ob"])),
-        Some(P::OutWalk) => tail += &format!("  rx_walk ow = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyLong_FromUnsignedLong(ow);\n", call(&["&ow"])),
-        Some(P::OutCode) => tail += &format!("  int oc = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyLong_FromLong(oc);\n", call(&["&oc"])),
-        Some(P::OutI64) => tail += &format!("  int64_t oi = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyLong_FromLongLong(oi);\n", call(&["&oi"])),
-        Some(P::OutF64) => tail += &format!("  double od = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyFloat_FromDouble(od);\n", call(&["&od"])),
-        Some(P::OutType) => tail += &format!("  rx_type ot; memset(&ot, 0, sizeof ot);\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = aerie_type_tuple(&ot);\n", call(&["&ot"])),
-        Some(P::OutI64s) => tail += &format!("  int64_t si[64]; int64_t* hi = NULL; size_t cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hi = PyMem_Malloc((cnt ? cnt : 1) * sizeof(int64_t)); if (!hi) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(hi); goto done; }}\n  res = aerie_i64_tuple(hi ? hi : si, cnt);\n  PyMem_Free(hi);\n", call(&["si", "64", "&cnt"]), call(&["hi", "cnt", "&cnt"])),
-        Some(P::OutNames) => tail += &format!("  char sb[256]; char* hb = NULL; size_t len = 0, cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hb = PyMem_Malloc(len + 1); if (!hb) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(hb); goto done; }}\n  res = aerie_names_tuple(hb ? hb : sb, len);\n  PyMem_Free(hb);\n", call(&["sb", "sizeof sb", "&len", "&cnt"]), call(&["hb", "len + 1", "&len", "&cnt"])),
+        Some(P::OutNodeList) => tail += &format!("  rx_node ob0 = 0; rx_node sn[64]; rx_node* hn = NULL; size_t cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hn = PyMem_Malloc((cnt ? cnt : 1) * sizeof(rx_node)); if (!hn) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hn); goto done; }}\n  res = Py_BuildValue(\"(NN)\", aerie_wrap_node(s, ob0), aerie_node_tuple(s, hn ? hn : sn, cnt));\n  PyMem_Free(hn);\n", call(&["&ob0", "sn", "64", "&cnt"]), call(&["&ob0", "hn", "cnt", "&cnt"])),
+        Some(P::OutNode) => tail += &format!("  rx_node oh = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_wrap_node(s, oh);\n", call(&["&oh"])),
+        Some(P::OutInt) => tail += &format!("  int oi = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyBool_FromLong(oi);\n", call(&["&oi"])),
+        Some(P::OutParts) => tail += &format!("  size_t lens[4] = {{0}}; size_t cap = (size_t)1 << 20; char* hb = PyMem_Malloc(cap);\n  if (!hb) {{ PyErr_NoMemory(); goto done; }}\n  st = {};\n  if (st == RX_TRUNC) {{ cap = lens[0] + lens[1] + lens[2] + lens[3]; char* grown = PyMem_Realloc(hb, cap ? cap : 1); if (!grown) {{ PyErr_NoMemory(); PyMem_Free(hb); goto done; }} hb = grown; st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hb); goto done; }}\n  res = aerie_parts_tuple(hb, lens);\n  PyMem_Free(hb);\n", call(&["hb", "cap", "lens"]), call(&["hb", "cap", "lens"])),
+        Some(P::OutHandle) => tail += &format!("  ob_backend* ob = NULL;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_backend_new(ob);\n  if (!res) (void)ob_close(s->c, ob);\n", call(&["&ob"])),
+        Some(P::OutWalk) => tail += &format!("  rx_walk ow = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyLong_FromUnsignedLong(ow);\n", call(&["&ow"])),
+        Some(P::OutCode) => tail += &format!("  int oc = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyLong_FromLong(oc);\n", call(&["&oc"])),
+        Some(P::OutI64) => tail += &format!("  int64_t oi = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyLong_FromLongLong(oi);\n", call(&["&oi"])),
+        Some(P::OutF64) => tail += &format!("  double od = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyFloat_FromDouble(od);\n", call(&["&od"])),
+        Some(P::OutType) => tail += &format!("  rx_type ot; memset(&ot, 0, sizeof ot);\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_type_tuple(&ot);\n", call(&["&ot"])),
+        Some(P::OutI64s) => tail += &format!("  int64_t si[64]; int64_t* hi = NULL; size_t cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hi = PyMem_Malloc((cnt ? cnt : 1) * sizeof(int64_t)); if (!hi) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hi); goto done; }}\n  res = aerie_i64_tuple(hi ? hi : si, cnt);\n  PyMem_Free(hi);\n", call(&["si", "64", "&cnt"]), call(&["hi", "cnt", "&cnt"])),
+        Some(P::OutNames) => tail += &format!("  char sb[256]; char* hb = NULL; size_t len = 0, cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hb = PyMem_Malloc(len + 1); if (!hb) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hb); goto done; }}\n  res = aerie_names_tuple(hb ? hb : sb, len);\n  PyMem_Free(hb);\n", call(&["sb", "sizeof sb", "&len", "&cnt"]), call(&["hb", "len + 1", "&len", "&cnt"])),
         Some(P::OutPairs) => {
             let rows = if GROUPED_PAIRS.contains(&p.name.as_str()) { "aerie_grouped_pairs_tuple" } else { "aerie_pairs_tuple" };
-            tail += &format!("  rx_pair sp[16]; rx_pair* hp = NULL; size_t cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hp = PyMem_Malloc((cnt ? cnt : 1) * sizeof(rx_pair)); if (!hp) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(s, st); PyMem_Free(hp); goto done; }}\n  res = {rows}(hp ? hp : sp, cnt);\n  PyMem_Free(hp);\n", call(&["sp", "16", "&cnt"]), call(&["hp", "cnt", "&cnt"]), rows = rows);
+            tail += &format!("  rx_pair sp[16]; rx_pair* hp = NULL; size_t cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hp = PyMem_Malloc((cnt ? cnt : 1) * sizeof(rx_pair)); if (!hp) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hp); goto done; }}\n  res = {rows}(hp ? hp : sp, cnt);\n  PyMem_Free(hp);\n", call(&["sp", "16", "&cnt"]), call(&["hp", "cnt", "&cnt"]), rows = rows);
         },
-        Some(P::OutChars(n)) => tail += &format!("  char dg[{n}] = {{0}};\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(s, st); goto done; }}\n  res = PyUnicode_FromString(dg);\n", call(&["dg"])),
+        Some(P::OutChars(n)) => tail += &format!("  char dg[{n}] = {{0}};\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyUnicode_FromString(dg);\n", call(&["dg"])),
         _ => unreachable!(),
     }
     if ABSENT_READERS
@@ -746,6 +799,15 @@ const PRELUDE: &str = r#"/* Generated by gen from the headers of the door. Do no
    `code` (a str, or None): a code is a promise to callers, who may match on it; the text is not. */
 static PyObject* aerie_errors[3];
 
+/* The status of a call of the library made with the interpreter lock released. The arguments are plain C values: nothing in a call
+   expression may touch a Python object. */
+#define WITHOUT_LOCK(call)                                                                         \
+  ({                                                                                               \
+    int status_;                                                                                   \
+    Py_BEGIN_ALLOW_THREADS status_ = (call);                                                       \
+    Py_END_ALLOW_THREADS status_;                                                                  \
+  })
+
 int aerie_add_errors(PyObject* module) {
   static const char* const names[3] = {"NotWritten", "BadRequest", "Fault"};
   PyObject* const bases[3] = {PyExc_ValueError, PyExc_ValueError, PyExc_RuntimeError};
@@ -773,9 +835,9 @@ static void aerie_raise_coded(const char* why, const char* code) {
   Py_XDECREF(exc);
 }
 
-static inline void aerie_fail(Ctx* s, int st) {
-  const char* why = rx_last_error(s->c);
-  const char* code = rx_last_code(s->c);
+static inline void aerie_fail(rx_ctx* c, int st) {
+  const char* why = rx_last_error(c);
+  const char* code = rx_last_code(c);
   if (st == RX_REFUSED && *code) aerie_raise_coded(why, code);
   else if (st == RX_REFUSED) PyErr_SetString(aerie_errors[0], why);
   else if (st == RX_BADARG) PyErr_SetString(aerie_errors[1], why);
