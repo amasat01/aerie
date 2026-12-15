@@ -3,3 +3,7 @@ binding/build/
 __pycache__/
 dist/
 ci/VERSION
+# the build output may be a link to a folder elsewhere, which the folder patterns above do not match
+/target
+/binding/build
+/dist

@@ -562,6 +562,7 @@ fn stages(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
             ("cells_out", out.names(&format!("st{at}_out"), &s.cells_out)),
             ("team", team),
             ("keyed", index(s.keyed)),
+            ("reserved0", "0".into()),
         ];
         all.push(out.record("eg_unit_stage", &format!("st{at}"), &members));
     }

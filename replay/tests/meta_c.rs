@@ -409,7 +409,15 @@ fn every_closed_set_and_name_is_the_headers() {
         let at = headers
             .find(&format!("#define {name} "))
             .unwrap_or_else(|| panic!("{name}"));
-        let line = headers[at..].lines().next().unwrap();
+        // a define may continue over lines ending in a backslash
+        let mut line = String::new();
+        for part in headers[at..].lines() {
+            line.push_str(part.trim_end_matches('\\'));
+            line.push(' ');
+            if !part.ends_with('\\') {
+                break;
+            }
+        }
         let value = line
             .split("/**")
             .next()

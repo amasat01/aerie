@@ -30,6 +30,16 @@ DEVICE_GEMM = os.path.join(HERE, "build", f"libfixture_gemm.{EXT}")
 N = 1000
 
 
+def door_major():
+    """EG_DOOR_VERSION_MAJOR of the eagle tree the binding is built against, from its header."""
+    header = os.path.join(os.environ["AERIE_EAGLE_SRC"], "eagle", "door", "eg_door.h")
+    with open(header, encoding="utf-8") as text:
+        for line in text:
+            if line.startswith("#define EG_DOOR_VERSION_MAJOR "):
+                return int(line.split()[2].rstrip("uU"))
+    raise AssertionError(f"{header} states no EG_DOOR_VERSION_MAJOR")
+
+
 def digest(byte):
     """The 32-byte digest of a fixture unit: its one byte repeated."""
     return bytes([byte]) * o.EG_DIGEST_BYTES
@@ -2302,7 +2312,7 @@ def run(done, raises, not_run, backends):
     door = o.Door(cpu)
     device = device_door(cpu)
     info = door.ctx_info()
-    assert info["abi_major"] == 1 and info["device"] == -1 and info["stream"] == -1, info
+    assert info["abi_major"] == door_major() and info["device"] == -1 and info["stream"] == -1, info
     assert info["capabilities"] & o.EG_CAP_HOST, info
     done.append("Door, ctx_info: a host context")
     # the class key of the dispatch weights: row -1 is the built-in row (no card states a class
@@ -2970,7 +2980,7 @@ def run(done, raises, not_run, backends):
     raises(TypeError, lambda: second.plane_free(mine), "free: a handle of the other opened backend")
     first.ctx_free()
     raises(ValueError, first.ctx_info, "a call on the first context, freed")
-    assert second.ctx_info()["abi_major"] == 1
+    assert second.ctx_info()["abi_major"] == door_major()
     second.ctx_free()
     done.append("two opened handles of the cpu library: two contexts, no shared door state")
 

@@ -1,4 +1,4 @@
-/* The runtime's C door (eagle-door/1, eg_door.h) as Python: one Door object per context and one
+/* The runtime's C door (eg_door.h) as Python: one Door object per context and one
  * method per door function, named as the function without its eg_ prefix.
  *
  * The binding holds no policy. It converts arguments, calls the function, turns a status and the
@@ -848,8 +848,8 @@ static PyObject* m_ctx_info(PyObject* self, PyObject* args)
         return NULL;
     if (door_check(d, WITHOUT_GIL(d->fn.eg_ctx_info(d->ctx, &info))) < 0)
         return NULL;
-    return Py_BuildValue("{s:I,s:I,s:i,s:K,s:i,s:i,s:L,s:i,s:i,s:i,s:i,s:i}", "abi_major",
-        info.abi_major, "abi_minor", info.abi_minor, "device", info.device, "capabilities",
+    return Py_BuildValue("{s:I,s:i,s:K,s:i,s:i,s:L,s:i,s:i,s:i,s:i,s:i}", "abi_major",
+        info.abi_major, "device", info.device, "capabilities",
         (unsigned long long)info.capabilities, "host_threads", info.host_threads, "device_type",
         info.device_type, "stream", (long long)info.stream, "weight_vendor", info.weight_vendor,
         "weight_family", info.weight_family, "weight_model", info.weight_model, "weight_row",
@@ -1360,7 +1360,9 @@ static int seq_steps(Door* d, PyObject* osteps, struct eg_step_graph** out, Py_s
             PyMem_Free(steps);
             return -1;
         }
-        steps[i] = (struct eg_step_graph){ .graph = graph, .before_plan = (int32_t)before };
+        steps[i] = (struct eg_step_graph){
+            .struct_size = sizeof steps[i], .graph = graph, .before_plan = (int32_t)before
+        };
     }
     *out = steps;
     *n   = count;
@@ -1956,7 +1958,7 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
             Py_DECREF(pair);
             goto fail;
         }
-        vjp[i].launch = (int32_t)ordinal;
+        vjp[i] = (struct eg_node_vjp){ .struct_size = sizeof vjp[i], .launch = (int32_t)ordinal };
         void* unit;
         int bad = handle_ptr(d, PyTuple_GetItem(pair, 1), KIND_UNIT, &unit) < 0;
         Py_DECREF(pair);
@@ -2222,14 +2224,20 @@ static PyObject* edge_dict(const PlaneList* known, const struct eg_graph_edge* e
     return edge;
 }
 
-/* A list of the dictionaries a builder makes for each of n array elements, which the door lays
- * out `stride` bytes apart (its own struct size, not this file's). */
+/* A list of the dictionaries a builder makes for each of n array elements. The door lays an array
+ * out at its own sizeof and states it in every element's struct_size; element 0 is checked against
+ * this file's sizeof before any other element is addressed. */
 #define DICT_LIST(name, type, build)                                                               \
-    static PyObject* name(const PlaneList* known, const type* v, int32_t n, uint32_t stride)       \
+    static PyObject* name(const PlaneList* known, const type* v, int32_t n)                        \
     {                                                                                              \
+        if (n > 0 && v[0].struct_size != sizeof(type)) {                                           \
+            PyErr_Format(door_errors[EG_FAULT - 1], #type "[0]: size %u, this binding's is %zu",   \
+                (unsigned)v[0].struct_size, sizeof(type));                                         \
+            return NULL;                                                                           \
+        }                                                                                          \
         PyObject* list = PyList_New(n);                                                            \
         for (int32_t i = 0; list && i < n; i++) {                                                  \
-            PyObject* item = build(known, (const type*)((const char*)v + (size_t)i * stride));     \
+            PyObject* item = build(known, &v[i]);                                                  \
             if (!item)                                                                             \
                 Py_CLEAR(list);                                                                    \
             else                                                                                   \
@@ -2258,8 +2266,8 @@ static PyObject* m_graph_describe(PyObject* self, PyObject* args)
         PyMem_Free(known.ptr);
         return NULL;
     }
-    PyObject* nodes = node_list(&known, desc.nodes, desc.n_nodes, desc.node_size);
-    PyObject* edges = nodes ? edge_list(&known, desc.edges, desc.n_edges, desc.edge_size) : NULL;
+    PyObject* nodes = node_list(&known, desc.nodes, desc.n_nodes);
+    PyObject* edges = nodes ? edge_list(&known, desc.edges, desc.n_edges) : NULL;
     PyMem_Free(known.ptr);
     PyObject* out = NULL;
     if (edges)
@@ -4258,8 +4266,8 @@ static PyObject* m_library_info(PyObject* self, PyObject* args)
     struct eg_library_info info;
     if (!PyArg_ParseTuple(args, "O", &library) || library_facts(library, &info) < 0)
         return NULL;
-    return Py_BuildValue("{s:s,s:I,s:I,s:i}", "name", info.name, "abi_major", info.abi_major,
-        "abi_minor", info.abi_minor, "device_type", info.device_type);
+    return Py_BuildValue("{s:s,s:I,s:i}", "name", info.name, "abi_major", info.abi_major,
+        "device_type", info.device_type);
 }
 
 /* The doors made so far, {(Backend, device ordinal or None): Door}, in the order made. A door is

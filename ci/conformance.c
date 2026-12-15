@@ -123,7 +123,7 @@ static void check_runtime(rx_ctx* ctx, ob_backend* lib, const char* name, int de
         fail("the runtime door answers eg_library_info", "the library exports no answer");
         return;
     }
-    verdict(ctx, info.abi_major == EG_DOOR_VERSION_MAJOR && info.abi_minor == EG_DOOR_VERSION_MINOR, "the runtime door speaks this tree's version");
+    verdict(ctx, info.abi_major == EG_DOOR_VERSION_MAJOR, "the runtime door speaks this tree's major version");
     verdict(ctx, strcmp(info.name, name) == 0, "the runtime door names the library as its manifest does");
     verdict(ctx, info.device_type == (device ? 2 : 1), "the runtime door states the DLPack device type of the library's target");
 }

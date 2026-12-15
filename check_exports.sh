@@ -41,7 +41,7 @@ for id in $(backend_ids); do
   bad=$(echo "$got" | cuda_symbols)
   [ -z "$bad" ] || refuse "$name: the library exports CUDA runtime or driver symbols (the static runtime must stay private):" "$bad"
   line="$name: $(echo "$got" | wc -l | tr -d ' ') exported symbols: aerie_v1"
-  [ "$with_door" = no ] || line="$line and the $(echo "$got" | grep -c '^eg_') functions of eagle-door/1"
+  [ "$with_door" = no ] || line="$line and the $(echo "$got" | grep -c '^eg_') functions of eagle-door/$(sed -n 's/^#define EG_DOOR_VERSION_MAJOR \([0-9]*\).*/\1/p' "$AERIE_EAGLE_SRC/eagle/door/eg_door.h")"
   [ "$(backend_runtime "$id")" != built ] || line="$line; mode checked: $mode"
   echo "$line"
 done

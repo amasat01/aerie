@@ -14,6 +14,10 @@ JOBS=${JOBS:-2}
 case $(uname -s) in Darwin) ext=dylib ;; *) ext=so ;; esac
 door=$(sed -n 's/^#define OB_ABI \([0-9]*\).*/\1/p' contract/aerie.h)
 version=$(sh ci/version.sh)
+# the runtime door's major, read from the eagle header the libraries are built against
+: "${AERIE_EAGLE_SRC:?set AERIE_EAGLE_SRC to the eagle source root}"
+runtime_major=$(sed -n 's/^#define EG_DOOR_VERSION_MAJOR \([0-9]*\).*/\1/p' "$AERIE_EAGLE_SRC/eagle/door/eg_door.h")
+[ -n "$runtime_major" ] || { echo "RED: no EG_DOOR_VERSION_MAJOR in $AERIE_EAGLE_SRC/eagle/door/eg_door.h" >&2; exit 1; }
 for id in $(backend_ids); do
   name=$(backend_library "$id")
   cargo build --release -j "$JOBS" -p ${name}_door
@@ -25,9 +29,9 @@ for id in $(backend_ids); do
   [ "$have" = "$(backend_runtime_expected "$id")" ] \
     || { echo "RED: lib$name.$ext carries the runtime door: $have, its manifest source and the machine's toolkit say: $(backend_runtime_expected "$id")" >&2; exit 1; }
   if [ "$have" = yes ]; then
-    runtime='s/@RUNTIME@/"runtime": "eagle-door\/1",/'
+    runtime='s/@RUNTIME@/"runtime": "eagle-door\/@RUNTIME_MAJOR@",/'
   else
     runtime='/@RUNTIME@/d'
   fi
-  sed -e "s/@DOOR@/$door/" -e "s/@VERSION@/$version/" -e "$runtime" backends/$id/aerie.json > "$folder/aerie.json"
+  sed -e "s/@DOOR@/$door/" -e "$runtime" -e "s/@RUNTIME_MAJOR@/$runtime_major/" -e "s/@VERSION@/$version/" backends/$id/aerie.json > "$folder/aerie.json"
 done

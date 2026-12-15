@@ -2,7 +2,7 @@
   "name": "cpu",
   "version": "@VERSION@",
   "door": @DOOR@,
-  "runtime": "eagle-door/1",
+  "runtime": "eagle-door/@RUNTIME_MAJOR@",
   "targets": [
     {
       "request": "host",
