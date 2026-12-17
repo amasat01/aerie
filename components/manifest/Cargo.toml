@@ -12,6 +12,8 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 # the JSON reader the other crates of the tree already use; nothing is added to the tree
 rcore = { path = "../../../raptor/rs/core" }
+# the JSON writer and the record entries (`orc_*`), which the staticlib carries to the binding's loader
+aerie_record = { path = "../record" }
 
 [lints]
 workspace = true

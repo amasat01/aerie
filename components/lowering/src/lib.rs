@@ -6,6 +6,7 @@
 /// The wings crate answers the analyses the writers declare as external functions: naming it here links it, and a
 /// function it lacks fails the build of the library (no symbol is left unresolved).
 extern crate raptor_wings;
+pub use aerie_record::abi::aerie_h;
 pub mod backend;
 pub mod door;
 pub mod facts;

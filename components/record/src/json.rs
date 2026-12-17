@@ -95,3 +95,32 @@ pub fn python_list(items: &[&str]) -> String {
             .join(", ")
     )
 }
+
+/// The first member name an object inside `value` (at any depth) states twice, if any: a record names each member once.
+#[must_use]
+pub fn twice(value: &J) -> Option<&str> {
+    match value {
+        J::Obj(pairs) => pairs
+            .iter()
+            .enumerate()
+            .find(|(at, (name, _))| pairs[..*at].iter().any(|(seen, _)| seen == name))
+            .map(|(_, (name, _))| name.as_str())
+            .or_else(|| pairs.iter().find_map(|(_, member)| twice(member))),
+        J::Arr(items) => items.iter().find_map(twice),
+        _ => None,
+    }
+}
+
+/// Refuses `value` when an object inside it states a member twice, naming the member and `whose` record it is.
+///
+/// # Errors
+/// `the member '<name>' is stated twice in <whose>`.
+pub fn once(value: &J, whose: &str) -> Result<(), crate::refusal::Refusal> {
+    match twice(value) {
+        Some(name) => Err(crate::refusal::Refusal::bad_request(format!(
+            "the member {} is stated twice in {whose}",
+            quote(name)
+        ))),
+        None => Ok(()),
+    }
+}

@@ -35,7 +35,7 @@ class Host:
         dist = os.environ.get("AERIE_DIST") or os.path.join(HERE, "..", "dist")
         _, path = e2.library_of(os.path.join(dist, "aerie_cpu"))
         self.ctx = o.Ctx()
-        self.lib = self.ctx.backend_open(path)
+        self.lib = self.ctx.backend_open(os.path.dirname(path))
         self.path = path
         self.root = tempfile.mkdtemp(prefix="aerie_axes_")
         ask = {"target": "host", "options": {}, "opt_level": "", "root": self.root}
@@ -57,13 +57,10 @@ class Host:
         text = next(t for t in unit["texts"] if t["target"] == "Host")["text"]
         asked = json.dumps({"name": unit["meta"]["name"], "text": text, "machine": self.machine})
         built = json.loads(self.ctx.backend_build(self.lib, asked, self.root))
-        set_text = self.ctx.backend_set_text(
-            self.lib, json.dumps({"v": 1, "units": [unit["meta"]]})
-        )
         ext = "dylib" if sys.platform == "darwin" else "so"
         linked = json.loads(
             self.ctx.backend_link(
-                self.lib, json.dumps([built]), set_text, f"libaxes.{ext}", self.root
+                self.lib, json.dumps([built]), json.dumps([answer]), f"libaxes.{ext}", self.root
             )
         )
         return unit, text, linked["library"]

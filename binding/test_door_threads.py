@@ -158,14 +158,15 @@ def replay_while_collected(backend, rounds):
     return refusals
 
 
-# a unit text the compiler needs seconds for: each assertion evaluates a loop of 400000 steps
+# a unit text the compiler needs seconds for: each assertion evaluates a loop of 200000 steps,
+# under the 262144 iterations the strictest compiler of the gate allows one constant loop
 SLOW_UNIT = (
     "constexpr long spin(long seed) {\n"
     "  long v = seed;\n"
-    "  for (long i = 0; i < 400000; i++) v = v * 3 % 1000003 + i;\n"
+    "  for (long i = 0; i < 200000; i++) v = v * 3 % 1000003 + i;\n"
     "  return v;\n"
     "}\n"
-    + "".join(f"static_assert(spin({k}) > 0);\n" for k in range(1, 3))
+    + "".join(f"static_assert(spin({k}) > 0);\n" for k in range(1, 5))
     + 'extern "C" int u() { return 1; }\n'
 )
 # the longest the bystander may be stopped, as a share of the compile's own duration
@@ -237,6 +238,72 @@ def compile_leaves_other_threads_running(done, lib_path):
     assert refused is not None and "in use" in refused, refused
     c.backend_close(lib)
     done.append("backend_build: a compile leaves the other threads running and the backend open")
+
+
+# the units each builder compiles in the state-counter row, each a distinct text and name
+COUNTED_UNITS = 3
+# the builders and readers of that row
+COUNTED_BUILDERS = 4
+COUNTED_READERS = 2
+# the asks each reader makes while the builders work
+COUNTED_ASKS = 400
+
+
+def state_counters_follow_their_builds(done, lib_path):
+    """The store counters only grow while four threads build, and end at exactly what was built.
+
+    Two readers ask the counters while four builders each build their own units twice. The four
+    counters are separate atomic loads, so a single answer may mix moments, but no counter of a
+    reader's next answer may be below the one before (a stale or crossed answer would lower one),
+    and after the builders end the counters equal what they did: each unit one miss, then one hit.
+    Exact values are claimed only at the end, when nothing else runs.
+    """
+    c = o.Ctx()
+    lib = c.backend_open(lib_path)
+    root = tempfile.mkdtemp(prefix="aerie_counters_")
+    ask = json.dumps({"target": "host", "options": {}, "opt_level": "O0", "root": root})
+    machine = json.loads(c.backend_machine(lib, ask))
+    assert machine["tools_absent"] is None, machine["tools_absent"]
+    before = json.loads(c.backend_state(lib, root))
+    start = threading.Barrier(COUNTED_BUILDERS + COUNTED_READERS)
+    seen, failures = [[] for _ in range(COUNTED_READERS)], []
+
+    def read(own):
+        start.wait()
+        for _ in range(COUNTED_ASKS):
+            seen[own].append(json.loads(c.backend_state(lib, root)))
+
+    def build(own):
+        start.wait()
+        for number in range(COUNTED_UNITS):
+            name = f"counted_{own}_{number}"
+            text = f'extern "C" int {name}() {{ return {number}; }}\n'
+            unit = json.dumps({"name": name, "text": text, "machine": machine})
+            for _ in range(2):
+                c.backend_build(lib, unit, root)
+
+    def guarded(work, own):
+        try:
+            work(own)
+        except BaseException as failure:  # handed to the caller
+            failures.append(failure)
+
+    threads = [threading.Thread(target=guarded, args=(read, n)) for n in range(COUNTED_READERS)]
+    threads += [threading.Thread(target=guarded, args=(build, n)) for n in range(COUNTED_BUILDERS)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not failures, failures
+    for answers in seen:
+        for earlier, later in zip(answers, answers[1:]):
+            assert all(later[k] >= earlier[k] for k in earlier), (earlier, later)
+    final = json.loads(c.backend_state(lib, root))
+    built = COUNTED_BUILDERS * COUNTED_UNITS
+    assert final["misses"] - before["misses"] == built, (before, final)
+    assert final["hits"] - before["hits"] == built, (before, final)
+    c.backend_close(lib)
+    done.append("backend_state: counters never fall under four builders and end at what was built")
 
 
 def door_run(door, runner, refusals):

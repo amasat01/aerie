@@ -17,7 +17,7 @@ pub fn canonical(name: &str) -> Result<String, String> {
     if letter && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
         Ok(spelled)
     } else {
-        Err(not_an_id(&crate::json::quote(name)))
+        Err(not_an_id(&aerie_record::json::quote(name)))
     }
 }
 

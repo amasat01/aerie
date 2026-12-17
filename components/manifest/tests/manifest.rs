@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 use aerie_manifest::{abi, manifest, roster, target};
 use rcore::json::{parse, J};
-use std::ffi::{c_char, CString};
+use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -59,7 +59,7 @@ fn a_target_id_is_one_spelling_and_a_bad_one_is_refused_naming_it() {
         assert!(
             why.starts_with(&format!(
                 "the target id {} is not a target id",
-                aerie_manifest::json::quote(bad)
+                aerie_record::json::quote(bad)
             )),
             "{why}"
         );
@@ -82,7 +82,7 @@ fn a_manifest_missing_a_member_or_stating_an_unknown_one_is_refused_naming_it() 
         if let J::Obj(pairs) = &mut object {
             pairs.retain(|(k, _)| k != drop);
         }
-        let why = refusal(&aerie_manifest::json::emit(&object));
+        let why = refusal(&aerie_record::json::emit(&object));
         assert!(why.contains(&format!("the manifest lacks {drop}")), "{why}");
     }
     let extra = manifest_of("m", &[ROW]).replace("\"name\"", "\"overrides\":[],\"name\"");
@@ -179,27 +179,55 @@ fn a_target_in_any_spelling_resolves_and_an_unserved_one_lists_the_served_and_th
         .contains("is not a target id"));
 }
 
-#[test]
-fn the_c_face_writes_the_answer_or_the_refusal_and_asks_for_more_room_when_it_is_short() {
-    let name = CString::new("Ab-Cd").unwrap();
-    let mut buf = [0 as c_char; 16];
-    let mut len = 0usize;
-    unsafe {
-        assert_eq!(
-            abi::omf_target_id(name.as_ptr(), buf.as_mut_ptr(), buf.len(), &raw mut len),
-            0
-        );
-        assert_eq!(len, 4);
-        let bad = CString::new("9x").unwrap();
-        assert_eq!(
-            abi::omf_target_id(bad.as_ptr(), buf.as_mut_ptr(), 4, &raw mut len),
-            3
-        );
-        assert!(len > 4);
-        let mut big = vec![0 as c_char; len + 1];
-        assert_eq!(
-            abi::omf_target_id(bad.as_ptr(), big.as_mut_ptr(), big.len(), &raw mut len),
-            1
-        );
+/// A reply of the size the header states, empty.
+fn reply() -> abi::ObReply {
+    abi::ObReply {
+        struct_size: u32::try_from(std::mem::size_of::<abi::ObReply>()).unwrap_or(0),
+        n_parts: 0,
+        code: std::ptr::null(),
+        text: std::ptr::null(),
+        len: 0,
+        part_lens: [0; 4],
+        keep: std::ptr::null_mut(),
     }
+}
+
+/// The status, code and text of a reply, then the reply released.
+fn read(status: i32, mut reply: abi::ObReply) -> (i32, String, String) {
+    // SAFETY: a written reply holds a NUL-terminated code and text until it is released below.
+    let (code, text) = unsafe {
+        (
+            CStr::from_ptr(reply.code).to_string_lossy().into_owned(),
+            CStr::from_ptr(reply.text).to_string_lossy().into_owned(),
+        )
+    };
+    // SAFETY: the reply was written by this face and is released once.
+    unsafe { abi::omf_release(&raw mut reply) };
+    assert!(reply.text.is_null() && reply.keep.is_null());
+    (status, code, text)
+}
+
+#[test]
+fn the_c_face_writes_the_answer_or_the_refusal_into_a_reply_of_the_header_size_only() {
+    let name = CString::new("Ab-Cd").unwrap_or_else(|e| panic!("{e}"));
+    let bad = CString::new("9x").unwrap_or_else(|e| panic!("{e}"));
+    let mut good = reply();
+    // SAFETY: the name is NUL-terminated and the reply is this test's.
+    let answered = unsafe { abi::omf_target_id(name.as_ptr(), &raw mut good) };
+    assert_eq!(read(answered, good), (0, String::new(), "abcd".to_owned()));
+    let mut refused = reply();
+    // SAFETY: as above.
+    let status = unsafe { abi::omf_target_id(bad.as_ptr(), &raw mut refused) };
+    let (status, code, text) = read(status, refused);
+    assert_eq!((status, code.as_str()), (1, "bad_request"));
+    assert!(
+        text.starts_with("the target id '9x' is not a target id"),
+        "{text}"
+    );
+    let mut other = reply();
+    other.struct_size += 8;
+    // SAFETY: as above; a reply of another size is not written.
+    let status = unsafe { abi::omf_target_id(name.as_ptr(), &raw mut other) };
+    assert_eq!(status, 2);
+    assert!(other.text.is_null() && other.keep.is_null());
 }

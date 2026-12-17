@@ -6,8 +6,10 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
+use aerie_lowering::aerie_h::{ObReply, ObTable};
 use aerie_lowering::Backend;
 use aether_writers::contract::types::Target;
+use std::ffi::CStr;
 
 /// The data documents of the cpu library.
 pub const CPU_FACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../backends/cpu/facts");
@@ -16,7 +18,7 @@ pub const CUDA_FACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../backends/c
 
 /// The entry table of the library that serves `target`.
 #[must_use]
-pub fn table_of(target: Target) -> &'static aerie_lowering::door::AerieV1 {
+pub fn table_of(target: Target) -> &'static ObTable {
     match target {
         Target::Host => aerie_cpu_lib::table(),
         Target::Device => aerie_cuda_lib::table(),
@@ -130,5 +132,64 @@ pub fn shipped_card_named(
         shipped_card(&aerie_cuda_lib::Cuda, dir, name)
     } else {
         shipped_card(&aerie_cpu_lib::Cpu, dir, name)
+    }
+}
+
+/// What one member of a table answered, read as the loader reads a reply.
+#[derive(Debug)]
+pub struct Answered {
+    /// The status the member returned.
+    pub status: i32,
+    /// The reply's text: the answer, or the refusal's message without its step.
+    pub text: String,
+    /// The reply's code, "" for none.
+    pub code: String,
+    /// The length of each part of the text.
+    pub part_lens: Vec<usize>,
+}
+
+/// Calls one member of `table` that writes a reply, with a reply prepared as the loader prepares it, reads the reply and hands
+/// it to the table's `release`.
+///
+/// # Panics
+/// When the member writes no text, or a text or code that is not UTF-8: each breaks the door's reply.
+pub fn ask(table: &ObTable, member: impl FnOnce(*mut ObReply) -> i32) -> Answered {
+    let mut reply = ObReply {
+        struct_size: u32::try_from(std::mem::size_of::<ObReply>()).unwrap(),
+        n_parts: 0,
+        code: std::ptr::null(),
+        text: std::ptr::null(),
+        len: 0,
+        part_lens: [0; 4],
+        keep: std::ptr::null_mut(),
+    };
+    let status = member(&raw mut reply);
+    assert!(
+        !reply.text.is_null(),
+        "a member wrote no text (status {status})"
+    );
+    // SAFETY: the member wrote `len` bytes and a NUL at `text`, and a static code or NULL.
+    let (text, code) = unsafe {
+        (
+            String::from_utf8(
+                std::slice::from_raw_parts(reply.text.cast::<u8>(), reply.len).to_vec(),
+            )
+            .unwrap(),
+            if reply.code.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(reply.code).to_str().unwrap().to_string()
+            },
+        )
+    };
+    let n_parts = usize::try_from(reply.n_parts).unwrap();
+    let part_lens = reply.part_lens[..n_parts].to_vec();
+    // SAFETY: the reply was written by this table and is released once.
+    unsafe { (table.release)(&raw mut reply) };
+    Answered {
+        status,
+        text,
+        code,
+        part_lens,
     }
 }

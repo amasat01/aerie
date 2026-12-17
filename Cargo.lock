@@ -71,6 +71,7 @@ version = "0.0.0"
 name = "aerie_lowering"
 version = "0.0.1"
 dependencies = [
+ "aerie_record",
  "aether_raise",
  "aether_writers",
  "raptor_ir",
@@ -81,6 +82,14 @@ dependencies = [
 
 [[package]]
 name = "aerie_manifest"
+version = "0.0.1"
+dependencies = [
+ "aerie_record",
+ "rcore",
+]
+
+[[package]]
+name = "aerie_record"
 version = "0.0.1"
 dependencies = [
  "rcore",
@@ -97,6 +106,7 @@ dependencies = [
  "raptor_ir",
  "raptor_wings",
  "rcore",
+ "toolkit",
 ]
 
 [[package]]
@@ -137,5 +147,6 @@ version = "0.0.1"
 name = "toolkit"
 version = "0.0.1"
 dependencies = [
+ "aerie_record",
  "rcore",
 ]

@@ -1,4 +1,5 @@
-/* The lifecycle of the two types and the module init: the only hand-written C of the extension. */
+/* The lifecycle of the two types and the module init, with the module constant RELEASE (the wheel
+   release this binding was built as, AERIE_RELEASE from build.sh). */
 #include "module.h"
 
 PyTypeObject* aerie_node_type = NULL;
@@ -104,9 +105,8 @@ PyMODINIT_FUNC PyInit__aerie(void)
     aerie_node_type = (PyTypeObject*)nt;
     Py_INCREF(nt);
     if (PyModule_AddObject(m, "Ctx", ct) < 0 || PyModule_AddObject(m, "Node", nt) < 0
-        || PyModule_AddIntConstant(m, "ABI_VERSION", (long)rx_abi_version()) < 0
-        || PyModule_AddIntConstant(m, "CONTRACT_VERSION", (long)OB_CONTRACT) < 0
-        || aerie_add_errors(m) < 0 || aerie_add_door(m) < 0) {
+        || PyModule_AddStringConstant(m, "RELEASE", AERIE_RELEASE) < 0 || aerie_add_errors(m) < 0
+        || aerie_add_door(m) < 0) {
         Py_DECREF(m);
         return NULL;
     }

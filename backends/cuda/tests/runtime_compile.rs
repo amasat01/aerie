@@ -189,13 +189,7 @@ fn a_failed_runtime_compile_is_refused_with_its_log_and_publishes_nothing() {
         "{}",
         refused.message
     );
-    assert!(!f
-        .dir
-        .join("store")
-        .read_dir()
-        .unwrap()
-        .flatten()
-        .any(|e| e.path().join("record.json").exists()));
+    assert!(!common::holds_a_slot(&f.dir.join("store")));
 }
 
 #[test]

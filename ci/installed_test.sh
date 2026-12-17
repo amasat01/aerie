@@ -2,7 +2,7 @@
 # The binding's own tests against INSTALLED wheels: the wheels are installed into a fresh environment from the folder alone, checked
 # there (ci/wheels.py check), and binding/test_binding.py runs with the installed module and the installed libraries.
 # Usage: sh ci/installed_test.sh <python> <wheel folder> <fixture folder> <version> <project>...
-#   <fixture folder>  the test libraries (libabi1, libcontract0 and the door fixtures) the gate's binding build wrote into binding/build:
+#   <fixture folder>  the test libraries (the abi1 backend folder and the door fixtures) the gate's binding build wrote into binding/build:
 #                     they are inputs of the tests, never part of a wheel, and the one thing taken from the build
 # Environment: AERIE_AETHER_SRC and AERIE_EAGLE_SRC (the checkouts at the tags of ci/siblings.lock: the tests read the door header and
 # the aether headers), CXX (the host compiler the cpu library calls to build kernels).
@@ -36,14 +36,15 @@ for point in importlib.metadata.entry_points(group="hawk.backends"):
 PY
 mkdir -p binding/build
 cp "$fixtures"/lib* binding/build/
+cp -R "$fixtures"/abi1 binding/build/
 # Where a platform has no cuda wheel (macOS) its folder is absent: the tests list the cuda rows as not applying (binding/test_end_to_end.py
 # states which platforms may lack it) and run every other row; a missing cpu or embedded-c folder fails.
 export AERIE_DIST="$scratch/dist"
 if [ -d "$scratch/dist/aerie_cuda" ]; then
   export CUDA_LIB="$scratch/dist/aerie_cuda/libaerie_cuda.$ext"
 fi
-(cd binding && PYTHONPATH= HOST_LIB="$scratch/dist/aerie_cpu/libaerie_cpu.$ext" ABI1_LIB="build/libabi1.$ext" \
-  CONTRACT0_LIB="build/libcontract0.$ext" "$venv" test_binding.py) >"$scratch/out" 2>&1 \
+(cd binding && PYTHONPATH= HOST_LIB="$scratch/dist/aerie_cpu/libaerie_cpu.$ext" ABI1_LIB="build/abi1/libaerie_abi1.$ext" \
+  "$venv" test_binding.py) >"$scratch/out" 2>&1 \
   || { tail -20 "$scratch/out"; echo "RED: test_binding.py against the installed wheels"; exit 1; }
 grep -E "^not run: |^test_binding: " "$scratch/out"
 grep -Eq "^test_binding: [0-9]+ checks passed" "$scratch/out" || { tail -5 "$scratch/out"; echo "RED: no pass line"; exit 1; }

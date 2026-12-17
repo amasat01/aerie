@@ -147,12 +147,7 @@ fn a_tool_over_its_time_is_refused_by_name_and_publishes_nothing() {
         .build(&unit("u", "int x;"), &dir.join("s"))
         .unwrap_err();
     assert_eq!(refused.kind, Kind::TimedOut);
-    assert!(!dir
-        .join("s")
-        .read_dir()
-        .unwrap()
-        .flatten()
-        .any(|e| e.path().join("record.json").exists()));
+    assert!(!common::holds_a_slot(&dir.join("s")));
 }
 
 #[test]

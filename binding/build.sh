@@ -26,17 +26,46 @@ wings_inc=${RW_INC:-$raptor/rs/wings/include}
 # the front end's surface: what it builds, what it reads back, and the analyses it asks (the query header holds the kind test, walks and constants)
 hdrs="--header $inc/raptor_ir.h --header $inc/raptor_ir_front.h --header $inc/raptor_ir_query.h --header $wings_inc/raptor_wings_front.h"
 py=${PY_INCLUDE:-$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["include"])')}
-cargo build -j 2 --release --manifest-path "$here/gen/Cargo.toml" 2>&1 | tail -1
+mkdir -p "$here/build"
+# Runs a cargo build, shows its last line, and stops the script with the whole output when it fails: a pipe into tail would hide the
+# status and the script would go on to link whatever library an earlier build left. Cargo itself rebuilds exactly what is older than
+# its sources, so every library this script links is asked for on every run.
+# Its first argument is the file that takes cargo's standard output (the messages a later step reads), or `-` for none.
+cargo_build() {
+  messages=$1
+  shift
+  [ "$messages" != - ] || messages=$here/build/cargo.out
+  if ! cargo build -j 2 --release "$@" > "$messages" 2> "$here/build/cargo.log"; then
+    cat "$here/build/cargo.log" >&2
+    echo "build.sh: cargo build $* failed" >&2
+    exit 1
+  fi
+  tail -1 "$here/build/cargo.log"
+}
+# the static library of the raptor checkout, unless a caller names its own
+[ -n "${RX_LIB:-}" ] || cargo_build - --manifest-path "$raptor/Cargo.toml" -p raptor_wings
+cargo_build - --manifest-path "$here/gen/Cargo.toml"
 gen=$repo/target/release/gen
 # the manifest checks the loader answers three calls with (components/manifest)
-cargo build -j 2 --release --manifest-path "$repo/Cargo.toml" -p aerie_manifest 2>&1 | tail -1
+cargo_build - --manifest-path "$repo/Cargo.toml" -p aerie_manifest
 manifest_lib=$repo/target/release/libaerie_manifest.a
 module=$here/build/$("$PYTHON" "$repo/ci/wheels.py" extension)
 mkdir -p "$here/build"
 "$gen" $hdrs --header "$repo/contract/aerie.h" --generated "$here/build/_aerie.c"
+# check 8: the door header's layouts against its door number; writes the assertions compiled below and compares the Rust types
+"$gen" --layout --door "$repo/contract/aerie.h" --layouts "$here/gen/abi_layouts.txt" --header-check "$here/build/header_check.c" \
+  --rust "$repo/components/record/src/abi/aerie_h.rs"
+for std in c11 c17; do
+  clang -x c -std=$std -Wall -Wextra -Werror -pedantic -I"$repo/contract" -I"$inc" -c "$here/build/header_check.c" -o "$here/build/header_check_$std.o"
+done
+for std in c++17 c++20; do
+  clang++ -std=$std -Wall -Wextra -Werror -pedantic -I"$repo/contract" -I"$inc" -I"$here/build" -c "$here/header_check.cpp" -o "$here/build/header_check_$std.o"
+done
+# the release this binding is built as (the module constant RELEASE)
+release=$(sh "$repo/ci/version.sh")
 for f in "$here/build/_aerie.c" "$here/template/types.c" "$here/template/door.c" "$repo/loader/loader.c"; do
   # shellcheck disable=SC2086
-  clang $san -std=c11 -O2 -fPIC -Wall -Wextra -Werror -I"$here/template" -I"$inc" -I"$wings_inc" -I"$repo/contract" -I"$eagle" -I"$py" -c "$f" -o "$here/build/$(basename "$f" .c).o"
+  clang $san -std=c11 -O2 -fPIC -Wall -Wextra -Werror -DAERIE_RELEASE="\"$release\"" -I"$here/template" -I"$inc" -I"$wings_inc" -I"$repo/contract" -I"$eagle" -I"$py" -c "$f" -o "$here/build/$(basename "$f" .c).o"
 done
 # The link leaves unresolved symbols to the import (dynamic lookup, a version script), so a static library older than the headers the
 # wrappers were generated from would only fail when the module loads. Every rx_ / rw_ function the objects call must be defined by it.
@@ -72,9 +101,10 @@ else
   clang $san $shared -o "$module" "$here/build/_aerie.o" "$here/build/types.o" "$here/build/door.o" "$here/build/loader.o" "$manifest_lib" "$lib" \
     -Wl,--version-script="$here/build/aerie.map" -Wl,--gc-sections -lm -ldl
 fi
-# a library with the wrong abi number, for the entry's refusal test
-clang $shared -fPIC -o "$here/build/libabi1.$ext" "$here/fixture/abi1.c"
-clang $shared -fPIC -I"$inc" -I"$repo/contract" -o "$here/build/libcontract0.$ext" "$here/fixture/contract0.c"
+# a backend folder whose library has the wrong door number, for the entry's refusal test
+mkdir -p "$here/build/abi1"
+printf '{"name": "abi1", "version": "0.0.0", "door": 1, "targets": []}\n' > "$here/build/abi1/aerie.json"
+clang $shared -fPIC -std=c11 -I"$repo/contract" -I"$inc" -o "$here/build/abi1/libaerie_abi1.$ext" "$here/fixture/abi1.c"
 # the unit libraries of the door's own fixtures (units; a recorded loop and its reverse; a recorded graph and its reverse; matrix-product units), for the binding's tests of the door calls
 clang $shared -fPIC -std=c11 -I"$eagle" -o "$here/build/libfixture_unit.$ext" "$eagle/eagle/door/test/fixture_unit.c"
 clang $shared -fPIC -std=c11 -I"$eagle" -o "$here/build/libfixture_reverse.$ext" "$eagle/eagle/door/test/fixture_reverse.c"
@@ -82,14 +112,14 @@ clang $shared -fPIC -std=c11 -I"$eagle" -o "$here/build/libfixture_graph.$ext" "
 # The device rows of the binding's tests need the door's device fixtures (device images in the unit library). They are built by the
 # door's own recipes when the cuda library found a CUDA toolkit: the root is the one its build script reports (the one discovery).
 # Without a toolkit the host-only gemm fixture is built and the device fixture is absent; test_door.py then says its device rows were not run.
-cuda_root=$(cargo build -j 2 --release --manifest-path "$repo/Cargo.toml" -p aerie_cuda --message-format=json 2>/dev/null |
-  "$PYTHON" -c 'import json, sys
+cargo_build "$here/build/cuda_messages.json" --manifest-path "$repo/Cargo.toml" -p aerie_cuda --message-format=json
+cuda_root=$("$PYTHON" -c 'import json, sys
 for line in sys.stdin:
     message = json.loads(line)
     if message.get("reason") == "build-script-executed":
         for name, value in message.get("env", []):
             if name == "AERIE_CUDA_TOOLKIT_ROOT":
-                print(value)')
+                print(value)' < "$here/build/cuda_messages.json")
 if [ -n "$cuda_root" ]; then
   make -C "$eagle/eagle/door" CUDA="$cuda_root" CXX="${CXX:-g++}" OUT="$here/build" "$here/build/libfixture_device.$ext" "$here/build/libfixture_gemm.$ext"
 else

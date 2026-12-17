@@ -11,6 +11,7 @@
 //! A record without digests is no slot either; it is rebuilt once and then carries them.
 use crate::refusal::{Done, Kind, Refusal};
 use crate::wire;
+use aerie_record::store::Layout;
 use rcore::json::J;
 use rcore::sha256;
 use std::fs::{self, File};
@@ -159,7 +160,7 @@ impl Store {
                 "store key {key:?} is not lower-case hex"
             )));
         }
-        Ok(self.root.join(&key[..2]).join(key))
+        Ok(Layout::new(&self.root).units().join(&key[..2]).join(key))
     }
 
     /// The whole slot at `slot`, if there is one.
@@ -225,6 +226,16 @@ impl Store {
             HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(entry);
         }
+        Layout::new(&self.root).marking(|| self.build_missing(&slot, &holds, build))
+    }
+
+    /// Builds the slot `slot` under its lock, creating the folders it needs (called inside the marking of the root).
+    fn build_missing(
+        &self,
+        slot: &Path,
+        holds: &impl Fn(&Entry) -> bool,
+        build: impl FnOnce(&Path) -> Done<Built>,
+    ) -> Done<Entry> {
         let parent = slot.parent().unwrap_or(&self.root);
         fs::create_dir_all(parent).map_err(|e| Refusal::io("cannot create", parent, &e))?;
         let lock_path = slot.with_extension("lock");
@@ -232,7 +243,7 @@ impl Store {
             File::create(&lock_path).map_err(|e| Refusal::io("cannot create", &lock_path, &e))?;
         lock.lock()
             .map_err(|e| Refusal::io("cannot lock", &lock_path, &e))?;
-        match Self::inspect(&slot) {
+        match Self::inspect(slot) {
             Lookup::Whole(entry) if holds(&entry) => {
                 HITS.fetch_add(1, Ordering::Relaxed);
                 return Ok(entry);
@@ -249,7 +260,7 @@ impl Store {
             Lookup::Absent(_) => {}
         }
         MISSES.fetch_add(1, Ordering::Relaxed);
-        publish(&slot, build)
+        publish(slot, build)
     }
 }
 
@@ -297,6 +308,10 @@ fn publish(slot: &Path, build: impl FnOnce(&Path) -> Done<Built>) -> Done<Entry>
         })
     });
     let _ = fs::remove_dir_all(&scratch);
+    if outcome.is_err() {
+        // a failed build leaves no empty slot folder behind; a slot that holds anything is not empty and stays
+        let _ = fs::remove_dir(slot);
+    }
     outcome
 }
 

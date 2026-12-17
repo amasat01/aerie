@@ -180,3 +180,19 @@ pub fn elf_image(kernels: &[(&str, u32, u32)]) -> Vec<u8> {
 pub fn new_toolkit(spec: &str, trees: &[HeaderTree], env: Env) -> Result<Toolkit, Refusal> {
     Toolkit::new(spec, trees, env).map(aerie_cuda_lib::register)
 }
+
+/// Whether any slot under the store `root` holds a record: slots sit at `units/<2 hex>/<key>/record.json`.
+pub fn holds_a_slot(root: &Path) -> bool {
+    let folders = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect()
+    };
+    folders(&root.join("units"))
+        .iter()
+        .flat_map(|prefix| folders(prefix))
+        .any(|slot| slot.join("record.json").exists())
+}

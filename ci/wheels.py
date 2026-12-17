@@ -247,6 +247,8 @@ def check(version: str, projects: list) -> None:
     check_installed(version, projects)
 
     suffix = "dylib" if sys.platform == "darwin" else "so"
+    if _aerie.RELEASE != version:
+        raise SystemExit(f"the binding states the release {_aerie.RELEASE}, its wheel is {version}")
     context = _aerie.Ctx()
     opened = []
     for point in importlib.metadata.entry_points(group=GROUP):
@@ -261,7 +263,7 @@ def check(version: str, projects: list) -> None:
             raise SystemExit(
                 f"{folder}: the manifest states {manifest['name']} {manifest['version']}"
             )
-        handle = context.backend_open(str(library))
+        handle = context.backend_open(str(folder))
         reported = context.backend_name(handle)
         context.backend_close(handle)
         if reported != point.name:

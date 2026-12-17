@@ -1,8 +1,9 @@
 """Check the binding.
 
 Run: PYTHONPATH=<binding>/build HOST_LIB=<cpu library> [CUDA_LIB=<cuda library>]
-ABI1_LIB=<binding>/build/libabi1.<dylib or so>
-CONTRACT0_LIB=<binding>/build/libcontract0.<dylib or so> <python> test_binding.py
+ABI1_LIB=<binding>/build/abi1/libaerie_abi1.<dylib or so> <python> test_binding.py
+A backend is opened by its folder, the folder of the library named. HOST_LIB and ABI1_LIB are
+needed: the run stops, naming the variable, without them.
 """
 
 import gc
@@ -16,9 +17,13 @@ import threading
 # the unguarded import fails the script here, naming the missing module.
 import numpy  # noqa: F401
 import test_backend_handles
+import test_build_script
 import test_door
 import test_door_serving
 import test_door_threads
+import test_end_to_end
+import test_record_entries
+import test_sideways
 
 import _aerie as o
 
@@ -133,13 +138,12 @@ pub = sorted(
     if not n.startswith("_") and not n.startswith("EG_") and n not in ("Backend", "Door", "Handle")
 )
 assert pub == [
-    "ABI_VERSION",
     "BadRequest",
-    "CONTRACT_VERSION",
     "Ctx",
     "Fault",
     "Node",
     "NotWritten",
+    "RELEASE",
     "door_at",
     "door_serving",
     "doors_made",
@@ -834,131 +838,116 @@ raises(
 )
 done.append("wing_names: SPECIAL_KINDS and the reserved planes")
 
-# ---- the backend library entry: open by path, name, identity, render, close (HOST_LIB names the
-# library) ----
-lib_path = os.environ.get("HOST_LIB")
-if lib_path:
-    raises(
-        ValueError,
-        lambda: c.backend_open("/nonexistent/libnothing.so"),
-        "backend_open: a path that is not a library",
-    )
-    e = raises(
-        ValueError,
-        lambda: c.backend_open(
-            "/usr/lib/libSystem.B.dylib" if sys.platform == "darwin" else "libc.so.6"
-        ),
-        "backend_open: a library without aerie_v1",
-    )
-    assert str(e).startswith("open: ") and "aerie_v1" in str(e), str(e)
-    old_abi = os.environ.get("ABI1_LIB")
-    if old_abi:
-        e = raises(
-            ValueError,
-            lambda: c.backend_open(old_abi),
-            "backend_open: abi number 1 is refused by name",
-        )
-        assert str(e) == f"open: abi number 1, expected {header_abi()}", str(e)
-    other_contract = os.environ.get("CONTRACT0_LIB")
-    if other_contract:
-        e = raises(
-            ValueError,
-            lambda: c.backend_open(other_contract),
-            "backend_open: another contract version is refused by name",
-        )
-        want = "open: contract version %d, expected %d"
-        assert str(e) == want % (o.CONTRACT_VERSION + 1, o.CONTRACT_VERSION), str(e)
-    lib = c.backend_open(lib_path)
-    done.append("backend_open")
-    assert c.backend_name(lib) == "cpu"
-    done.append("backend_name")
-    ident = c.backend_identity(lib)
-    assert len(ident) == 64 and int(ident, 16) >= 0, ident
-    done.append("backend_identity")
-    e = raises(
-        ValueError,
-        lambda: c.backend_render(lib, "not a dump", "", "()", None, "()", [], "{}"),
-        "backend_render: a bad dump",
-    )
-    assert str(e).startswith("load: "), str(e)
-    c3 = o.Ctx()
-    a3, b3 = mk(c3, "Leaf", [], LEAF % "a"), mk(c3, "Leaf", [], LEAF % "b")
-    s3 = mk(c3, "Op", [a3, b3], ADD)
-    every = [a3, b3, s3, mk(c3, "Assign", [s3], "(('name', 'y'),)")]
-    render_in = lambda cx, nodes, opened, contract: cx.backend_render(  # noqa: E731
-        opened, cx.dump(nodes), "", "[]", None, "[]", [3], contract
-    )[0]
-    render = lambda contract: c3.backend_render(  # noqa: E731
-        lib, c3.dump(every), "", "[]", None, "[]", [3], contract
-    )
-    e = raises(o.BadRequest, lambda: render("{}"), "backend_render: a bad request")
-    assert str(e).startswith("render: not in this build"), str(e)
-    banded = json.dumps({**UNIT, "scalar": "Banded"})
-    e = raises(o.NotWritten, lambda: render(banded), "backend_render: a construct not written")
-    assert str(e) == "render: not in this build: banded mode", str(e)
-    lost = json.dumps({**UNIT, "sinks": [99]})
-    e = raises(o.Fault, lambda: render(lost), "backend_render: a fault of the compiled side")
-    assert str(e).startswith("render: least squares (panic: "), str(e)
-    assert render(json.dumps(UNIT))[0].startswith("// HAWK-emitted host translation unit")
-    # a dump whose only root is the sink names the same nodes by position: the same text comes back
-    sink_only = c3.backend_render(
-        lib, c3.dump(every[3:]), "", "[]", None, "[]", [3], json.dumps(UNIT)
-    )
-    assert sink_only[0] == render(json.dumps(UNIT))[0], "a sink-only dump renders the same unit"
-    done.append("backend_render")
-    e = raises(
-        o.BadRequest,
-        lambda: c.backend_set_text(lib, '{"v": 1, "units": []}'),
-        "backend_set_text: an empty list of units",
-    )
-    assert str(e) == "set_text: a unit set without a unit", str(e)
-    done.append("backend_set_text")
-    here = os.path.dirname(os.path.abspath(__file__))
-    facts_dir = os.path.join(here, "..", "backends", "cpu", "facts")
-    shipped = c.backend_card(lib, facts_dir, "build.json")
-    assert json.loads(shipped)["lanes"]["team_threads"] == 128, shipped
-    e = raises(
-        o.BadRequest,
-        lambda: c.backend_card(lib, facts_dir, "cpu.json"),
-        "backend_card: another name",
-    )
-    assert "cpu.json" in str(e), str(e)
-    done.append("backend_card")
-    cuda_path = os.environ.get("CUDA_LIB")
-    if cuda_path:
-        import test_sideways
 
-        repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-        test_sideways.run(
-            done,
-            o,
-            raises,
-            {"cpu": lib_path, "cuda": cuda_path},
-            {
-                "cpu": os.path.join(repo, "backends", "cpu", "facts"),
-                "cuda": os.path.join(repo, "backends", "cuda", "facts"),
-            },
-            lambda opened: render_in(c3, every, opened, json.dumps(UNIT)),
+# ---- the backend library entry: open by folder, name, identity, render, close (HOST_LIB names
+# the library, ABI1_LIB the library of another door number; each is opened by its folder) ----
+def folder_of(variable):
+    """The folder of the library `variable` names; the run stops, naming it, without it."""
+    path = os.environ.get(variable)
+    if not path:
+        sys.exit(
+            f"test_binding: {variable} is not set: it names a library this run opens by its folder"
         )
-    dist = os.environ.get("AERIE_DIST")
-    if dist:
-        import test_end_to_end
+    return os.path.dirname(os.path.abspath(path))
 
-        def make_nodes():
-            """Return a context, the nodes of y = a + b and the sink position."""
-            cx = o.Ctx()
-            leaf = test_end_to_end.LEAF
-            a, b = mk(cx, "Leaf", [], leaf % "a"), mk(cx, "Leaf", [], leaf % "b")
-            total = mk(cx, "Op", [a, b], ADD)
-            return cx, [a, b, total, mk(cx, "Assign", [total], test_end_to_end.ASSIGN)], [3]
 
-        folders = {
-            "cpu": os.path.join(dist, "aerie_cpu"),
-            "cuda": os.path.join(dist, "aerie_cuda"),
-        }
-        test_end_to_end.run(done, not_run, o, raises, folders, header_abi(), make_nodes)
-    assert c.backend_close(lib) is None
-    done.append("backend_close")
+lib_path = folder_of("HOST_LIB")
+raises(
+    ValueError,
+    lambda: c.backend_open("/nonexistent/aerie_nothing"),
+    "backend_open: a folder without a manifest",
+)
+with tempfile.TemporaryDirectory() as empty:
+    with open(os.path.join(empty, "aerie.json"), "w") as out:
+        out.write(json.dumps({"name": "cpu", "version": "0", "door": 15, "targets": []}))
+    e = raises(
+        ValueError, lambda: c.backend_open(empty), "backend_open: a folder without its library"
+    )
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    assert str(e) == f"open: {empty} holds no libaerie_cpu.{ext}", str(e)
+e = raises(
+    o.NotWritten,
+    lambda: c.backend_open(folder_of("ABI1_LIB")),
+    "backend_open: door number 1 is refused with the release to install",
+)
+want = f"open: the library speaks backend door 1, this binding speaks {header_abi()}"
+tail = f"; install the backend of this binding's release ({o.RELEASE})"
+assert str(e) == want + tail, str(e)
+assert e.code == "door_number", e.code
+lib = c.backend_open(lib_path)
+done.append("backend_open")
+assert c.backend_name(lib) == "cpu"
+done.append("backend_name")
+ident = c.backend_identity(lib)
+assert len(ident) == 64 and int(ident, 16) >= 0, ident
+done.append("backend_identity")
+e = raises(
+    ValueError,
+    lambda: c.backend_render(lib, "not a dump", "", "()", None, "()", [], "{}"),
+    "backend_render: a bad dump",
+)
+assert str(e).startswith("load: "), str(e)
+c3 = o.Ctx()
+a3, b3 = mk(c3, "Leaf", [], LEAF % "a"), mk(c3, "Leaf", [], LEAF % "b")
+s3 = mk(c3, "Op", [a3, b3], ADD)
+every = [a3, b3, s3, mk(c3, "Assign", [s3], "(('name', 'y'),)")]
+render_in = lambda cx, nodes, opened, contract: cx.backend_render(  # noqa: E731
+    opened, cx.dump(nodes), "", "[]", None, "[]", [3], contract
+)[0]
+render = lambda contract: c3.backend_render(  # noqa: E731
+    lib, c3.dump(every), "", "[]", None, "[]", [3], contract
+)
+e = raises(o.BadRequest, lambda: render("{}"), "backend_render: a bad request")
+assert str(e).startswith("render: not in this build"), str(e)
+banded = json.dumps({**UNIT, "scalar": "Banded"})
+e = raises(o.NotWritten, lambda: render(banded), "backend_render: a construct not written")
+assert str(e) == "render: not in this build: banded mode", str(e)
+lost = json.dumps({**UNIT, "sinks": [99]})
+e = raises(o.Fault, lambda: render(lost), "backend_render: a fault of the compiled side")
+assert str(e).startswith("render: least squares (panic: "), str(e)
+assert render(json.dumps(UNIT))[0].startswith("// HAWK-emitted host translation unit")
+# a dump whose only root is the sink names the same nodes by position: the same text comes back
+sink_only = c3.backend_render(lib, c3.dump(every[3:]), "", "[]", None, "[]", [3], json.dumps(UNIT))
+assert sink_only[0] == render(json.dumps(UNIT))[0], "a sink-only dump renders the same unit"
+done.append("backend_render")
+shipped = c.backend_card(lib, "build.json")
+assert json.loads(shipped)["lanes"]["team_threads"] == 128, shipped
+e = raises(
+    o.BadRequest,
+    lambda: c.backend_card(lib, "cpu.json"),
+    "backend_card: another name",
+)
+assert "cpu.json" in str(e), str(e)
+done.append("backend_card")
+cuda_folder = folder_of("CUDA_LIB")
+test_sideways.run(
+    done,
+    o,
+    raises,
+    {"cpu": lib_path, "cuda": cuda_folder},
+    lambda opened: render_in(c3, every, opened, json.dumps(UNIT)),
+)
+dist = os.environ.get("AERIE_DIST")
+if not dist:
+    sys.exit("test_binding: AERIE_DIST is not set: it names the folder of the built backends")
+
+
+def make_nodes():
+    """Return a context, the nodes of y = a + b and the sink position."""
+    cx = o.Ctx()
+    leaf = test_end_to_end.LEAF
+    a, b = mk(cx, "Leaf", [], leaf % "a"), mk(cx, "Leaf", [], leaf % "b")
+    total = mk(cx, "Op", [a, b], ADD)
+    return cx, [a, b, total, mk(cx, "Assign", [total], test_end_to_end.ASSIGN)], [3]
+
+
+folders = {
+    "cpu": os.path.join(dist, "aerie_cpu"),
+    "cuda": os.path.join(dist, "aerie_cuda"),
+}
+test_end_to_end.run(done, not_run, o, raises, folders, header_abi(), make_nodes)
+assert c.backend_close(lib) is None
+done.append("backend_close")
 # ---- the fold threshold: the rule is the library's ----
 assert c.fold_exceeds(3, 2) is True and c.fold_exceeds(2, 2) is False
 e = raises(ValueError, lambda: c.fold_exceeds(3, None), "fold_exceeds: no threshold")
@@ -1175,7 +1164,7 @@ e = raises(
     lambda: c.backend_target_id("9x"),
     "backend_target_id: a name outside the grammar is refused",
 )
-assert str(e).startswith("the target id '9x' is not a target id"), str(e)
+assert str(e).startswith("target_id: the target id '9x' is not a target id"), str(e)
 with tempfile.TemporaryDirectory() as root:
     good = aerie_folder(root, "cpu", [ROW])
     twin = aerie_folder(root, "twin", [{**ROW, "request": "Ho-st"}])
@@ -1189,7 +1178,7 @@ with tempfile.TemporaryDirectory() as root:
         lambda: c.backend_roster(json.dumps([good, twin])),
         "backend_roster: two aeries serving one id are refused",
     )
-    assert str(e) == "target 'host' is served by both 'cpu' and 'twin'; keep one", str(e)
+    assert str(e) == "roster: target 'host' is served by both 'cpu' and 'twin'; keep one", str(e)
     made = c.backend_roster(json.dumps([good, wings]))
     assert json.loads(c.backend_serving(made, "HOST")) == {"id": "host", "aerie": "cpu"}
     done.append("backend_serving: the AERIE that serves a target in any spelling")
@@ -1198,14 +1187,16 @@ with tempfile.TemporaryDirectory() as root:
         lambda: c.backend_serving(made, "tpu"),
         "backend_serving: a target nobody serves is refused naming the served and the refused",
     )
-    head = "target 'tpu' is served by no backend found; the served targets are ('host',) "
+    head = "serving: target 'tpu' is served by no backend found; the served targets are ('host',) "
     assert str(e).startswith(head + f"(searched: {good}, {wings}); refused: "), str(e)
+
+test_record_entries.run(done, raises, o, c, lib_path)
+test_build_script.run(done)
 
 # the door is the runtime of the cpu library: two opened handles of it, and the cuda
 # library's, which has none
 backends = {"cpu": c.backend_open(lib_path), "second": c.backend_open(lib_path)}
-if os.environ.get("CUDA_LIB"):
-    backends["cuda"] = c.backend_open(os.environ["CUDA_LIB"])
+backends["cuda"] = c.backend_open(folder_of("CUDA_LIB"))
 test_door.run(done, raises, not_run, backends)
 
 test_door_serving.run(done, raises, not_run, backends)
@@ -1214,6 +1205,7 @@ test_backend_handles.run(done, lib_path)
 
 test_door_threads.run(done, backends, lib_path)
 test_door_threads.compile_leaves_other_threads_running(done, lib_path)
+test_door_threads.state_counters_follow_their_builds(done, lib_path)
 recipe_versus_free(done, backends["second"])
 try:
     import jax  # noqa: F401

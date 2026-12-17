@@ -1,0 +1,323 @@
+//! The plan of a build over the roster: which backend lowers each target, which step leads and which follow it, which
+//! targets are built alone, which backend links and which one's runtime loads. The roster's rows state each library's role
+//! (`cut`: leads or follows; `entry`: host, device or source); nothing else decides.
+use crate::json::{emit, quote};
+use crate::refusal::{not_json, Refusal};
+use rcore::json::{parse, J};
+
+/// One step of the plan: a target lowered by its backend, with the targets of the other steps and the leader it follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// The target id of the step.
+    pub target: String,
+    /// The backend that serves it.
+    pub aerie: String,
+    /// The target ids of the other steps, in step order.
+    pub companions: Vec<String>,
+    /// The leader's target id, when the step follows a leader.
+    pub follows: Option<String>,
+}
+
+/// A target built alone (its row enters as source): its id and its backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alone {
+    /// The target id.
+    pub target: String,
+    /// The backend that serves it.
+    pub aerie: String,
+}
+
+/// The plan of one build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// The steps, the leader first, the others in the order asked.
+    pub steps: Vec<Step>,
+    /// The backend that merges, links and publishes.
+    pub linker: String,
+    /// The backend whose runtime loads the build; none for a build of targets built alone.
+    pub loads: Option<String>,
+    /// The targets built alone, in the order asked.
+    pub alone: Vec<Alone>,
+}
+
+/// How a row's code is entered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// Called on the host.
+    Host,
+    /// Launched on a device.
+    Device,
+    /// Made as source text and built alone.
+    Source,
+}
+
+/// The row that serves one asked target.
+#[derive(Debug)]
+struct Row {
+    /// The target id.
+    target: String,
+    /// The backend that serves it.
+    aerie: String,
+    /// Whether the row leads.
+    leads: bool,
+    /// How its code is entered.
+    entry: Entry,
+}
+
+/// The plan of `targets` (a JSON list of target ids) over `roster` (the roster as the manifest component answers it),
+/// as JSON text.
+///
+/// # Errors
+/// A sentence naming the targets: two rows that lead, two steps that enter on the host, a target no backend serves, a row
+/// without its role, a list that is not one of distinct ids.
+pub fn plan(roster: &str, targets: &str) -> Result<String, Refusal> {
+    let roster = parse(roster).map_err(|why| not_json("roster", &why))?;
+    let asked = asked_ids(targets)?;
+    let rows = asked
+        .iter()
+        .map(|id| row_of(&roster, id))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Plan::of(&rows)?.to_json())
+}
+
+/// The distinct target ids of the JSON list `targets`.
+fn asked_ids(targets: &str) -> Result<Vec<String>, Refusal> {
+    let not_ids = || Refusal::bad_request("the targets are not a JSON list of target ids");
+    let J::Arr(items) = parse(targets).map_err(|why| not_json("list of targets", &why))? else {
+        return Err(not_ids());
+    };
+    let mut ids: Vec<String> = vec![];
+    for item in &items {
+        let id = item.str().ok_or_else(not_ids)?;
+        if ids.iter().any(|seen| seen == id) {
+            return Err(Refusal::bad_request(format!(
+                "target {} is asked twice",
+                quote(id)
+            )));
+        }
+        ids.push(id.to_string());
+    }
+    if ids.is_empty() {
+        return Err(Refusal::bad_request("a plan is asked for no target"));
+    }
+    Ok(ids)
+}
+
+/// The row of `roster` that serves target `id`, with its role.
+fn row_of(roster: &J, id: &str) -> Result<Row, Refusal> {
+    for aerie in roster.get("aeries").map_or(&[][..], J::arr) {
+        let name = aerie.get("name").and_then(J::str).unwrap_or_default();
+        let Some(row) = aerie
+            .get("targets")
+            .map_or(&[][..], J::arr)
+            .iter()
+            .find(|r| r.get("request").and_then(J::str) == Some(id))
+        else {
+            continue;
+        };
+        let whose = format!(
+            "the row of target {} (served by {})",
+            quote(id),
+            quote(name)
+        );
+        let member = |m: &str| {
+            row.get(m)
+                .and_then(J::str)
+                .ok_or_else(|| Refusal::bad_request(format!("{whose} states no {m}")))
+        };
+        let leads = match member("cut")? {
+            "leads" => true,
+            "follows" => false,
+            other => {
+                return Err(Refusal::bad_request(format!(
+                    "{whose} states cut {}; a row leads or follows",
+                    quote(other)
+                )))
+            }
+        };
+        let entry = match member("entry")? {
+            "host" => Entry::Host,
+            "device" => Entry::Device,
+            "source" => Entry::Source,
+            other => {
+                return Err(Refusal::bad_request(format!(
+                    "{whose} states entry {}; a row enters as host, device or source",
+                    quote(other)
+                )))
+            }
+        };
+        return Ok(Row {
+            target: id.to_string(),
+            aerie: name.to_string(),
+            leads,
+            entry,
+        });
+    }
+    Err(Refusal::bad_request(format!(
+        "target {} is served by no backend of the roster",
+        quote(id)
+    )))
+}
+
+/// The refusal of two rows that share a role only one of them may hold.
+fn two(first: &Row, second: &Row, role: &str) -> Refusal {
+    Refusal::bad_request(format!(
+        "the targets {} (served by {}) and {} (served by {}) both {role}",
+        quote(&first.target),
+        quote(&first.aerie),
+        quote(&second.target),
+        quote(&second.aerie)
+    ))
+}
+
+impl Plan {
+    /// The plan of the asked `rows`, in the order asked.
+    fn of(rows: &[Row]) -> Result<Plan, Refusal> {
+        let (alone, stepped): (Vec<&Row>, Vec<&Row>) =
+            rows.iter().partition(|r| r.entry == Entry::Source);
+        let leaders: Vec<&&Row> = stepped.iter().filter(|r| r.leads).collect();
+        if let [first, second, ..] = leaders[..] {
+            return Err(two(first, second, "lead; one step of a build leads"));
+        }
+        let leader = leaders.first().copied();
+        let hosts: Vec<&&Row> = stepped.iter().filter(|r| r.entry == Entry::Host).collect();
+        if let [first, second, ..] = hosts[..] {
+            return Err(two(
+                first,
+                second,
+                "enter on the host; one step of a build does",
+            ));
+        }
+        let mut order: Vec<&Row> = leader.into_iter().copied().collect();
+        order.extend(stepped.iter().filter(|r| !r.leads));
+        let steps = order
+            .iter()
+            .map(|row| Step {
+                target: row.target.clone(),
+                aerie: row.aerie.clone(),
+                companions: order
+                    .iter()
+                    .filter(|o| o.target != row.target)
+                    .map(|o| o.target.clone())
+                    .collect(),
+                follows: leader
+                    .filter(|l| l.target != row.target)
+                    .map(|l| l.target.clone()),
+            })
+            .collect::<Vec<_>>();
+        let loads = hosts
+            .first()
+            .map(|h| &h.aerie)
+            .or(order.first().map(|r| &r.aerie))
+            .cloned();
+        let linker = loads
+            .clone()
+            .or_else(|| alone.first().map(|r| r.aerie.clone()))
+            .unwrap_or_default();
+        let alone = alone
+            .iter()
+            .map(|r| Alone {
+                target: r.target.clone(),
+                aerie: r.aerie.clone(),
+            })
+            .collect();
+        Ok(Plan {
+            steps,
+            linker,
+            loads,
+            alone,
+        })
+    }
+
+    /// The plan as JSON text: `{"steps": [{"target", "aerie", "companions", "follows"}], "linker", "loads", "alone":
+    /// [{"target", "aerie"}]}`.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let text = |t: &str| J::Str(t.to_string());
+        let steps = self
+            .steps
+            .iter()
+            .map(|s| {
+                J::Obj(vec![
+                    ("target".into(), text(&s.target)),
+                    ("aerie".into(), text(&s.aerie)),
+                    (
+                        "companions".into(),
+                        J::Arr(s.companions.iter().map(|c| text(c)).collect()),
+                    ),
+                    ("follows".into(), s.follows.as_deref().map_or(J::Null, text)),
+                ])
+            })
+            .collect();
+        let alone = self
+            .alone
+            .iter()
+            .map(|a| {
+                J::Obj(vec![
+                    ("target".into(), text(&a.target)),
+                    ("aerie".into(), text(&a.aerie)),
+                ])
+            })
+            .collect();
+        emit(&J::Obj(vec![
+            ("steps".into(), J::Arr(steps)),
+            ("linker".into(), text(&self.linker)),
+            ("loads".into(), self.loads.as_deref().map_or(J::Null, text)),
+            ("alone".into(), J::Arr(alone)),
+        ]))
+    }
+
+    /// The plan `text` states, as [`Plan::to_json`] writes it.
+    ///
+    /// # Errors
+    /// A sentence naming the member that is absent or of another kind.
+    pub fn from_json(text: &str) -> Result<Plan, Refusal> {
+        let value = parse(text).map_err(|why| not_json("plan", &why))?;
+        let bad = |what: &str| {
+            Refusal::bad_request(format!("the plan's {what} is absent or of another kind"))
+        };
+        let text_at = |v: &J, m: &str| {
+            v.get(m)
+                .and_then(J::str)
+                .map(str::to_string)
+                .ok_or_else(|| bad(m))
+        };
+        let maybe_at = |v: &J, m: &str| match v.get(m) {
+            Some(J::Null) => Ok(None),
+            Some(J::Str(s)) => Ok(Some(s.clone())),
+            _ => Err(bad(m)),
+        };
+        let list = |v: &J, m: &str| match v.get(m) {
+            Some(J::Arr(items)) => Ok(items.clone()),
+            _ => Err(bad(m)),
+        };
+        let mut steps = vec![];
+        for s in list(&value, "steps")? {
+            let companions = list(&s, "companions")?
+                .iter()
+                .map(|c| c.str().map(str::to_string).ok_or_else(|| bad("companions")))
+                .collect::<Result<_, _>>()?;
+            steps.push(Step {
+                target: text_at(&s, "target")?,
+                aerie: text_at(&s, "aerie")?,
+                companions,
+                follows: maybe_at(&s, "follows")?,
+            });
+        }
+        let alone = list(&value, "alone")?
+            .iter()
+            .map(|a| {
+                Ok(Alone {
+                    target: text_at(a, "target")?,
+                    aerie: text_at(a, "aerie")?,
+                })
+            })
+            .collect::<Result<_, Refusal>>()?;
+        Ok(Plan {
+            steps,
+            linker: text_at(&value, "linker")?,
+            loads: maybe_at(&value, "loads")?,
+            alone,
+        })
+    }
+}

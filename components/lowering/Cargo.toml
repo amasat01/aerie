@@ -10,6 +10,7 @@ raptor_wings = { path = "../../../raptor/rs/wings" }
 rcore = { path = "../../../raptor/rs/core" }
 aether_writers = { path = "../../../aether/rs/writers" }
 toolkit = { path = "../toolkit" }
+aerie_record = { path = "../record" }
 aether_raise = { path = "../../../aether/rs/raise" }
 
 [lints]

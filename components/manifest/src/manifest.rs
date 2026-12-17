@@ -1,6 +1,6 @@
 //! Reading and checking the manifest `aerie.json` of one AERIE folder.
-use crate::json::name;
 use crate::target::{canonical, not_an_id};
+use aerie_record::json::name;
 use rcore::json::{parse, J};
 use std::path::Path;
 
@@ -79,8 +79,8 @@ fn shape_refusal(path: &str, manifest: &J) -> Option<String> {
     unknown.first().map(|key| {
         format!(
             "{path}: unknown manifest key {} (the keys are {}); a misspelt key is refused, never ignored",
-            crate::json::quote(key),
-            crate::json::python_list(&MEMBERS)
+            aerie_record::json::quote(key),
+            aerie_record::json::python_list(&MEMBERS)
         )
     })
 }
@@ -128,7 +128,7 @@ pub fn read(folder: &Path) -> Result<J, String> {
     if let Some(twice) = twice.first() {
         return Err(format!(
             "{path}: the manifest states the target id {} in more than one row (ids are compared in their one spelling)",
-            crate::json::quote(twice)
+            aerie_record::json::quote(twice)
         ));
     }
     let mut checked = vec![("folder".to_string(), J::Str(folder.display().to_string()))];

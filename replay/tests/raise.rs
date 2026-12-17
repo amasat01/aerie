@@ -7,10 +7,9 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
-use aerie_lowering::door::AerieV1;
 use aether_writers::contract::types::Target;
 use raptor_ir::canon::{rx_canonical, rx_digest};
-use raptor_ir::door::{RX_OK, RX_TRUNC};
+use raptor_ir::door::RX_OK;
 use raptor_ir::dump::rx_load;
 use rcore::json::{self, J};
 use std::ffi::{c_char, CStr, CString};
@@ -39,56 +38,25 @@ fn project(path: &str) -> String {
         .to_string()
 }
 
-/// The status of the raise entry and its answer, or the refusal text and its code.
+/// The raise entry's answer, or the refusal text and its code.
 fn raise(request: &str) -> Result<String, (String, String)> {
-    let table: &AerieV1 = aerie_replay::table_of(Target::Host);
-    let ctx = (table.ctx_new)();
-    let mut buf = vec![0 as c_char; 1 << 20];
-    let mut len = 0usize;
-    let mut status = (table.raise)(
-        ctx,
-        request.as_ptr().cast(),
-        request.len(),
-        buf.as_mut_ptr(),
-        buf.len(),
-        &raw mut len,
-    );
-    if status == RX_TRUNC {
-        buf = vec![0 as c_char; len];
-        status = (table.raise)(
-            ctx,
-            request.as_ptr().cast(),
-            request.len(),
-            buf.as_mut_ptr(),
-            buf.len(),
-            &raw mut len,
-        );
-    }
-    let done = if status == RX_OK {
-        let bytes: Vec<u8> = buf[..len].iter().map(|c| *c as u8).collect();
-        Ok(String::from_utf8(bytes).unwrap())
+    let table = aerie_replay::table_of(Target::Host);
+    // SAFETY: the request is valid for its length and the reply is the one `ask` prepares.
+    let answered = aerie_replay::ask(table, |reply| unsafe {
+        (table.raise)(request.as_ptr().cast(), request.len(), reply)
+    });
+    if answered.status == RX_OK {
+        Ok(answered.text)
     } else {
-        // SAFETY: the table answers NUL-terminated texts that live as long as the context.
-        let say = |text: *const c_char| {
-            unsafe { CStr::from_ptr(text) }
-                .to_str()
-                .unwrap()
-                .to_string()
-        };
-        Err((
-            say(unsafe { (table.last_error)(ctx) }),
-            say(unsafe { (table.last_code)(ctx) }),
-        ))
-    };
-    // SAFETY: `ctx` came from this table's `ctx_new` and is freed once.
-    unsafe { (table.ctx_free)(ctx) };
-    done
+        Err((answered.text, answered.code))
+    }
 }
 
 /// The canonical digest of an IR document, read in a context of the library as a front end reads it.
 fn digest(ir: &str) -> String {
     let table = aerie_replay::table_of(Target::Host);
-    let ctx = (table.ctx_new)();
+    // SAFETY: the table's context maker takes nothing.
+    let ctx = unsafe { (table.ctx_new)() };
     let (mut roots, mut count) = ([0u32; 64], 0usize);
     let mut walk = 0u32;
     let mut out = [0 as c_char; 65];
@@ -101,7 +69,7 @@ fn digest(ir: &str) -> String {
                 .to_string()
         };
         let loaded = rx_load(
-            ctx,
+            ctx.cast(),
             ir.as_ptr().cast(),
             ir.len(),
             roots.as_mut_ptr(),
@@ -110,7 +78,7 @@ fn digest(ir: &str) -> String {
         );
         assert_eq!(loaded, RX_OK, "load: {}", said());
         let walked = rx_canonical(
-            ctx,
+            ctx.cast(),
             roots.as_ptr(),
             count,
             c"()".as_ptr(),
@@ -120,7 +88,7 @@ fn digest(ir: &str) -> String {
         );
         assert_eq!(walked, RX_OK, "canonical: {}", said());
         assert_eq!(
-            rx_digest(ctx, walk, out.as_mut_ptr()),
+            rx_digest(ctx.cast(), walk, out.as_mut_ptr()),
             RX_OK,
             "digest: {}",
             said()
@@ -270,17 +238,17 @@ fn an_unbounded_while_on_a_traced_value_is_refused_naming_its_line() {
     assert_eq!(code, "tool_failed");
 }
 
-/// The author entry over the roots of an IR document: the text and the size the entry stated on a call made with a buffer of
-/// one byte, or the refusal text. The size is the text's length, and a buffer of that length plus the NUL holds the text.
-fn author(ir: &str, name: &str) -> Result<(usize, String), String> {
-    let table: &AerieV1 = aerie_replay::table_of(Target::Host);
-    let ctx = (table.ctx_new)();
+/// The author entry over the roots of an IR document: the text, or the refusal text.
+fn author(ir: &str, name: &str) -> Result<String, String> {
+    let table = aerie_replay::table_of(Target::Host);
+    // SAFETY: the table's context maker takes nothing.
+    let ctx = unsafe { (table.ctx_new)() };
     let (mut roots, mut count) = ([0u32; 64], 0usize);
     let name = CString::new(name).unwrap();
     // SAFETY: every pointer is valid for the length given beside it, and `ctx` is live until freed below.
-    let done = unsafe {
+    let answered = unsafe {
         let loaded = rx_load(
-            ctx,
+            ctx.cast(),
             ir.as_ptr().cast(),
             ir.len(),
             roots.as_mut_ptr(),
@@ -288,7 +256,7 @@ fn author(ir: &str, name: &str) -> Result<(usize, String), String> {
             &raw mut count,
         );
         assert_eq!(loaded, RX_OK, "load");
-        let ask = |buf: &mut Vec<c_char>, len: &mut usize| {
+        aerie_replay::ask(table, |reply| {
             (table.author)(
                 ctx,
                 roots.as_ptr(),
@@ -296,42 +264,27 @@ fn author(ir: &str, name: &str) -> Result<(usize, String), String> {
                 name.as_ptr(),
                 c"[]".as_ptr(),
                 2,
-                buf.as_mut_ptr(),
-                buf.len(),
-                len,
+                reply,
             )
-        };
-        let (mut buf, mut len) = (vec![0 as c_char; 1], 0usize);
-        let mut status = ask(&mut buf, &mut len);
-        let stated = len;
-        if status == RX_TRUNC {
-            buf = vec![0 as c_char; len + 1];
-            status = ask(&mut buf, &mut len);
-        }
-        if status == RX_OK {
-            let bytes: Vec<u8> = buf[..len].iter().map(|c| *c as u8).collect();
-            Ok((stated, String::from_utf8(bytes).unwrap()))
-        } else {
-            Err(CStr::from_ptr((table.last_error)(ctx))
-                .to_str()
-                .unwrap()
-                .to_string())
-        }
+        })
     };
     // SAFETY: `ctx` came from this table's `ctx_new` and is freed once.
     unsafe { (table.ctx_free)(ctx) };
-    done
+    if answered.status == RX_OK {
+        Ok(answered.text)
+    } else {
+        Err(answered.text)
+    }
 }
 
 /// Oracle: the digest of the kernel the raise gave. The text the entry writes for a kernel is raised again, from a header that holds
-/// it, and has the digest of the original; the first call of the two-call sizing states the length of the text.
+/// it, and has the digest of the original.
 #[test]
 fn the_text_written_for_a_raised_kernel_raises_again_to_its_digest() {
     let answered = kernels(&raise(&request(&scratch("author"))).unwrap());
     let (name, ir, _) = answered.into_iter().next().unwrap();
     let function = name.replace("::", "_");
-    let (stated, text) = author(&ir, &function).unwrap();
-    assert_eq!(stated, text.len());
+    let text = author(&ir, &function).unwrap();
     assert!(text.contains(&format!("inline void {function}(")), "{text}");
     let folder = scratch("author_again");
     std::fs::write(folder.join("written.h"), &text).unwrap();

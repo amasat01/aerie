@@ -1830,12 +1830,13 @@ mod tests {
             member.sinks = vec![7];
         }
         let table = crate::door::table::<crate::testing::TestHost>();
-        let ctx = (table.ctx_new)();
+        // SAFETY: `ctx_new` takes nothing and answers a context this test frees once.
+        let ctx = unsafe { (table.ctx_new)() }.cast::<raptor_ir::record::Ctx>();
         let dir = crate::testing::shipped();
         let why =
             crate::lower::lower(&crate::testing::TestHost, ctx, &bad.to_json(), &dir).unwrap_err();
         // SAFETY: `ctx` came from this table's `ctx_new` and is freed once.
-        unsafe { (table.ctx_free)(ctx) };
+        unsafe { (table.ctx_free)(ctx.cast()) };
         assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
         assert!(
             why.reason.contains("sinks") && why.reason.contains('7'),
@@ -1847,7 +1848,8 @@ mod tests {
     #[test]
     fn a_team_op_inside_a_loop_of_the_body_is_a_named_refusal_not_a_fault() {
         let table = crate::door::table::<crate::testing::TestHost>();
-        let ctx = (table.ctx_new)();
+        // SAFETY: `ctx_new` takes nothing and answers a context this test frees once.
+        let ctx = unsafe { (table.ctx_new)() }.cast::<raptor_ir::record::Ctx>();
         // SAFETY: `ctx` came from this table's `ctx_new`; nothing else holds it until it is freed below.
         let c = unsafe { &mut *ctx };
         let leaf = |c: &mut raptor_ir::record::Ctx, role: &str, name: &str, shape: &[i64]| {
@@ -1911,7 +1913,7 @@ mod tests {
         let why = crate::lower::lower(&crate::testing::TestHost, ctx, &asked.to_json(), &dir)
             .unwrap_err();
         // SAFETY: `ctx` came from this table's `ctx_new` and is freed once.
-        unsafe { (table.ctx_free)(ctx) };
+        unsafe { (table.ctx_free)(ctx.cast()) };
         assert_ne!(
             why.kind,
             aether_writers::refuse::RefusalKind::Fault,

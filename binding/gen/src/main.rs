@@ -1,7 +1,10 @@
 //! gen [--header H] [--out F]            writes the generated C of the extension from the door header
 //! gen --check [--header H --template D --generated F --ext SO --door-header H --door-source C]   the gate
+//! gen --layout --door H --layouts L --header-check C --rust R [--write-rust]   check 8 alone (see layout.rs)
 //! std only. A prototype the generator does not understand is refused, never skipped.
+mod layout;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
 
@@ -21,7 +24,7 @@ const TEMPLATE_ALLOW: [&str; 7] = [
     "Node_hash",
     "PyInit__aerie",
 ];
-const TEMPLATE_RX: [&str; 3] = ["rx_ctx_new", "rx_ctx_free", "rx_abi_version"];
+const TEMPLATE_RX: [&str; 2] = ["rx_ctx_new", "rx_ctx_free"];
 // the Node surface: python name, door function, getter (true) or method (false). A front end reads back what it made through
 // these: the class, the operands, the type and the typed fields of a node (raptor_ir_front.h); every other question is the backend's
 const NODE_SURFACE: [(&str, &str, bool); 13] = [
@@ -40,7 +43,12 @@ const NODE_SURFACE: [(&str, &str, bool); 13] = [
     ("field_pairs", "rx_field_pairs", false),
 ];
 // Prototypes of the headers the binding does not wrap: the runtime lookup, which the door module of the template calls. Every other shape has a rule, and a prototype without one is refused.
-const NOT_WRAPPED: [&str; 1] = ["ob_runtime_symbol"];
+const NOT_WRAPPED: [&str; 4] = [
+    "ob_runtime_symbol",
+    "ob_answer_view",
+    "ob_answer_free",
+    "aerie_v1",
+];
 // The `int*` outputs that are codes, not flags (a flag answers a Python bool).
 const CODE_OUTPUTS: [&str; 2] = ["rx_field_kind", "rw_wide_element_kind"];
 // The prefixes of the readers whose status RX_ABSENT answers None: a field that holds nothing, and a value that is not per key.
@@ -109,6 +117,76 @@ struct Proto {
     name: String,
     params: Vec<P>,
     text: String,
+    /// For an entry of the backend door (`ob_*`): its parameters and whether it returns a static text instead of an answer
+    /// (see `door_wrapper`).
+    door: Option<(Vec<D>, bool)>,
+}
+
+/// One parameter of an entry of the backend door, as its wrapper takes it from Python.
+#[derive(Debug, Clone)]
+enum D {
+    /// A `Backend` object: `ob_backend* <name>`.
+    Backend,
+    /// The handle `ob_open` makes: `ob_backend** <name>`.
+    Opened,
+    /// The caller's context, `rx_ctx* ctx`: the `Ctx` the method is called on.
+    Context,
+    /// A `str` passed as a text and its byte length (`const char* <x>, size_t <x>_len`).
+    Text(String),
+    /// A `str`, NUL-terminated; `None` allowed when the bool is set (`force`, `stated`: NULL is none).
+    Cstr(String, bool),
+    /// A sequence of node positions of a dump (`const rx_node* <x>, size_t n_<x>` of an entry with no context).
+    Positions(String),
+    /// A sequence of nodes of the `Ctx` (`const rx_node* <x>, size_t n_<x>` of an entry that takes the context).
+    Nodes(String),
+    /// The answer, `ob_answer** out`.
+    Answer,
+}
+
+/// The parameters of an entry of the backend door, or the reason a parameter has no rule.
+fn parse_door_params(raw: &str, whole: &str) -> Result<Vec<D>, String> {
+    let bad = |m: &str| format!("cannot wrap `{whole}`: {m}");
+    let shape = |p: &str| {
+        let n = p
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(" *", "*");
+        let k = n.rfind(['*', ' ']).map_or(0, |i| i + 1);
+        (n[..k].trim().to_string(), n[k..].to_string())
+    };
+    let ps: Vec<(String, String)> = raw.split(',').map(shape).collect();
+    let takes_context = ps.iter().any(|(t, _)| t == "rx_ctx*");
+    let (mut out, mut i) = (vec![], 0);
+    while i < ps.len() {
+        let (t, n) = &ps[i];
+        let sized = |want: &str| {
+            ps.get(i + 1)
+                .is_some_and(|(nt, nn)| nt == "size_t" && nn == want)
+        };
+        match t.as_str() {
+            "ob_backend*" | "const ob_backend*" => out.push(D::Backend),
+            "ob_backend**" => out.push(D::Opened),
+            "rx_ctx*" => out.push(D::Context),
+            "ob_answer**" => out.push(D::Answer),
+            "const char*" if sized(&format!("{n}_len")) => {
+                out.push(D::Text(n.clone()));
+                i += 1;
+            }
+            "const char*" => out.push(D::Cstr(n.clone(), n == "force" || n == "stated")),
+            "const rx_node*" if sized(&format!("n_{n}")) => {
+                out.push(if takes_context {
+                    D::Nodes(n.clone())
+                } else {
+                    D::Positions(n.clone())
+                });
+                i += 1;
+            }
+            _ => return Err(bad(&format!("no rule for the parameter `{t} {n}`"))),
+        }
+        i += 1;
+    }
+    Ok(out)
 }
 
 /// the header without block comments; an optional-pointer comment (`/* NULL ...*/`) becomes the marker `@opt`
@@ -437,6 +515,7 @@ fn parse_header(src: &str) -> Result<(Vec<Proto>, usize), String> {
         .join("\n")
         .replace("extern \"C\" {", "");
     let (mut protos, mut other) = (vec![], 0);
+    let mut door_protos: Vec<(String, Vec<D>, bool, String)> = vec![];
     let mut stmts: Vec<String> = vec![];
     let (mut cur, mut depth) = (String::new(), 0);
     for c in body.chars() {
@@ -471,14 +550,29 @@ fn parse_header(src: &str) -> Result<(Vec<Proto>, usize), String> {
         );
         let name = ident_last(&s[..a]);
         let ret = s[..a].trim_end_matches(&name[..]).trim().replace(" *", "*");
+        if NOT_WRAPPED.contains(&name.as_str()) {
+            other += 1;
+            continue;
+        }
         if !(name.starts_with("rx_") || name.starts_with("rw_") || name.starts_with("ob_")) {
             return Err(format!(
                 "cannot wrap `{s}`: the name does not start with rx_, rw_ or ob_"
             ));
         }
         let inner = s[a + 1..b].trim();
-        if NOT_WRAPPED.contains(&name.as_str()) {
-            other += 1;
+        if name.starts_with("ob_") {
+            let returns_text = ret == "const char*";
+            if ret != "int32_t" && !returns_text {
+                return Err(format!(
+                    "cannot wrap `{s}`: the return type is `{ret}`, not int32_t"
+                ));
+            }
+            door_protos.push((
+                name,
+                parse_door_params(inner, s)?,
+                returns_text,
+                s.split_whitespace().collect::<Vec<_>>().join(" "),
+            ));
             continue;
         }
         let mut params = if inner == "void" || LIFECYCLE.contains(&name.as_str()) {
@@ -500,6 +594,15 @@ fn parse_header(src: &str) -> Result<(Vec<Proto>, usize), String> {
             name,
             params,
             text: s.split_whitespace().collect::<Vec<_>>().join(" "),
+            door: None,
+        });
+    }
+    for (name, params, returns_text, text) in door_protos {
+        protos.push(Proto {
+            name,
+            params: vec![],
+            text,
+            door: Some((params, returns_text)),
         });
     }
     Ok((protos, other))
@@ -562,6 +665,23 @@ fn unlocked(p: &Proto) -> bool {
         && !p.params.iter().any(touches_context)
 }
 
+/// Declares and reads a text that crosses with its length: one `str` (never bytes), its UTF-8 bytes borrowed for the call.
+fn sized_text(
+    decl: &mut String,
+    conv: &mut String,
+    n: impl std::fmt::Display,
+    l: impl std::fmt::Display,
+) {
+    let _ = writeln!(
+        decl,
+        "  PyObject* o_{n}; const char* a_{n} = NULL; Py_ssize_t l_{l} = 0;"
+    );
+    let _ = writeln!(
+        conv,
+        "  if (!(a_{n} = PyUnicode_AsUTF8AndSize(o_{n}, &l_{l}))) goto done;"
+    );
+}
+
 fn wrapper(p: &Proto) -> String {
     let unlocked = unlocked(p);
     let mut decl = String::new();
@@ -614,10 +734,9 @@ fn wrapper(p: &Proto) -> String {
                 args.push(format!("a_{n}"))
             }
             P::Text(n, l) => {
-                decl += &format!("  const char* a_{n}; Py_ssize_t l_{l};\n");
-                fmt += "s#";
-                refs.push(format!("&a_{n}"));
-                refs.push(format!("&l_{l}"));
+                sized_text(&mut decl, &mut conv, n, l);
+                fmt += "U";
+                refs.push(format!("&o_{n}"));
                 args.push(format!("a_{n}"));
                 args.push(format!("(size_t)l_{l}"))
             }
@@ -786,6 +905,107 @@ fn wrapper(p: &Proto) -> String {
     format!("/* wrapper: {n} */\n/* {t} */\nstatic PyObject* call_{n}(Ctx* s, PyObject* args) {{\n  PyObject* res = NULL; int st;\n{decl}{parse}{conv}{tail}done:\n{done}  return res;\n}}\nstatic PyObject* m_{n}(PyObject* self, PyObject* args) {{ return call_{n}((Ctx*)self, args); }}\n\n", n = short(&p.name), t = p.text)
 }
 
+/// The wrapper of an entry of the backend door: it parses its arguments (a text and its length are one `str`), calls the entry
+/// (with the interpreter lock released but for `ob_open`, `ob_close` and `ob_author`), views the answer, makes one Python value
+/// (`str`; a 4-tuple of `str` for `ob_render`; a `Backend` for `ob_open`; None for `ob_close`), frees the answer and raises by its
+/// status. No context is made: an entry without the caller's context runs without one.
+fn door_wrapper(name: &str, text: &str, params: &[D], returns_text: bool) -> String {
+    let unlocked = !["ob_open", "ob_close", "ob_author"].contains(&name);
+    let (mut decl, mut fmt, mut refs, mut conv, mut done, mut args) = (
+        String::new(),
+        String::new(),
+        vec![],
+        String::new(),
+        String::new(),
+        vec![],
+    );
+    for q in params {
+        match q {
+            D::Backend => {
+                let check = match (name, unlocked) {
+                    ("ob_close", _) => "aerie_backend_take",
+                    (_, true) => "aerie_backend_enter",
+                    _ => "aerie_backend_lib",
+                };
+                decl += "  PyObject* o_lib; ob_backend* a_lib;\n";
+                fmt += "O";
+                refs.push("&o_lib".to_string());
+                let _ = writeln!(conv, "  if ({check}(o_lib, &a_lib) < 0) goto done;");
+                if unlocked {
+                    conv += "  entered = o_lib;\n";
+                }
+                args.push("a_lib".to_string());
+            }
+            D::Opened => args.push("&ob".to_string()),
+            D::Context => args.push("s->c".to_string()),
+            D::Answer => args.push("&an".to_string()),
+            D::Text(n) => {
+                sized_text(&mut decl, &mut conv, n, n);
+                fmt += "U";
+                refs.push(format!("&o_{n}"));
+                args.push(format!("a_{n}"));
+                args.push(format!("(size_t)l_{n}"));
+            }
+            D::Cstr(n, optional) => {
+                let _ = writeln!(decl, "  const char* a_{n};");
+                fmt += if *optional { "z" } else { "s" };
+                refs.push(format!("&a_{n}"));
+                args.push(format!("a_{n}"));
+            }
+            D::Positions(n) | D::Nodes(n) => {
+                let read = if matches!(q, D::Nodes(_)) {
+                    format!("aerie_nodes(s, o_{n}, &a_{n}, &l_{n})")
+                } else {
+                    format!("aerie_positions(o_{n}, &a_{n}, &l_{n})")
+                };
+                let _ = writeln!(
+                    decl,
+                    "  PyObject* o_{n}; rx_node* a_{n} = NULL; Py_ssize_t l_{n} = 0;"
+                );
+                fmt += "O";
+                refs.push(format!("&o_{n}"));
+                let _ = writeln!(conv, "  if ({read} < 0) goto done;");
+                let _ = writeln!(done, "  PyMem_Free(a_{n});");
+                args.push(format!("a_{n}"));
+                args.push(format!("(size_t)l_{n}"));
+            }
+        }
+    }
+    let call = format!("{name}({})", args.join(", "));
+    let call = if unlocked {
+        format!("WITHOUT_LOCK({call})")
+    } else {
+        call
+    };
+    let parse = format!(
+        "  if (!PyArg_ParseTuple(args, \"{fmt}\"{}{})) return NULL;\n",
+        if refs.is_empty() { "" } else { ", " },
+        refs.join(", ")
+    );
+    let tail = if returns_text {
+        format!("  const char* got = {name}(a_lib);\n  if (!got) {{ PyErr_SetString(aerie_errors[1], \"{}: no backend given\"); goto done; }}\n  res = PyUnicode_FromString(got);\n", &name[3..])
+    } else if name == "ob_open" {
+        "  ob_backend* ob = NULL;\n  st = ".to_string() + &call + ";\n  if (st != RX_OK) { aerie_answer(an, 1, 1); goto done; }\n  ob_answer_free(an);\n  res = aerie_backend_new(ob);\n  if (!res) { ob_answer* closed = NULL; (void)ob_close(ob, &closed); ob_answer_free(closed); }\n"
+    } else if name == "ob_close" {
+        format!("  st = {call};\n  if (st != RX_OK) {{ aerie_answer(an, 1, 0); goto done; }}\n  ob_answer_free(an);\n  Py_INCREF(Py_None); res = Py_None;\n")
+    } else {
+        let parts = if name == "ob_render" { 4 } else { 1 };
+        format!("  st = {call};\n  (void)st;\n  res = aerie_answer(an, {parts}, 0);\n")
+    };
+    let head = if unlocked {
+        "  PyObject* entered = NULL;\n  (void)s;\n"
+    } else {
+        "  (void)s;\n"
+    };
+    let done = if unlocked {
+        format!("{done}  if (entered) aerie_backend_leave(entered);\n")
+    } else {
+        done
+    };
+    let n = short(name);
+    format!("/* wrapper: {n} */\n/* {text} */\nstatic PyObject* call_{n}(Ctx* s, PyObject* args) {{\n  PyObject* res = NULL; int32_t st = RX_OK; ob_answer* an = NULL;\n  (void)st; (void)an;\n{head}{decl}{parse}{conv}{tail}  goto done;\ndone:\n{done}  return res;\n}}\nstatic PyObject* m_{n}(PyObject* self, PyObject* args) {{ return call_{n}((Ctx*)self, args); }}\n\n")
+}
+
 const PRELUDE: &str = r#"/* Generated by gen from the headers of the door. Do not edit. */
 #include "module.h"
 #include "raptor_ir_front.h"
@@ -865,6 +1085,63 @@ static inline PyObject* aerie_parts_tuple(const char* bytes, const size_t lens[4
     bytes += lens[i];
   }
   return t;
+}
+
+/* Raises the refusal an answer's view states: by status only, with the code on NotWritten. */
+static void aerie_refuse(const ob_view* v, const char* text) {
+  if (v->status == RX_REFUSED && *v->code) aerie_raise_coded(text, v->code);
+  else if (v->status == RX_REFUSED) PyErr_SetString(aerie_errors[0], text);
+  else if (v->status == RX_BADARG) PyErr_SetString(aerie_errors[1], text);
+  else if (v->status == RX_PANIC) PyErr_SetString(aerie_errors[2], text);
+  else PyErr_Format(PyExc_RuntimeError, "door status %d: %s", (int)v->status, text);
+}
+
+/* The Python value of an answer, which is freed here: a str, or a 4-tuple of str when parts is 4; NULL with the refusal raised.
+   With opening set, a refusal of code door_number gains the release of this binding to install. */
+static PyObject* aerie_answer(ob_answer* an, int parts, int opening) {
+  ob_view v;
+  memset(&v, 0, sizeof v);
+  v.struct_size = (uint32_t)sizeof v;
+  if (ob_answer_view(an, &v) != RX_OK) {
+    ob_answer_free(an);
+    PyErr_SetString(aerie_errors[2], "the door gave an answer that cannot be viewed");
+    return NULL;
+  }
+  PyObject* res = NULL;
+  if (v.status == RX_OK) {
+    res = parts == 4 ? aerie_parts_tuple(v.text, v.part_lens) : PyUnicode_DecodeUTF8(v.text, (Py_ssize_t)v.len, "strict");
+  } else if (opening && strcmp(v.code, "door_number") == 0) {
+    size_t size = v.len + sizeof "; install the backend of this binding's release ()" + sizeof AERIE_RELEASE;
+    char* text = PyMem_Malloc(size);
+    if (text) {
+      snprintf(text, size, "%s; install the backend of this binding's release (%s)", v.text, AERIE_RELEASE);
+      aerie_refuse(&v, text);
+      PyMem_Free(text);
+    } else {
+      PyErr_NoMemory();
+    }
+  } else {
+    aerie_refuse(&v, v.text);
+  }
+  ob_answer_free(an);
+  return res;
+}
+
+/* A sequence of node positions of a dump as an array the caller frees with PyMem_Free; a position outside 32 bits is refused. */
+static inline int aerie_positions(PyObject* seq, rx_node** v, Py_ssize_t* n) {
+  *n = PySequence_Size(seq);
+  if (*n < 0) return -1;
+  *v = PyMem_Malloc((*n ? (size_t)*n : 1) * sizeof(rx_node));
+  if (!*v) { PyErr_NoMemory(); return -1; }
+  for (Py_ssize_t i = 0; i < *n; i++) {
+    PyObject* item = PySequence_GetItem(seq, i);
+    unsigned long long value = item ? PyLong_AsUnsignedLongLong(item) : 0;
+    Py_XDECREF(item);
+    if (PyErr_Occurred()) return -1;
+    if (value > 0xffffffffULL) { PyErr_SetString(PyExc_ValueError, "a node position is outside 32 bits"); return -1; }
+    (*v)[i] = (rx_node)value;
+  }
+  return 0;
 }
 
 static inline PyObject* aerie_node_tuple(Ctx* s, const rx_node* v, size_t n) {
@@ -1080,7 +1357,10 @@ fn generate(header: &str) -> Result<(String, usize, usize), String> {
     }
     let mut c = String::from(PRELUDE);
     for p in &wrapped {
-        c += &wrapper(p)
+        c += &match &p.door {
+            Some((params, returns_text)) => door_wrapper(&p.name, &p.text, params, *returns_text),
+            None => wrapper(p),
+        }
     }
     c += "PyMethodDef aerie_ctx_methods[] = {\n";
     for p in &wrapped {
@@ -1425,6 +1705,28 @@ fn main() {
             .cloned()
             .unwrap_or(d.to_string())
     };
+    let layout_paths = || layout::Paths {
+        header: arg("--door", ""),
+        layouts: arg("--layouts", ""),
+        c_check: arg("--header-check", ""),
+        rust: arg("--rust", ""),
+        write_rust: a.iter().any(|x| x == "--write-rust"),
+    };
+    if a.iter().any(|x| x == "--layout") {
+        let red = layout::check(&layout_paths());
+        for reason in &red {
+            println!("check 8 RED: {reason}");
+        }
+        println!(
+            "{}",
+            if red.is_empty() {
+                "LAYOUT GREEN"
+            } else {
+                "LAYOUT RED"
+            }
+        );
+        std::process::exit(i32::from(!red.is_empty()));
+    }
     // the door header and any further header of C functions (--header may repeat); their text is read as one
     let headers: Vec<String> = a
         .iter()
@@ -1454,13 +1756,20 @@ fn main() {
             .iter()
             .any(|x| x == "--door-header")
             .then(|| (arg("--door-header", ""), arg("--door-source", "")));
-        let ok = check(
+        let mut ok = check(
             &source,
             &arg("--template", ""),
             &genfile,
             &arg("--ext", ""),
             door,
         );
+        if a.iter().any(|x| x == "--layouts") {
+            let red = layout::check(&layout_paths());
+            for reason in &red {
+                println!("check 8 RED: {reason}");
+            }
+            ok &= red.is_empty();
+        }
         println!("{}", if ok { "GATE GREEN" } else { "GATE RED" });
         std::process::exit(if ok { 0 } else { 1 });
     }

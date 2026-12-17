@@ -2,6 +2,7 @@
 //! a compile needs a folder. The tree is written once into a private folder named by its digest, so the same tree is the same
 //! folder for every process, a changed tree is a new folder, and the digest is a key term that needs no walk of the files.
 use crate::refusal::{Done, Refusal};
+use aerie_record::store::Layout;
 use rcore::sha256;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -86,6 +87,12 @@ impl HeaderTree {
         if served.join(WHOLE).is_file() && self.intact(&served) {
             return Ok(served);
         }
+        Layout::new(root).marking(|| self.place(root, &served))
+    }
+
+    /// Writes the tree into `served` whole, or takes the folder a concurrent writer published (called inside the marking of the
+    /// root).
+    fn place(&self, root: &Path, served: &Path) -> Done<PathBuf> {
         let parent = root.join("headers");
         fs::create_dir_all(&parent).map_err(|e| Refusal::io("cannot create", &parent, &e))?;
         let scratch = parent.join(format!(
@@ -98,14 +105,14 @@ impl HeaderTree {
             fs::write(scratch.join(WHOLE), "")
                 .map_err(|e| Refusal::io("cannot write", &scratch, &e))
         });
-        let moved = written.and_then(|()| match fs::rename(&scratch, &served) {
+        let moved = written.and_then(|()| match fs::rename(&scratch, served) {
             Ok(()) => Ok(()),
-            Err(_) if served.join(WHOLE).is_file() && self.intact(&served) => Ok(()),
-            Err(_) if served.exists() => Self::replace(&scratch, &served),
-            Err(e) => Err(Refusal::io("cannot publish", &served, &e)),
+            Err(_) if served.join(WHOLE).is_file() && self.intact(served) => Ok(()),
+            Err(_) if served.exists() => Self::replace(&scratch, served),
+            Err(e) => Err(Refusal::io("cannot publish", served, &e)),
         });
         let _ = fs::remove_dir_all(&scratch);
-        moved.map(|()| served)
+        moved.map(|()| served.to_path_buf())
     }
 
     /// Whether the folder `dir` holds exactly the files and bytes of the tree: a served folder is read on every use, as a slot of the

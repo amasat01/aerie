@@ -75,5 +75,37 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+impl From<aerie_record::refusal::Refusal> for Refusal {
+    fn from(refused: aerie_record::refusal::Refusal) -> Self {
+        let kind = match refused.kind {
+            aerie_record::refusal::Kind::BadRequest => Kind::BadRequest,
+            aerie_record::refusal::Kind::Io => Kind::Io,
+        };
+        Refusal::new(kind, refused.message)
+    }
+}
+
 /// The result type of the tool side.
 pub type Done<T> = Result<T, Refusal>;
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, Refusal};
+    use aerie_record::refusal as record;
+
+    #[test]
+    fn each_record_kind_becomes_the_tool_side_kind_of_the_same_name() {
+        for (from, to) in [
+            (record::Kind::BadRequest, Kind::BadRequest),
+            (record::Kind::Io, Kind::Io),
+        ] {
+            let refused = Refusal::from(record::Refusal {
+                kind: from,
+                message: "why".into(),
+            });
+            assert_eq!(refused.kind, to, "{from:?}");
+            assert_eq!(refused.kind.name(), from.code(), "{from:?}");
+            assert_eq!(refused.message, "why", "{from:?}");
+        }
+    }
+}

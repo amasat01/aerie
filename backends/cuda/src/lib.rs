@@ -2,8 +2,9 @@
 //! documents beside the library, and offers the entry table every AERIE hands out; the `door` package beside it exports that table as the one symbol, `aerie_v1`.
 #![warn(missing_docs)]
 #![warn(clippy::missing_docs_in_private_items)]
+use aerie_lowering::aerie_h::ObTable;
 use aerie_lowering::backend::{Backend, Renderer};
-use aerie_lowering::door::{table as door_table, AerieV1};
+use aerie_lowering::door::table as door_table;
 use aerie_lowering::facts::{CardSet, Failed};
 use aerie_lowering::lower::card::TargetCards;
 use aerie_lowering::lower::request::KernelRequest;
@@ -202,9 +203,9 @@ mod testing {
 }
 
 /// The entry table of the library.
-pub fn table() -> &'static AerieV1 {
+pub fn table() -> &'static ObTable {
     /// The table, made on first use.
-    static TABLE: OnceLock<AerieV1> = OnceLock::new();
+    static TABLE: OnceLock<ObTable> = OnceLock::new();
     TABLE.get_or_init(door_table::<Cuda>)
 }
 

@@ -145,8 +145,8 @@ build_and_test_binding() {
   case $(uname -s) in Darwin) ext=dylib ;; *) ext=so ;; esac
   # the binding's tests open the library of the host kind and the one of the device kind, found by the entry their manifests state
   host=$(backend_library "$(backend_with_entry host)"); device=$(backend_library "$(backend_with_entry device)")
-  (cd binding && PYTHONPATH="build${PYTHONPATH:+:$PYTHONPATH}" AERIE_DIST="$PWD/../dist" HOST_LIB="$PWD/../dist/$host/lib$host.$ext" CUDA_LIB="$PWD/../dist/$device/lib$device.$ext" ABI1_LIB="build/libabi1.$ext" \
-    CONTRACT0_LIB="build/libcontract0.$ext" "$1" test_binding.py) >"$out" 2>&1 || { tail -5 "$out"; echo "RED: test_binding.py"; return 1; }
+  (cd binding && PYTHONPATH="build${PYTHONPATH:+:$PYTHONPATH}" AERIE_DIST="$PWD/../dist" HOST_LIB="$PWD/../dist/$host/lib$host.$ext" CUDA_LIB="$PWD/../dist/$device/lib$device.$ext" ABI1_LIB="build/abi1/libaerie_abi1.$ext" \
+    "$1" test_binding.py) >"$out" 2>&1 || { tail -5 "$out"; echo "RED: test_binding.py"; return 1; }
   line=$(grep -E "^test_binding: [0-9]+ checks passed" "$out"); echo "examined: $line"
   checks=$(echo "$line" | tr -dc '0-9 ' | awk '{print $1 + 0}')
   need binding "$checks" || return 1
@@ -218,9 +218,12 @@ leg_wheels() {
   (cd "$scratch" && PYTHONPATH= "$scratch/venv/bin/python" -I "$OLDPWD/ci/wheels.py" check "$version" $names) >"$out" 2>&1 \
     || { tail -3 "$out"; echo "RED: wheels check"; return 1; }
   echo "examined: $(cat "$out")"
+  # the binding states its release (RELEASE): the newer set's binding is built at the newer version, then back at the real one
   AERIE_TEST_DEV_NUMBER=$dev JOBS=$JOBS sh ci/dist.sh >"$out" 2>&1 || { tail -3 "$out"; echo "RED: ci/dist.sh for the newer version"; return 1; }
+  AERIE_TEST_DEV_NUMBER=$dev PYTHON=$PYTHON sh binding/build.sh >"$out" 2>&1 || { tail -3 "$out"; echo "RED: binding build for the newer version"; return 1; }
   AERIE_TEST_DEV_NUMBER=$dev "$PYTHON" ci/wheels.py build "$next_dir" >"$out" 2>&1 || { tail -3 "$out"; echo "RED: newer wheels build"; return 1; }
   JOBS=$JOBS sh ci/dist.sh >"$out" 2>&1 || { tail -3 "$out"; echo "RED: ci/dist.sh back at the real version"; return 1; }
+  PYTHON=$PYTHON sh binding/build.sh >"$out" 2>&1 || { tail -3 "$out"; echo "RED: binding build back at the real version"; return 1; }
   # shellcheck disable=SC2086
   "$scratch/venv/bin/python" -m pip install --quiet --upgrade --no-index --find-links "$next_dir" $names >"$out" 2>&1 \
     || { tail -3 "$out"; echo "RED: pip install of the newer wheels"; return 1; }
@@ -269,16 +272,17 @@ leg_tidy() {
   tfiles=$(git ls-files loader binding/template | grep '\.c$')
   n=$(echo "$tfiles" | grep -c .); echo "examined: $n C files of loader/ and binding/template/ with .clang-tidy"; need tidy "$n" || return 1
   # shellcheck disable=SC2086
-  "$CLANG_TIDY" $tfiles -- -std=c11 -Icontract -Ibinding/template -I"$pyinc" -I"$AERIE_EAGLE_SRC" -I../raptor/rs/ir/include >"$out" 2>&1 \
+  # AERIE_RELEASE: build.sh defines the release the module states
+  "$CLANG_TIDY" $tfiles -- -std=c11 -DAERIE_RELEASE="\"$(sh ci/version.sh)\"" -Icontract -Ibinding/template -I"$pyinc" -I"$AERIE_EAGLE_SRC" -I../raptor/rs/ir/include >"$out" 2>&1 \
     || { grep -E "error|warning" "$out" | head -5; echo "RED: clang-tidy"; return 1; }
 }
 
-# The base crates name no backend: no file of components/lowering, components/toolkit or components/manifest holds a word of
+# The base crates name no backend: no file of components/lowering, components/toolkit, components/manifest or components/record holds a word of
 # ci/base_words.txt (the rule of matching and the accepted tokens are stated in that file). It checks backend, tool, image and architecture
 # words only: `host` and `device` are the two target kinds the base crates are written for and are not checked.
 leg_words() {
-  files=$(git ls-files components/lowering components/toolkit components/manifest | grep -E '\.(rs|json|toml|md)$')
-  n=$(echo "$files" | grep -c .); echo "examined: $n files of the three base crates"; need words "$n" || return 1
+  files=$(git ls-files components/lowering components/toolkit components/manifest components/record | grep -E '\.(rs|json|toml|md)$')
+  n=$(echo "$files" | grep -c .); echo "examined: $n files of the four base crates"; need words "$n" || return 1
   grep -vE '^(#|accept |[[:space:]]*$)' ci/base_words.txt >"$out.words"
   strip=$(sed -n 's/^accept \([^ ]*\) .*$/-e s\/\1\/\/g/p' ci/base_words.txt)
   : >"$out.hits"

@@ -198,7 +198,7 @@ def run(done, not_run, o, raises, folders, header_abi, make_nodes):
     assert manifest["targets"][0]["request"] == "host"
     assert manifest["targets"][0]["target"] == "Host"
     done.append("end to end: the cpu manifest names its door and its target")
-    lib = c.backend_open(path)
+    lib = c.backend_open(os.path.dirname(path))
     ask = {"target": "host", "options": {}, "opt_level": "", "root": root}
     machine = json.loads(c.backend_machine(lib, json.dumps(ask)))
     assert machine["tools_absent"] is None, machine["tools_absent"]
@@ -246,9 +246,10 @@ def run(done, not_run, o, raises, folders, header_abi, make_nodes):
     merged = json.loads(c.backend_merge(lib, json.dumps([answer])))
     assert [u["meta"]["name"] for u in merged["units"]] == [m["name"] for m in metas], merged
     done.append("end to end: merge answers the one answer of the lowering")
-    set_text = c.backend_set_text(lib, json.dumps({"v": 1, "units": metas}))
     ext = "dylib" if sys.platform == "darwin" else "so"
-    linked = json.loads(c.backend_link(lib, json.dumps(parts), set_text, f"libe2e.{ext}", root))
+    linked = json.loads(
+        c.backend_link(lib, json.dumps(parts), json.dumps([merged]), f"libe2e.{ext}", root)
+    )
     library = linked["library"]
     ctypes.CDLL(library)
     names = exported(library)
@@ -260,9 +261,19 @@ def run(done, not_run, o, raises, folders, header_abi, make_nodes):
     )
     run_through_runtime(o, lib, library, units[0])
     done.append("end to end: the linked unit runs through the cpu library's runtime: y = a + b")
-    stats = json.loads(c.backend_state(lib, "stats", root))
+    stats = json.loads(c.backend_state(lib, root))
     assert stats["tool_runs"] >= len(units) + 2 and stats["hits"] >= len(units), stats
     done.append("end to end: state counts the tool runs and the hits")
+    with open(os.path.join(root, "store.json")) as marker:
+        marked = json.load(marker)
+    assert marked == {"format": "aerie-store", "version": 1}, marked
+    assert os.path.isdir(os.path.join(root, "units")), sorted(os.listdir(root))
+    assert not [n for n in os.listdir(root) if len(n) == 2], sorted(os.listdir(root))
+    removed = json.loads(c.backend_store("reset", root))["removed"]
+    assert "units" in removed and os.listdir(root) == ["store.json"], (removed, os.listdir(root))
+    done.append(
+        "end to end: a build marks a clean root, slots sit under units, reset leaves the marker"
+    )
     raise_through_the_binding(o, c, lib, root, done, raises)
     e = raises(o.BadRequest, lambda: c.backend_merge(lib, "[]"), "merge: no answers")
     assert "a merge of no answers" in str(e), str(e)
@@ -305,7 +316,7 @@ def run(done, not_run, o, raises, folders, header_abi, make_nodes):
         )
         return
     _, cuda_path = library_of(folders["cuda"])
-    cuda = c.backend_open(cuda_path)
+    cuda = c.backend_open(os.path.dirname(cuda_path))
     answered = json.loads(
         c.backend_machine(cuda, json.dumps({"target": "cuda", "options": {}, "opt_level": ""}))
     )

@@ -1,6 +1,7 @@
 //! The cap on tool processes at once: at most N under one store root, across threads and processes. A permit is a held `flock` on
 //! one of N slot files under the root; a process that dies frees its permit with it.
 use crate::refusal::{Done, Refusal};
+use aerie_record::store::Layout;
 use std::fs::{self, File, TryLockError};
 use std::path::Path;
 use std::thread;
@@ -28,7 +29,8 @@ pub fn acquire(root: &Path, limit: u64) -> Done<Permit> {
         return Ok(Permit { _slot: None });
     }
     let dir = root.join("jobs");
-    fs::create_dir_all(&dir).map_err(|e| Refusal::io("cannot create", &dir, &e))?;
+    Layout::new(root)
+        .marking(|| fs::create_dir_all(&dir).map_err(|e| Refusal::io("cannot create", &dir, &e)))?;
     let slots = (0..limit)
         .map(|i| {
             let path = dir.join(format!("slot-{i}.lock"));

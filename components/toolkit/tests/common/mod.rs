@@ -165,3 +165,20 @@ pub fn elf_image(kernels: &[(&str, u32, u32)]) -> Vec<u8> {
     image[0x3E..0x40].copy_from_slice(&1_u16.to_le_bytes());
     image
 }
+
+/// A root that does not exist yet, under a fresh scratch folder.
+pub fn fresh_root(name: &str) -> PathBuf {
+    let root = scratch(name).join("root");
+    assert!(!root.exists());
+    root
+}
+
+/// A store build that writes one file, `out.txt`; it answers `Done` because that is the type a store build has.
+#[allow(clippy::unnecessary_wraps)]
+pub fn one_file_build(scratch: &Path) -> toolkit::refusal::Done<toolkit::store::Built> {
+    fs::write(scratch.join("out.txt"), "body").unwrap();
+    Ok(toolkit::store::Built {
+        files: vec!["out.txt".into()],
+        meta: J::Null,
+    })
+}

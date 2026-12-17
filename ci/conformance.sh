@@ -26,11 +26,19 @@ mkdir -p "$build" || exit 2
 cargo build -q --release -j 2 -p aerie_manifest || { echo "RED: build of the manifest checks"; exit 2; }
 inc="-Icontract -I$raptor/rs/ir/include -I$AERIE_EAGLE_SRC"
 # a library of another door number and one of another contract version: the loader refuses both by name
-for fixture in abi1 contract0; do
-  $CC $shared -fPIC -std=c11 $inc -o "$build/lib$fixture.$ext" "binding/fixture/$fixture.c" || { echo "RED: fixture $fixture"; exit 2; }
-done
+# the backend folder of a library of door number 1
+mkdir -p "$build/abi1"
+printf '{"name": "abi1", "version": "0.0.0", "door": 1, "targets": []}\n' > "$build/abi1/aerie.json"
+$CC $shared -fPIC -std=c11 $inc -o "$build/abi1/libaerie_abi1.$ext" binding/fixture/abi1.c || { echo "RED: fixture abi1"; exit 2; }
+# a backend folder named otherwise than its manifest, whose library writes the replies that break each rule of the door
+mkdir -p "$build/fixture_replies"
+printf '{"name": "replies", "version": "0.0.0", "door": %s, "targets": []}\n' "$(sed -n 's/^#define OB_ABI \([0-9]*\).*/\1/p' contract/aerie.h)" > "$build/fixture_replies/aerie.json"
+$CC $shared -fPIC -std=c11 -Wall -Wextra $inc -o "$build/fixture_replies/libaerie_replies.$ext" binding/fixture/replies.c || { echo "RED: fixture replies"; exit 2; }
 $CC -std=c11 -Wall -Wextra $inc -o "$build/conformance" ci/conformance.c loader/loader.c target/release/libaerie_manifest.a "$wings" $syslibs \
   || { echo "RED: ci/conformance.c did not build"; exit 2; }
+# the door-number row fails by its own name when its fixture folder is not given
+missing=$("$build/conformance" "$build/abi1" 0 0 "" "$build/fixture_replies" "$build/units_none" 2>&1 | grep -c '^FAIL a library of another door number is refused by name')
+[ "$missing" -eq 1 ] || { echo "RED: the door-number row did not fail by name when its fixture folder was not given"; exit 2; }
 
 door=$(sed -n 's/^#define OB_ABI \([0-9]*\).*/\1/p' contract/aerie.h)
 version=$(sh ci/version.sh)
@@ -76,7 +84,7 @@ for id in $(backend_ids); do
       row "NOT RUN" "device rows of the door" "need a CUDA device (the binding's device rows)"
     fi
     rm -rf "$build/units_$id"
-    "$build/conformance" "$library" "$folder" "$runtime" "$device" "$build/libabi1.$ext" "$build/libcontract0.$ext" "$build/units_$id" >>"$rows" 2>&1 \
+    "$build/conformance" "$folder" "$runtime" "$device" "$build/abi1" "$build/fixture_replies" "$build/units_$id" >>"$rows" 2>&1 \
       || [ "$?" -eq 1 ] || row FAIL "the conformance program ran" "it stopped before its checks"
   fi
   sed -n "s/^IDENTITY /$id /p" "$rows" >>"$identities"

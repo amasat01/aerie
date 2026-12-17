@@ -7,19 +7,21 @@ The call shapes a CALLER uses are those of `contract/aerie.h` (the caller states
 one `Toolkit` from its tool table (JSON), its embedded header trees and the process environment, and its four door entries call
 `machine`, `build`, `link` and `state` on it. Every difference between AERIEs is in the three inputs.
 
-## 1. C declarations (header `aerie.h`; bumps `OB_ABI` by one)
+## 1. C declarations (header `aerie.h`)
 
-Four fields are appended to `ob_table`, in this order, after `card`:
+Four members of `ob_table` write a reply, each returning its status and writing the reply through its last argument (the reply
+protocol of `aerie.h`); the library keeps nothing of a call:
 
 ```c
-    int (*machine)(rx_ctx*, const char*, char*, size_t, size_t*);
-    int (*build)(rx_ctx*, const char*, size_t, const char*, char*, size_t, size_t*);
-    int (*link)(rx_ctx*, const char*, size_t, const char*, char*, size_t, size_t*);
-    int (*state)(rx_ctx*, const char*, const char*, char*, size_t, size_t*);
+    int32_t (*machine)(const char*, ob_reply*);
+    int32_t (*build)(const char*, size_t, const char*, ob_reply*);
+    int32_t (*link)(const char*, size_t, const char*, size_t, const char*, const char*, ob_reply*);
+    int32_t (*state)(const char*, ob_reply*);
 ```
 
-and four loader functions, written like `ob_set_text` (JSON in and out, `RX_TRUNC` when `cap` is too small with `len` filled in; a
-refusal reads in `rx_last_error(ctx)`, its text starting with the refusal kind name and a colon):
+and four loader functions. Each returns the call's status and sets `*out` to an answer the caller frees with `ob_answer_free`
+(JSON in and out); a refusal is the answer's text, `<step>: <message>`, its code one of `aerie.h`'s, the kind name of the tool side's
+refusal:
 
 ```c
 /* The machine the AERIE's tools run on. ask is JSON: {"key_terms": [text...], "host": bool, "root": <store root>?, "device_arch":
@@ -38,77 +40,56 @@ refusal reads in `rx_last_error(ctx)`, its text starting with the refusal kind n
    no compiler. ob_build, ob_link and the witnesses refuse with the name tool_absent and the same reason when a tool they need is
    missing. A pin the toolkit cannot serve, a reserved-name
    preprocess that fails and a missing root are refusals. */
-int ob_machine(rx_ctx* ctx, ob_backend* lib, const char* ask, char* buf, size_t cap, size_t* len);
+int32_t ob_machine(ob_backend* lib, const char* ask, ob_answer** out);
 
 /* Builds one unit: runs the AERIE's tool on the text under the instructions the request states, through the store under root (a
    folder; created when missing). unit is JSON (section 3). Answer: {"files": {"output": <path>}, "key": <hex>, "hit": bool,
    "figures": {...}, "report": {"argv": [...], "seconds": n, "elf": bool}}. A
    second call for the same unit on the same machine runs no tool and answers "hit": true. */
-int ob_build(rx_ctx* ctx, ob_backend* lib, const char* unit, size_t n_unit, const char* root, char* buf,
-    size_t cap, size_t* len);
+int32_t ob_build(
+    ob_backend* lib, const char* unit, size_t unit_len, const char* root, ob_answer** out);
 
-/* Links the library of a set: parts are the answers of ob_build, in order; the set text is the "set" member (a unit request, section
-   3, compiled with its own template and linked last); each entry of "images" ({"image": <path>, "symbol", "size_symbol"}) is assembled into an object by the
-   request's "embed" recipe and linked too. request is JSON: {"name": <file name>, "parts": [<ob_build answer>...],
-   "set": <unit>?, "link": {"linux": [argv...], "macos": [argv...]}, "embed": <recipe>?, "as": {...}?, "key_terms": [...]?}.
-   Answer: {"library": <path>, "key": <hex>, "hit": bool, "report": {"argv": [...], "seconds": n}}. */
-int ob_link(rx_ctx* ctx, ob_backend* lib, const char* request, size_t n_request, const char* root, char* buf,
-    size_t cap, size_t* len);
+/* Links the library of a set: parts is a JSON list of the answers of ob_build, in order; answer is the merged answer of the set's
+   kernels, from which the library makes the set text (a unit request, section 3, compiled with its own template and linked last);
+   each entry of the request's "images" ({"image": <path>, "symbol", "size_symbol"}) is assembled into an object by the library's
+   "embed" recipe and linked too. name is the library's file name. Answer: {"library": <path>, "key": <hex>, "hit": bool,
+   "report": {"argv": [...], "seconds": n}}. */
+int32_t ob_link(ob_backend* lib, const char* parts, size_t parts_len, const char* answer,
+    size_t answer_len, const char* name, const char* root, ob_answer** out);
 
-/* "stats" -> {"hits", "misses", "tool_runs"} of this process; "reset" -> {} (zeroes them and forgets memoised tool probes; the
-   store on disk stays). Any other op is refused by name. */
-int ob_state(rx_ctx* ctx, ob_backend* lib, const char* op, const char* root, char* buf, size_t cap, size_t* len);
+/* The counters {"hits", "misses", "tool_runs"} of this process under root. */
+int32_t ob_state(ob_backend* lib, const char* root, ob_answer** out);
 ```
 
-The door's `set_text` argument of the `ob_link` of the spec is the request's `"set"` member: it is a build request (name, text,
-template), so the set text is compiled and cached like any unit.
+The set text of a link is made by the library from the merged answer it is given (`ob_link`'s `answer`), then compiled and cached
+like any unit.
 
-`loader.c`: each function is the `ob_set_text` pattern: `inner = table->ctx_new()`, call the table entry, `forward` a refusal,
-`ctx_free`. `ob_build` and `ob_link` take a length with the JSON because the request carries source text; `ob_machine` and `ob_state`
-take NUL-terminated text. The binding's generator adds the four names to its list, as for the existing `ob_*` functions.
+`loader.c`: each function enters the backend (a NULL or closed one is refused by name), calls the table member with a prepared
+reply and answers from it, checking the reply first; `ob_machine` and `ob_state` take NUL-terminated text, `ob_build` and `ob_link`
+a length with the JSON because the request carries source text. The binding's generator adds the four names to its list, as for the
+existing `ob_*` functions.
 
 ## 2. Glue in each AERIE (`src/lib.rs`, the same text in both)
+
+The backend states its tool side through `Backend::toolkit`, made once from its tool table, its embedded header trees and the process
+environment; the failure to make it (a table that does not parse) is the answer of every call, since `Refusal` is `Clone`:
 
 ```rust
 mod trees { include!(concat!(env!("OUT_DIR"), "/trees.rs")); }   // pub const TREES, from build.rs (section 4)
 const TOOL_TABLE: &str = include_str!("../facts/tools.json");    // the AERIE's own table (section 5)
 
-static TOOLKIT: OnceLock<Result<Toolkit, Refusal>> = OnceLock::new();
-
-fn toolkit() -> Result<&'static Toolkit, Refusal> {
+fn toolkit(&self) -> Result<&'static Toolkit, toolkit::Refusal> {
+    static TOOLKIT: OnceLock<Result<Toolkit, toolkit::Refusal>> = OnceLock::new();
     TOOLKIT
         .get_or_init(|| Toolkit::new(TOOL_TABLE, trees::TREES, Env::process()))
         .as_ref()
         .map_err(Clone::clone)
 }
-
-/// Runs one of the toolkit's functions behind the door's calling convention.
-fn answer(ctx: *mut Ctx, buf: *mut c_char, cap: usize, len: *mut usize, call: impl FnOnce(&Toolkit) -> Result<String, Refusal>) -> c_int {
-    if ctx.is_null() || len.is_null() { return RX_BADARG; }
-    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| toolkit().and_then(call)))
-        .unwrap_or_else(|_| Err(Refusal::new(toolkit::Kind::Io, "panic in the tool side")));
-    match done {
-        Ok(text) => match put(buf, cap, len, &text) { Ok(()) => RX_OK, Err(Fault::Truncated) => RX_TRUNC, Err(_) => RX_BADARG },
-        Err(refusal) => {
-            // SAFETY: `ctx` is the live context the caller holds.
-            unsafe { &mut *ctx }.set_err(&refusal.to_string());     // "<kind name>: <message>"
-            if refusal.kind == toolkit::Kind::BadRequest { RX_BADARG } else { RX_REFUSED }
-        }
-    }
-}
-
-extern "C" fn machine(ctx: *mut Ctx, ask: *const c_char, buf: *mut c_char, cap: usize, len: *mut usize) -> c_int {
-    answer(ctx, buf, cap, len, |tk| tk.machine(text_arg(ask, "ask").map_err(|e| Refusal::bad(e))?))
-}
-extern "C" fn build(ctx: *mut Ctx, unit: *const c_char, n: usize, root: *const c_char, buf: *mut c_char, cap: usize, len: *mut usize) -> c_int {
-    answer(ctx, buf, cap, len, |tk| tk.build(bytes_arg(unit, n)?, Path::new(text_arg(root, "root").map_err(|e| Refusal::bad(e))?)))
-}
-// link: the same with tk.link(bytes_arg(request, n)?, root); state: tk.state(text_arg(op)?, root)
 ```
 
-`bytes_arg` is the existing `set_text` slice-to-UTF-8 step made a function (`std::slice::from_raw_parts` over `n` bytes, refused when
-not UTF-8). The four entries are listed in the `AerieV1` table the library returns. `Refusal` is `Clone`, so the one-time failure of
-`Toolkit::new` (a table that does not parse) is the answer of every call.
+The table's four members (`machine`, `build`, `link`, `state`) are the generic ones of `components/lowering/src/door.rs`: each runs
+its call on the backend's toolkit inside `guarded`, which catches a panic, writes the reply once and returns the status (a tool-side
+refusal is `RX_REFUSED` with its kind as the code, a malformed request `RX_BADARG`).
 
 ## 3. The unit request (`ob_build`) and the places a template may use
 

@@ -1,7 +1,7 @@
 //! The AERIEs a search found, and which of them serves a target.
-use crate::json::{emit, quote};
 use crate::manifest;
 use crate::target::canonical;
+use aerie_record::json::{emit, quote};
 use rcore::json::{parse, J};
 use std::path::Path;
 

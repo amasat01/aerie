@@ -12,6 +12,7 @@ raptor_ir = { path = "../../raptor/rs/ir" }
 rcore = { path = "../../raptor/rs/core" }
 raptor_wings = { path = "../../raptor/rs/wings" }
 aether_writers = { path = "../../aether/rs/writers" }
+toolkit = { path = "../components/toolkit" }
 
 [lints]
 workspace = true
