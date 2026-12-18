@@ -67,6 +67,7 @@
     X(eg_plan_new)                                                                                 \
     X(eg_plan_free)                                                                                \
     X(eg_bind)                                                                                     \
+    X(eg_plan_unbind)                                                                              \
     X(eg_clear)                                                                                    \
     X(eg_set_count)                                                                                \
     X(eg_launch)                                                                                   \
@@ -221,10 +222,6 @@ typedef struct {
     _Atomic(void*) ptr;
     Kind kind;
     _Atomic Py_ssize_t recipes; /* launch recipes that run this plan; it is not freed under them */
-    /* Set once a launch recipe was made for this plan: its calls bind the slots to a framework's
-     * buffers, which are gone when each call returns and which the door cannot unbind, so the plan
-     * is not launched, cleared or run from Python afterwards. */
-    _Atomic int framework_bound;
     _Atomic(struct HostNode*) node; /* a host node handle: the node's callables */
     struct HostNode** owned;        /* the host nodes whose callables this handle answers for */
     Py_ssize_t n_owned;
@@ -417,21 +414,6 @@ static int handle_ptr_or_none(Door* d, PyObject* o, Kind kind, void** ptr)
     return handle_ptr(d, o, kind, ptr);
 }
 
-/* As handle_ptr for a plan about to read or write the planes bound to it: refused by name when the
- * plan served a launch recipe, whose calls leave the framework's freed buffers bound. */
-static int plan_ptr_in_use(Door* d, PyObject* o, void** ptr)
-{
-    if (handle_ptr(d, o, KIND_PLAN, ptr) < 0)
-        return -1;
-    if (atomic_load(&((Handle*)o)->framework_bound)) {
-        PyErr_SetString(PyExc_ValueError,
-            "the plan served a launch recipe: its slots stay bound to buffers the framework took "
-            "back, so it is not launched, cleared or run from here; free it");
-        return -1;
-    }
-    return 0;
-}
-
 /* Calls the door's free of the kind (every free is NULL-safe and answers OK). */
 static eg_status handle_release(Door* d, Kind kind, void* ptr)
 {
@@ -611,8 +593,7 @@ static int seq_handles(Door* d, PyObject* seq, Kind kind, void*** out, Py_ssize_
     }
     for (Py_ssize_t i = 0; i < *n; i++) {
         PyObject* item = PyTuple_GetItem(t, i);
-        if ((kind == KIND_PLAN ? plan_ptr_in_use(d, item, &v[i]) : handle_ptr(d, item, kind, &v[i]))
-            < 0) {
+        if (handle_ptr(d, item, kind, &v[i]) < 0) {
             Py_DECREF(t);
             PyMem_Free(v);
             return -1;
@@ -624,17 +605,14 @@ static int seq_handles(Door* d, PyObject* seq, Kind kind, void*** out, Py_ssize_
 }
 
 
-/* The arrays behind an eg_bind_desc, and the desc over them. Each uniform value is a cell of 8
- * bytes: the bytes the caller gave, zero-padded, so the door reads a whole cell at any scalar
- * width. */
-enum { UNIFORM_CELL = 8 };
+/* The arrays behind an eg_bind_desc, and the desc over them. */
 typedef struct {
     struct eg_bind_desc desc;
     void* plane_slots;
     void** planes;
     void* uniform_slots;
-    void** values;
-    unsigned char* cells;
+    eg_value_kind* uniform_kinds;
+    eg_value* uniform_values;
 } Bind;
 
 static void bind_free(Bind* b)
@@ -642,47 +620,74 @@ static void bind_free(Bind* b)
     PyMem_Free(b->plane_slots);
     PyMem_Free(b->planes);
     PyMem_Free(b->uniform_slots);
-    PyMem_Free(b->values);
-    PyMem_Free(b->cells);
+    PyMem_Free(b->uniform_kinds);
+    PyMem_Free(b->uniform_values);
     memset(b, 0, sizeof *b);
 }
 
-/* The uniform values as cells; `bytes` objects of 1 to UNIFORM_CELL bytes. */
-static int bind_cells(PyObject* seq, Bind* b, Py_ssize_t n)
+/* One uniform number as the door takes it: a bool is BOOL, an int INT (refused past 64 bits), a
+ * float REAL. Any other object is refused naming its type; `index` names the uniform. The one
+ * place a uniform is converted: the door converts the number to the slot's type or refuses it. */
+static int uniform_number(PyObject* item, Py_ssize_t index, eg_value_kind* kind, eg_value* out)
+{
+    if (PyBool_Check(item)) {
+        *kind  = EG_VALUE_BOOL;
+        out->i = item == Py_True;
+        return 0;
+    }
+    if (PyLong_Check(item)) {
+        int overflow    = 0;
+        long long whole = PyLong_AsLongLongAndOverflow(item, &overflow);
+        if (overflow) {
+            PyErr_Format(
+                PyExc_OverflowError, "uniform value %zd: the integer does not fit 64 bits", index);
+            return -1;
+        }
+        if (whole == -1 && PyErr_Occurred())
+            return -1;
+        *kind  = EG_VALUE_INT;
+        out->i = whole;
+        return 0;
+    }
+    if (PyFloat_Check(item)) {
+        *kind  = EG_VALUE_REAL;
+        out->r = PyFloat_AsDouble(item);
+        return 0;
+    }
+    PyObject* type = PyType_GetName(Py_TYPE(item));
+    PyErr_Format(PyExc_TypeError,
+        "uniform value %zd is a %U: a bool, an int or a float is expected", index, type);
+    Py_XDECREF(type);
+    return -1;
+}
+
+/* The uniform numbers as kinds and values; a sequence of `n` numbers (see uniform_number). */
+static int bind_uniforms(PyObject* seq, Bind* b, Py_ssize_t n)
 {
     if (n == 0)
         return 0;
     PyObject* t = PySequence_Tuple(seq);
     if (!t)
         return -1;
-    b->cells  = PyMem_Malloc((size_t)n * UNIFORM_CELL);
-    b->values = PyMem_Malloc((size_t)n * sizeof(void*));
-    if (!b->cells || !b->values) {
+    b->uniform_kinds  = PyMem_Malloc((size_t)n * sizeof *b->uniform_kinds);
+    b->uniform_values = PyMem_Malloc((size_t)n * sizeof *b->uniform_values);
+    if (!b->uniform_kinds || !b->uniform_values) {
         Py_DECREF(t);
         PyErr_NoMemory();
         return -1;
     }
-    memset(b->cells, 0, (size_t)n * UNIFORM_CELL);
     for (Py_ssize_t i = 0; i < n; i++) {
-        char* bytes;
-        Py_ssize_t len;
-        if (PyBytes_AsStringAndSize(PyTuple_GetItem(t, i), &bytes, &len) < 0) {
+        if (uniform_number(PyTuple_GetItem(t, i), i, &b->uniform_kinds[i], &b->uniform_values[i])
+            < 0) {
             Py_DECREF(t);
             return -1;
         }
-        if (len < 1 || len > UNIFORM_CELL) {
-            Py_DECREF(t);
-            PyErr_SetString(PyExc_ValueError, "a uniform value is 1 to 8 bytes");
-            return -1;
-        }
-        memcpy(b->cells + (size_t)i * UNIFORM_CELL, bytes, (size_t)len);
-        b->values[i] = b->cells + (size_t)i * UNIFORM_CELL;
     }
     Py_DECREF(t);
     return 0;
 }
 
-/* Fills the desc from sequences of slots, planes, uniform slots and uniform values (the last two
+/* Fills the desc from sequences of slots, planes, uniform slots and uniform numbers (the last two
  * may be None). Sequences that pair up must have one length. */
 static int bind_parse(
     Door* d, Bind* b, PyObject* slots, PyObject* planes, PyObject* uslots, PyObject* uvalues)
@@ -702,7 +707,7 @@ static int bind_parse(
         PyErr_SetString(PyExc_ValueError, "slots and the values they name must have one length");
         goto fail;
     }
-    if (bind_cells(uvalues, b, n_uvalues) < 0)
+    if (bind_uniforms(uvalues, b, n_uvalues) < 0)
         goto fail;
     b->desc.struct_size    = sizeof b->desc;
     b->desc.n_planes       = (int32_t)n_planes;
@@ -710,7 +715,8 @@ static int bind_parse(
     b->desc.plane_slots    = b->plane_slots;
     b->desc.planes         = (eg_plane* const*)b->planes;
     b->desc.uniform_slots  = b->uniform_slots;
-    b->desc.uniform_values = (const void* const*)b->values;
+    b->desc.uniform_kinds  = b->uniform_kinds;
+    b->desc.uniform_values = b->uniform_values;
     return 0;
 fail:
     bind_free(b);
@@ -1162,7 +1168,8 @@ static PyObject* m_plan_new(PyObject* self, PyObject* args, PyObject* kw)
 }
 
 /* bind(plan, plane_slots, planes, uniform_slots=None, uniform_values=None): planes and uniforms by
- * slot; a uniform value is the bytes of the scalar at the slot's declared dtype. */
+ * slot; a uniform value is a bool, an int or a float, which the door converts to the slot's dtype
+ * or refuses by name. */
 static PyObject* m_bind(PyObject* self, PyObject* args, PyObject* kw)
 {
     static char* names[]
@@ -1185,6 +1192,30 @@ static PyObject* m_bind(PyObject* self, PyObject* args, PyObject* kw)
     Py_RETURN_NONE;
 }
 
+/* unbind(plan, slots): drops the planes of the named slots; every refusal is the door's. */
+static PyObject* m_unbind(PyObject* self, PyObject* args)
+{
+    Door* d = (Door*)self;
+    PyObject *oplan, *oslots;
+    if (!PyArg_ParseTuple(args, "OO", &oplan, &oslots) || !door_ready(d))
+        return NULL;
+    if (oslots == Py_None) {
+        PyErr_SetString(PyExc_TypeError, "unbind: the slots are a sequence of integers, not None");
+        return NULL;
+    }
+    void* plan;
+    void* slots;
+    Py_ssize_t n;
+    if (handle_ptr(d, oplan, KIND_PLAN, &plan) < 0
+        || seq_ints(oslots, sizeof(int32_t), &slots, &n) < 0)
+        return NULL;
+    int bad = door_check(d, WITHOUT_GIL(d->fn.eg_plan_unbind(d->ctx, plan, (int32_t)n, slots))) < 0;
+    PyMem_Free(slots);
+    if (bad)
+        return NULL;
+    Py_RETURN_NONE;
+}
+
 static PyObject* m_clear(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
@@ -1194,7 +1225,8 @@ static PyObject* m_clear(PyObject* self, PyObject* args)
     void* plan;
     void* slots;
     Py_ssize_t n;
-    if (plan_ptr_in_use(d, oplan, &plan) < 0 || seq_ints(oslots, sizeof(int32_t), &slots, &n) < 0)
+    if (handle_ptr(d, oplan, KIND_PLAN, &plan) < 0
+        || seq_ints(oslots, sizeof(int32_t), &slots, &n) < 0)
         return NULL;
     int bad = door_check(d, WITHOUT_GIL(d->fn.eg_clear(d->ctx, plan, (int32_t)n, slots))) < 0;
     PyMem_Free(slots);
@@ -1229,7 +1261,7 @@ static PyObject* m_launch(PyObject* self, PyObject* args)
     void* plan;
     uint64_t tiles = 0;
     if (!PyArg_ParseTuple(args, "O", &oplan) || !door_ready(d)
-        || plan_ptr_in_use(d, oplan, &plan) < 0)
+        || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
         return NULL;
     if (door_check(d, WITHOUT_GIL(d->fn.eg_launch(d->ctx, plan, &tiles))) < 0)
         return NULL;
@@ -1246,7 +1278,7 @@ static PyObject* m_launch_block(PyObject* self, PyObject* args)
     unsigned long block;
     uint64_t tiles = 0;
     if (!PyArg_ParseTuple(args, "Ok", &oplan, &block) || !door_ready(d)
-        || plan_ptr_in_use(d, oplan, &plan) < 0)
+        || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
         return NULL;
     if (block > UINT32_MAX) {
         PyErr_SetString(PyExc_OverflowError, "block does not fit 32 bits");
@@ -3410,6 +3442,7 @@ typedef struct {
     eg_plane** planes;
     int32_t* bind_slots;
     eg_plane** bind_planes;
+    int32_t n_bound; /* slots the call bound to the framework's buffers, unbound at its end */
 } Recipe;
 
 /* The table holds the live recipes, each under its number. A number made here is never given
@@ -3624,6 +3657,7 @@ static XLA_FFI_Error* bind_and_launch(const XLA_FFI_Api* api, Recipe* r)
         .planes                               = r->bind_planes };
     uint64_t tiles           = 0;
     eg_status st             = d->fn.eg_bind(d->ctx, r->plan_ptr, &desc);
+    r->n_bound               = st == EG_OK ? n_bind : 0;
     if (st == EG_OK && r->n_clear > 0)
         st = d->fn.eg_clear(d->ctx, r->plan_ptr, r->n_clear, r->clear);
     if (st == EG_OK)
@@ -3631,9 +3665,9 @@ static XLA_FFI_Error* bind_and_launch(const XLA_FFI_Api* api, Recipe* r)
     return st == EG_OK ? NULL : door_failure(api, d, st);
 }
 
-/* Drops the call's references to its planes (the plan keeps the bound ones until the next bind)
- * and puts the door's own stream back when the call adopted the framework's. Returns the first
- * failure. */
+/* Drops the call's references to its planes, unbinds the slots it bound to the framework's
+ * buffers (which are gone when the call returns) and puts the door's own stream back when the call
+ * adopted the framework's. Returns the first failure. */
 static XLA_FFI_Error* end_call(const XLA_FFI_Api* api, Recipe* r, int adopted)
 {
     Door* d              = r->door;
@@ -3641,6 +3675,12 @@ static XLA_FFI_Error* end_call(const XLA_FFI_Api* api, Recipe* r, int adopted)
     for (int32_t i = 0; i < r->n_buffers; ++i) {
         eg_status st = d->fn.eg_plane_free(d->ctx, r->planes[i]);
         r->planes[i] = NULL;
+        if (st != EG_OK && !error)
+            error = door_failure(api, d, st);
+    }
+    if (r->n_bound > 0) {
+        eg_status st = d->fn.eg_plan_unbind(d->ctx, r->plan_ptr, r->n_bound, r->bind_slots);
+        r->n_bound   = 0;
         if (st != EG_OK && !error)
             error = door_failure(api, d, st);
     }
@@ -3855,7 +3895,6 @@ static Recipe* recipe_new(Door* d, Handle* plan, int32_t n_args, int32_t n_rets,
         recipe_release_memory(r);
         return NULL;
     }
-    atomic_store(&plan->framework_bound, 1);
     Py_INCREF((PyObject*)d);
     Py_INCREF((PyObject*)plan);
     return r;
@@ -4078,6 +4117,7 @@ static PyMethodDef door_methods[] = {
     { "plan_new", KEYWORD_CALL(m_plan_new), METH_VARARGS | METH_KEYWORDS, NULL },
     { "plan_free", m_plan_free, METH_VARARGS, NULL },
     { "bind", KEYWORD_CALL(m_bind), METH_VARARGS | METH_KEYWORDS, NULL },
+    { "unbind", m_unbind, METH_VARARGS, NULL },
     { "clear", m_clear, METH_VARARGS, NULL },
     { "set_count", m_set_count, METH_VARARGS, NULL },
     { "launch", m_launch, METH_VARARGS, NULL },

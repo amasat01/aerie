@@ -55,7 +55,9 @@ class Host:
         answer = json.loads(ctx.backend_lower(self.lib, ctx.dump(nodes), "", json.dumps(request)))
         unit = answer["units"][0]
         text = next(t for t in unit["texts"] if t["target"] == "Host")["text"]
-        asked = json.dumps({"name": unit["meta"]["name"], "text": text, "machine": self.machine})
+        asked = json.dumps(
+            {"name": unit["meta"]["name"], "text": text, "machine": json.dumps(self.machine)}
+        )
         built = json.loads(self.ctx.backend_build(self.lib, asked, self.root))
         ext = "dylib" if sys.platform == "darwin" else "so"
         linked = json.loads(

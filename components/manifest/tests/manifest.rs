@@ -6,7 +6,8 @@ use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const ROW: &str = r#"{"request":"host","target":"Host","about":"a","device":false,"entry":"host","format":"host"}"#;
+const ROW: &str =
+    r#"{"request":"host","about":"a","cut":"follows","entry":"host","format":"host"}"#;
 
 /// A fresh folder holding `text` as its manifest.
 fn folder_with(text: &str) -> PathBuf {
@@ -24,7 +25,7 @@ fn folder_with(text: &str) -> PathBuf {
 /// The manifest text of an AERIE `name` with the target rows `rows`.
 fn manifest_of(name: &str, rows: &[&str]) -> String {
     format!(
-        r#"{{"name":"{name}","version":"0","door":11,"targets":[{}]}}"#,
+        r#"{{"name":"{name}","version":"0","targets":[{}]}}"#,
         rows.join(",")
     )
 }
@@ -36,7 +37,7 @@ fn refusal(text: &str) -> String {
 
 /// A row stating the request `id`.
 fn row(id: &str) -> String {
-    ROW.replace("\"host\",\"target\"", &format!("\"{id}\",\"target\""))
+    ROW.replace("\"host\",\"about\"", &format!("\"{id}\",\"about\""))
 }
 
 /// The JSON list of the folders.
@@ -77,7 +78,7 @@ fn a_manifest_that_is_unreadable_is_refused_naming_the_file() {
 
 #[test]
 fn a_manifest_missing_a_member_or_stating_an_unknown_one_is_refused_naming_it() {
-    for drop in ["name", "version", "door", "targets"] {
+    for drop in ["name", "version", "targets"] {
         let mut object = parse(&manifest_of("m", &[ROW])).unwrap();
         if let J::Obj(pairs) = &mut object {
             pairs.retain(|(k, _)| k != drop);
@@ -87,10 +88,39 @@ fn a_manifest_missing_a_member_or_stating_an_unknown_one_is_refused_naming_it() 
     }
     let extra = manifest_of("m", &[ROW]).replace("\"name\"", "\"overrides\":[],\"name\"");
     assert!(refusal(&extra).contains(
-        "unknown manifest key 'overrides' (the keys are ['name', 'version', 'door', 'targets'])"
+        "unknown manifest key 'overrides' (the keys are ['name', 'version', 'targets'])"
     ));
     let wings = manifest_of("m", &[ROW]).replace("\"name\"", "\"wings\":{},\"name\"");
     assert!(refusal(&wings).contains("a Python wing is refused"));
+}
+
+#[test]
+fn a_target_row_states_how_it_is_cut_and_entered_in_the_words_of_the_plan_and_no_other_member() {
+    let target = ROW.replace("\"about\"", "\"target\":\"Host\",\"about\"");
+    assert!(refusal(&manifest_of("m", &[&target])).contains("a target row states 'target'"));
+    let device = ROW.replace("\"about\"", "\"device\":false,\"about\"");
+    assert!(refusal(&manifest_of("m", &[&device])).contains("a target row states 'device'"));
+    for (member, word) in [
+        ("cut", "leader"),
+        ("cut", ""),
+        ("entry", "Host"),
+        ("entry", "gpu"),
+    ] {
+        let old = if member == "cut" { "follows" } else { "host" };
+        let wrong = ROW.replace(
+            &format!("\"{member}\":\"{old}\""),
+            &format!("\"{member}\":\"{word}\""),
+        );
+        let why = refusal(&manifest_of("m", &[&wrong]));
+        assert!(
+            why.contains(&format!("the target row member {member} is '{word}'")),
+            "{why}"
+        );
+    }
+    let absent = ROW.replace("\"cut\":\"follows\",", "");
+    assert!(refusal(&manifest_of("m", &[&absent])).contains("target 'host' lacks cut"));
+    let number = ROW.replace("\"follows\"", "7");
+    assert!(refusal(&manifest_of("m", &[&number])).contains("the target row member cut is 7"));
 }
 
 #[test]
@@ -117,25 +147,26 @@ fn a_checked_manifest_keeps_its_rows_with_the_request_in_its_canonical_spelling(
             .and_then(J::str),
         Some("abcd")
     );
-    assert_eq!(checked.get("door").unwrap().int(), 11);
 }
 
 #[test]
-fn a_manifest_may_state_the_runtime_its_library_carries_and_it_must_be_text() {
-    let stated = manifest_of("m", &[&row("host")])
-        .replace(r#""door":11,"#, r#""door":11,"runtime":"eagle-door/1","#);
-    let checked = manifest::read(&folder_with(&stated)).unwrap();
-    assert_eq!(
-        checked.get("runtime").and_then(J::str),
-        Some("eagle-door/1")
-    );
-    let plain = manifest::read(&folder_with(&manifest_of("m", &[&row("host")]))).unwrap();
-    assert!(
-        plain.get("runtime").is_none(),
-        "a library without a runtime states none"
-    );
-    let number = stated.replace(r#""eagle-door/1""#, "1");
-    assert!(refusal(&number).contains("the manifest member runtime is not text"));
+fn a_manifest_stating_the_door_or_the_runtime_is_refused_as_an_unknown_member() {
+    for (member, value) in [
+        ("door", "11"),
+        ("runtime", r#""eagle-door/1""#),
+        ("runtime", "null"),
+        ("door", r#""""#),
+    ] {
+        let stated = manifest_of("m", &[&row("host")])
+            .replace("\"name\"", &format!("\"{member}\":{value},\"name\""));
+        let why = refusal(&stated);
+        assert!(
+            why.contains(&format!("unknown manifest key '{member}'")),
+            "{why}"
+        );
+    }
+    let checked = manifest::read(&folder_with(&manifest_of("m", &[&row("host")]))).unwrap();
+    assert!(checked.get("door").is_none() && checked.get("runtime").is_none());
 }
 
 #[test]
@@ -154,6 +185,23 @@ fn a_roster_isolates_a_refused_folder_and_refuses_two_aeries_serving_one_id() {
     assert_eq!(why, "target 'host' is served by both 'a' and 'b'; keep one");
     let same_name = folder_with(&manifest_of("a", &[&row("host")]));
     assert!(roster::of_folders(&folders(&[&good, &same_name])).is_ok());
+}
+
+#[test]
+fn a_roster_names_the_first_aerie_with_a_row_entered_on_the_host_and_none_without_one() {
+    let source = folder_with(&manifest_of(
+        "text",
+        &[&row("c").replace(r#""entry":"host""#, r#""entry":"source""#)],
+    ));
+    let host = folder_with(&manifest_of("base", &[&row("host")]));
+    let later = folder_with(&manifest_of("other", &[&row("host2")]));
+    let host_of = |list: &[&Path]| {
+        let roster = parse(&roster::of_folders(&folders(list)).unwrap()).unwrap();
+        roster.get("host").cloned().expect("the roster states host")
+    };
+    assert_eq!(host_of(&[&source, &host, &later]).str(), Some("base"));
+    assert!(matches!(host_of(&[&source]), J::Null));
+    assert!(matches!(host_of(&[]), J::Null));
 }
 
 #[test]

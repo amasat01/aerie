@@ -31,10 +31,60 @@ fn host_machine(root: &std::path::Path) -> Option<String> {
 fn build_unit(machine: &str, text: &str, defines: &[&str], root: &std::path::Path) -> String {
     let list: Vec<String> = defines.iter().map(|d| format!("{d:?}")).collect();
     let request = format!(
-        r#"{{"name": "u", "text": {text:?}, "machine": {machine}, "defines": [{}]}}"#,
+        r#"{{"name": "u", "text": {text:?}, "machine": {machine:?}, "defines": [{}]}}"#,
         list.join(", ")
     );
     tool::build(&aerie_cpu_lib::Cpu, &request, root).unwrap()
+}
+
+/// A build ask as the merge writes it, with the members the build does not read, builds: the build takes the machine as the text
+/// of its answer, and `key`, `meta`, `opt_level` and `block` change neither the unit nor its key.
+#[test]
+fn a_build_ask_in_the_shape_the_merge_makes_builds_and_its_extra_members_change_nothing() {
+    let root = store("ask");
+    let Some(machine) = host_machine(&root) else {
+        return common::skipped(None, "the machine has no host compiler");
+    };
+    let unit = "extern \"C\" int u() { return 1; }\n";
+    let ask = |extras: &str| {
+        format!(
+            r#"{{"name": "u", "text": {unit:?}, "machine": {machine:?}, "defines": ["A=1"]{extras}}}"#
+        )
+    };
+    let key = |request: &str| {
+        let answer = tool::build(&aerie_cpu_lib::Cpu, request, &root).unwrap();
+        json::parse(&answer)
+            .unwrap()
+            .get("key")
+            .and_then(J::str)
+            .unwrap()
+            .to_string()
+    };
+    let merged = ask(r#", "key": "host", "meta": {"name": "u"}, "opt_level": "O1", "block": null"#);
+    assert_eq!(key(&merged), key(&ask("")));
+}
+
+/// Hostile asks: a machine that is absent, an object where its text goes, not JSON, empty or JSON that is not an answer are each
+/// refused by name before any tool runs.
+#[test]
+fn a_build_ask_whose_machine_is_not_the_text_of_an_answer_is_refused_by_name() {
+    let root = store("hostile");
+    for (machine, says) in [
+        ("", "carries no `machine`"),
+        (r#", "machine": {"key": "k"}"#, "carries no `machine`"),
+        (r#", "machine": null"#, "carries no `machine`"),
+        (r#", "machine": """#, "machine"),
+        (r#", "machine": "not json""#, "machine"),
+        (r#", "machine": "[]""#, "machine"),
+        (
+            r#", "machine": "{\"tools_absent\": \"no compiler\"}""#,
+            "no compiler",
+        ),
+    ] {
+        let request = format!(r#"{{"name": "u", "text": ""{machine}}}"#);
+        let why = tool::build(&aerie_cpu_lib::Cpu, &request, &root).unwrap_err();
+        assert!(why.message.contains(says), "{machine}: {}", why.message);
+    }
 }
 
 /// Oracle: the compiler's own refusal of a mark nobody defined. A unit compiled with `MARK=7` makes a set text that reads `MARK`
@@ -99,7 +149,7 @@ fn a_device_text_is_written_under_the_cards_release_on_a_machine_with_no_device_
     let build = answer.get("device_build").unwrap();
     assert_eq!(build.get("compiler").and_then(J::str), Some("nvcc 12.6"));
     assert_eq!(build.get("ptx_isa").map(J::int), Some(85));
-    let request = format!(r#"{{"name": "u", "text": "", "machine": {machine}}}"#);
+    let request = format!(r#"{{"name": "u", "text": "", "machine": {machine:?}}}"#);
     let why = tool::build(&aerie_cuda_lib::Cuda, &request, &store("absent")).unwrap_err();
     assert!(
         why.message.contains("no device compiler"),
@@ -248,7 +298,7 @@ fn a_device_unit_is_built_through_the_door_with_the_found_compiler_and_a_second_
     let machine = tool::machine(&aerie_cuda_lib::Cuda, ask).unwrap();
     assert_eq!(member_text(&machine, "tools_absent"), None, "{machine}");
     let request = format!(
-        r#"{{"name": "k", "text": "__global__ void k() {{}}", "machine": {machine}, "defines": ["WIDTH=4"]}}"#
+        r#"{{"name": "k", "text": "__global__ void k() {{}}", "machine": {machine:?}, "defines": ["WIDTH=4"]}}"#
     );
     let built = tool::build(&aerie_cuda_lib::Cuda, &request, &root).unwrap();
     let answer = json::parse(&built).unwrap();

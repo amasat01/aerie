@@ -399,7 +399,8 @@ impl FixtureCards {
         let image = request.image_format.as_ref().map(|_| ImageCommand {
             compiler: "devcc 1.0".into(),
             flags: format!("-image -arch={arch}"),
-            isa_version: 85,
+            format: 2,
+            numbers: vec![("image_isa".into(), 85)],
         });
         Ok(FixtureCards {
             build: shared_build(&deciding, true),

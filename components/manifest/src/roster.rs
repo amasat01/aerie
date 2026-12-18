@@ -6,8 +6,9 @@ use rcore::json::{parse, J};
 use std::path::Path;
 
 /// The roster of `folders` (a JSON list of paths) as the object `{"aeries": [<checked manifest>, ...], "refused": {<folder>:
-/// <why>}, "searched": [<folder>, ...]}`. A folder whose manifest is refused is isolated: the others are kept and its reason is stated. A folder whose
-/// AERIE has the name of an earlier one is skipped.
+/// <why>}, "searched": [<folder>, ...], "host": <AERIE> | null}`. A folder whose manifest is refused is isolated: the others are kept and its reason is stated. A folder whose
+/// AERIE has the name of an earlier one is skipped. `host` names the AERIE of the first row whose build is entered on the host
+/// (`entry: "host"`), in the order searched, which a door reading host memory loads; none when no row is.
 ///
 /// # Errors
 /// The sentence naming the target id and both AERIEs when two AERIEs serve one canonical id, or the one saying `folders` is
@@ -33,10 +34,20 @@ pub fn of_folders(folders: &str) -> Result<String, String> {
         }
     }
     owners(&found)?;
+    let host = found
+        .iter()
+        .find(|aerie| {
+            let rows = aerie.get("targets").map_or(&[][..], J::arr);
+            rows.iter()
+                .any(|row| row.get("entry").and_then(J::str) == Some("host"))
+        })
+        .and_then(|aerie| aerie.get("name").cloned())
+        .unwrap_or(J::Null);
     Ok(emit(&J::Obj(vec![
         ("aeries".into(), J::Arr(found)),
         ("refused".into(), J::Obj(refused)),
         ("searched".into(), J::Arr(list)),
+        ("host".into(), host),
     ])))
 }
 

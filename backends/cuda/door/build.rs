@@ -1,5 +1,5 @@
 //! Builds the device runtime into the cuda AERIE, when the library was built with it (the rule is in `../build.rs`): every
-//! source `sources.txt` of eagle's C door lists, host group and device group, is compiled and the objects are linked into the
+//! source `sources.txt` of eagle's C door lists in the groups core, host and device is compiled and the objects are linked into the
 //! loadable library, which then exports the door's `eg_` functions beside `aerie_v1`. Without a toolkit this script builds
 //! nothing and the library exports `aerie_v1` alone.
 //!
@@ -8,8 +8,8 @@
 //! `nvcc`) and the raptor sibling (`RAPTOR`, default the sibling folder), which holds the cpu and cuda wings' facts headers and the
 //! door's host-and-device row header. The toolkit root comes from the library's build script (`DEP_AERIE_CUDA_DEVICE_ROOT`).
 //!
-//! The door's own makefile (`eagle/door/Makefile`) is the law of the flags. Only the source that includes the CUDA headers is built
-//! without `EAGLE_CPU_ONLY`; the `.cu` source goes to `nvcc` with device code for every served architecture; the CUDA runtime is
+//! The list's own `flags <group>` lines are the law of the flags of the C++ sources (the device group is the one built without
+//! `EAGLE_CPU_ONLY` and sees the toolkit's headers); the `.cu` source goes to `nvcc` with device code for every served architecture; the CUDA runtime is
 //! linked statically so the library asks the process for the driver alone; cuBLAS and cuFFT are loaded by the door at use.
 #![allow(
     clippy::unwrap_used,
@@ -21,14 +21,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod object_list;
-use object_list::{gencode, sources, Source};
+use object_list::{gencode, parse, Group, List, Source};
 
 /// The GPU architectures the device code is built for: device code for each and the intermediate code of the newest, so a later GPU
 /// can still load it. The facts cards state hardware rows by nearest capability, not a served list, so the list is stated here: the
 /// door owner's default.
 const SERVED_ARCHS: [u32; 4] = [61, 70, 80, 90];
-/// The one source that includes the CUDA headers, so the only one built without `EAGLE_CPU_ONLY` (as the door's makefile does).
-const CUDA_HEADERS_SOURCE: &str = "device/Device.cpp";
 /// The one source that reads the door's row tables.
 const ROWS_SOURCE: &str = "Context.cpp";
 
@@ -203,34 +201,34 @@ struct Job<'a> {
     args: Vec<String>,
 }
 
-/// The jobs for the sources of the list, each with the flags of its kind: the `.cu` source goes to `nvcc`, the source that includes
-/// the CUDA headers keeps `EAGLE_CPU_ONLY` out, the one that reads the row tables gets them, and every other source is host code.
-fn jobs<'a>(inputs: &Inputs, list: &'a [Source]) -> Vec<Job<'a>> {
-    let host: Vec<String> = [
-        "-std=c++23",
-        "-O2",
-        "-fPIC",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-ffp-contract=off",
-        "-DAETHER_CPP_MODE=1",
-        "-DEAGLE_CPU_ONLY=1",
-    ]
-    .map(ToString::to_string)
-    .into_iter()
-    .chain(force_include(&inputs.cpu_facts))
-    .chain(inputs.roots())
-    .collect();
-    let with_cuda_headers: Vec<String> = host
-        .iter()
-        .filter(|flag| *flag != "-DEAGLE_CPU_ONLY=1")
-        .cloned()
+/// The flags the list gives `group`, or a refusal naming the group.
+fn group_flags(list: &List, group: Group) -> Vec<String> {
+    list.flags_of(group)
+        .unwrap_or_else(|| panic!("sources.txt has no `flags` line for the group {group:?}"))
+        .to_vec()
+}
+
+/// The jobs for the sources of the groups core, host and device, each with the flags of its kind: the `.cu` source goes to
+/// `nvcc`, the device group sees the CUDA headers, the one source that reads the row tables gets them, and every other source is
+/// host code with the flags of its group.
+fn jobs<'a>(inputs: &Inputs, list: &'a List) -> Vec<Job<'a>> {
+    let flags_of = |group| -> Vec<String> {
+        group_flags(list, group)
+            .into_iter()
+            .chain(force_include(&inputs.cpu_facts))
+            .chain(inputs.roots())
+            .collect()
+    };
+    let core = flags_of(Group::Core);
+    let host = flags_of(Group::Host);
+    let device: Vec<String> = flags_of(Group::Device)
+        .into_iter()
         .chain([
             "-isystem".to_string(),
             inputs.toolkit.join("include").display().to_string(),
         ])
         .collect();
-    let with_rows: Vec<String> = host
+    let with_rows: Vec<String> = core
         .iter()
         .cloned()
         .chain(force_include(&inputs.rows))
@@ -257,21 +255,26 @@ fn jobs<'a>(inputs: &Inputs, list: &'a [Source]) -> Vec<Job<'a>> {
         .chain(inputs.roots())
         .collect();
     let nvcc = existing(inputs.toolkit.join("bin/nvcc"), "the toolkit's nvcc");
-    list.iter()
-        .map(|source| {
-            let (program, args) = match source.path.as_str() {
-                path if Path::new(path).extension().is_some_and(|ext| ext == "cu") => {
-                    (nvcc.display().to_string(), &device_code)
-                }
-                CUDA_HEADERS_SOURCE => (inputs.cxx.clone(), &with_cuda_headers),
-                ROWS_SOURCE => (inputs.cxx.clone(), &with_rows),
-                _ => (inputs.cxx.clone(), &host),
+    list.sources
+        .iter()
+        .filter_map(|source| {
+            let is_cuda = Path::new(&source.path)
+                .extension()
+                .is_some_and(|ext| ext == "cu");
+            let (program, args) = match source.group {
+                _ if is_cuda => (nvcc.display().to_string(), &device_code),
+                _ if source.path == ROWS_SOURCE => (inputs.cxx.clone(), &with_rows),
+                Group::Core => (inputs.cxx.clone(), &core),
+                Group::Host => (inputs.cxx.clone(), &host),
+                Group::Device => (inputs.cxx.clone(), &device),
+                // the library has a device group: the answers of one without are not built
+                Group::Absent => return None,
             };
-            Job {
+            Some(Job {
                 source,
                 program,
                 args: args.clone(),
-            }
+            })
         })
         .collect()
 }
@@ -349,7 +352,7 @@ fn main() {
     let inputs = Inputs::read(PathBuf::from(root));
     let list =
         std::fs::read_to_string(inputs.door.join("sources.txt")).expect("the door's sources.txt");
-    let list = sources(&list).unwrap_or_else(|why| panic!("{why}"));
+    let list = parse(&list).unwrap_or_else(|why| panic!("{why}"));
     let objects = build_objects(&jobs(&inputs, &list), &inputs.door);
     link(&inputs, &objects);
 }

@@ -859,7 +859,7 @@ raises(
 )
 with tempfile.TemporaryDirectory() as empty:
     with open(os.path.join(empty, "aerie.json"), "w") as out:
-        out.write(json.dumps({"name": "cpu", "version": "0", "door": 15, "targets": []}))
+        out.write(json.dumps({"name": "cpu", "version": "0", "targets": []}))
     e = raises(
         ValueError, lambda: c.backend_open(empty), "backend_open: a folder without its library"
     )
@@ -945,7 +945,7 @@ folders = {
     "cpu": os.path.join(dist, "aerie_cpu"),
     "cuda": os.path.join(dist, "aerie_cuda"),
 }
-test_end_to_end.run(done, not_run, o, raises, folders, header_abi(), make_nodes)
+test_end_to_end.run(done, not_run, o, raises, folders, make_nodes)
 assert c.backend_close(lib) is None
 done.append("backend_close")
 # ---- the fold threshold: the rule is the library's ----
@@ -1074,9 +1074,8 @@ done.append("split_compensated_target: the output besides the companion, None fo
 # ---- the manifest calls: what a valid manifest is, from folder paths and raw target names ----
 ROW = {
     "request": "host",
-    "target": "Host",
     "about": "a",
-    "device": False,
+    "cut": "follows",
     "entry": "host",
     "format": "host",
 }
@@ -1100,7 +1099,7 @@ def recipe_versus_free(done, library):
     rounds = 200 if racing else 1
     for _ in range(rounds):
         plan = door.plan_new(unit, o.EG_STRUCTURE_HOST_TEAM, o.EG_REDUCE_COMPENSATED, 16)
-        door.bind(plan, [], [], [slot["a"], slot["b"]], [bytes(8), bytes(8)])
+        door.bind(plan, [], [], [slot["a"], slot["b"]], [0.0, 0.0])
         made, freed = [], []
 
         def make():
@@ -1151,7 +1150,7 @@ def aerie_folder(root, name, rows, **extra):
     """A folder under root holding a manifest of the AERIE name."""
     folder = os.path.join(root, name)
     os.makedirs(folder)
-    manifest = {"name": name, "version": "0", "door": 11, "targets": rows, **extra}
+    manifest = {"name": name, "version": "0", "targets": rows, **extra}
     with open(os.path.join(folder, "aerie.json"), "w") as out:
         out.write(json.dumps(manifest))
     return folder
@@ -1173,6 +1172,15 @@ with tempfile.TemporaryDirectory() as root:
     assert [m["name"] for m in answer["aeries"]] == ["cpu"], answer
     assert answer["refused"][wings].endswith("a Python wing is refused"), answer
     done.append("backend_roster: the checked manifests and the folders refused with their reason")
+    stated = {
+        member: aerie_folder(root, f"states_{member}", [ROW], **{member: value})
+        for member, value in (("door", 15), ("runtime", "eagle-door/1"))
+    }
+    answer = json.loads(c.backend_roster(json.dumps(list(stated.values()))))
+    assert answer["aeries"] == [], answer
+    for member, folder in stated.items():
+        assert f"unknown manifest key '{member}'" in answer["refused"][folder], answer
+    done.append("backend_roster: a manifest stating a door number or a runtime door is refused")
     e = raises(
         ValueError,
         lambda: c.backend_roster(json.dumps([good, twin])),

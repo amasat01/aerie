@@ -6,6 +6,7 @@ use super::request::{
     flag_of, int_of, list_of, member_of, name_of, read_part, text_of, Body, KernelRequest, Keys,
     Member, Settings,
 };
+use super::request_members::derivative_read;
 use super::unit_meta::{Derived, DerivedRole, LinkForm, LinkWhat, Taped, UnitMeta};
 use aether_writers::contract::Json;
 use aether_writers::refuse::{bad, not_written, Refusal};
@@ -19,9 +20,27 @@ pub struct TapedPlane {
     pub rows: i64,
 }
 
+/// The run a derived unit serves: a recorded run, which steps to its stop, or a refined run, which locates the stop inside its
+/// last step. A refined run has a taping twin of its own besides the recorded run's, so the role alone does not tell them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Events {
+    /// A unit of a recorded run.
+    #[default]
+    Step,
+    /// A unit of a refined run.
+    Refine,
+}
+
+impl Events {
+    /// Every member, as the request names them.
+    const ALL: &'static [Events] = &[Events::Step, Events::Refine];
+}
+
 /// What the caller states of a derived unit; every slot is named, a slot left out is absent.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DerivedFacts {
+    /// The run the unit serves.
+    pub events: Events,
     /// The tape slot of a taping twin.
     pub tape: Option<String>,
     /// The rows of one recorded step.
@@ -103,6 +122,7 @@ impl DerivedKernel {
             shared: vec![],
             broadcast: vec![],
             table_payloads: vec![],
+            derivative: keys.opt("derivative").map(derivative_read).transpose()?,
             ..base.clone()
         };
         read_part(&mut keys, &mut request)?;
@@ -136,6 +156,9 @@ impl DerivedKernel {
             None => vec![],
         };
         let facts = DerivedFacts {
+            events: keys
+                .opt("events")
+                .map_or(Ok(Events::Step), |e| member_of(Events::ALL, e, "events"))?,
             tape: name_opt(&mut keys, "tape")?,
             tape_rows: keys
                 .opt("tape_rows")
@@ -168,7 +191,13 @@ impl DerivedKernel {
             ("kind".into(), self.request.kind.write()),
         ];
         o.extend(self.request.part_members());
+        if let Some(tag) = &self.request.derivative {
+            o.push(("derivative".into(), tag.write()));
+        }
         let f = &self.facts;
+        if f.events != Events::Step {
+            o.push(("events".into(), name_of(&f.events)));
+        }
         for (key, name) in [
             ("tape", &f.tape),
             ("steps_slot", &f.steps),
@@ -177,7 +206,7 @@ impl DerivedKernel {
             ("fused_steps", &f.fused_steps),
         ] {
             if let Some(name) = name {
-                o.push((key.into(), text(name)))
+                o.push((key.into(), text(name)));
             }
         }
         o.push(("tape_rows".into(), Json::Num(f.tape_rows.to_string())));
@@ -207,7 +236,7 @@ impl DerivedKernel {
                             ("form".into(), name_of(&l.form)),
                         ];
                         if let Some(of) = &l.of {
-                            one.push(("of".into(), text(of)))
+                            one.push(("of".into(), text(of)));
                         }
                         one.push(("reduced".into(), Json::Bool(l.reduced)));
                         Json::Obj(one)

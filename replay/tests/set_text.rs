@@ -43,7 +43,6 @@ fn input(answers: &[&KernelAnswer]) -> String {
     let units = answers.iter().flat_map(|a| &a.units).map(|u| u.meta.put());
     let counts = answers.iter().map(|a| Json::Num(a.units.len().to_string()));
     Json::Obj(vec![
-        ("v".into(), Json::Num("1".into())),
         ("units".into(), Json::Arr(units.collect())),
         ("answers".into(), Json::Arr(counts.collect())),
     ])
@@ -118,7 +117,6 @@ fn stated_sizes_replace_the_derived_ones() {
     let units = one.units.iter().map(|u| u.meta.put()).collect();
     let sizes = Json::Arr((1..=5).map(|n| Json::Num(n.to_string())).collect());
     let stated = Json::Obj(vec![
-        ("v".into(), Json::Num("1".into())),
         ("units".into(), Json::Arr(units)),
         ("exports".into(), sizes),
     ]);
@@ -132,7 +130,7 @@ fn stated_sizes_replace_the_derived_ones() {
 #[test]
 fn an_empty_list_two_units_of_one_name_and_a_record_that_does_not_read_are_refused() {
     let one = answer(KERNELS[0], true);
-    let empty = r#"{"v": 1, "units": []}"#;
+    let empty = r#"{"units": []}"#;
     let refused = |why: &str, input: &str| {
         let refusal = set_text(input).expect_err(why);
         assert_eq!(
@@ -149,7 +147,7 @@ fn an_empty_list_two_units_of_one_name_and_a_record_that_does_not_read_are_refus
         said.contains("units 0 and 1") && said.contains("square"),
         "{said}"
     );
-    let broken = r#"{"v": 1, "units": [{"name": "k"}]}"#;
+    let broken = r#"{"units": [{"name": "k"}]}"#;
     refused("broken", broken);
 }
 
@@ -367,6 +365,7 @@ fn a_recordable_kernels_primal_taping_twin_and_reverse_unit_are_one_table_with_o
 const DRIVER: &str = r#"
 #include <dlfcn.h>
 #include <cstdio>
+#include <cstring>
 #include "eagle/door/eg_door.h"
 #include "eagle/door/eg_unit_meta.h"
 int main(int, char** argv) {
@@ -378,9 +377,12 @@ int main(int, char** argv) {
     int missing = 0;
     for (unsigned at = 0; at < record->n_units; ++at) {
         const eg_unit_meta* unit = record->units[at];
-        void* entry = unit->host_entry ? dlsym(lib, unit->host_entry) : nullptr;
-        std::printf("%s %s %s\n", unit->name, unit->host_entry ? unit->host_entry : "-", entry ? "found" : unit->host_entry ? "missing" : "none");
-        missing += unit->host_entry && !entry;
+        const char* host_entry = nullptr;
+        for (int32_t k = 0; k < unit->n_targets; ++k)
+            if (std::strcmp(unit->targets[k]->key, EG_TARGET_KEY_HOST) == 0) host_entry = unit->targets[k]->entry;
+        void* entry = host_entry ? dlsym(lib, host_entry) : nullptr;
+        std::printf("%s %s %s\n", unit->name, host_entry ? host_entry : "-", entry ? "found" : host_entry ? "missing" : "none");
+        missing += host_entry && !entry;
     }
     return missing ? 4 : 0;
 }
@@ -589,15 +591,26 @@ int main(int, char** argv) {
     int bad = 0;
     for (unsigned at = 0; at < record->n_units; ++at) {
         const eg_unit_meta* unit = record->units[at];
-        if (!unit->device_image) continue;
-        auto bytes = static_cast<const unsigned char*>(dlsym(lib, unit->device_image));
-        auto size = static_cast<const uint64_t*>(dlsym(lib, unit->device_image_size));
+        const char* image = nullptr;
+        const char* image_size = nullptr;
+        for (int32_t k = 0; k < unit->n_targets; ++k) {
+            const eg_unit_target* target = unit->targets[k];
+            if (std::strcmp(target->key, EG_TARGET_KEY_CUDA) != 0) continue;
+            for (int32_t f = 0; f < target->n_facts; ++f) {
+                const eg_unit_fact* fact = target->facts[f];
+                if (std::strcmp(fact->name, EG_FACT_IMAGE) == 0) image = fact->text;
+                if (std::strcmp(fact->name, EG_FACT_IMAGE_SIZE) == 0) image_size = fact->text;
+            }
+        }
+        if (!image) continue;
+        auto bytes = static_cast<const unsigned char*>(dlsym(lib, image));
+        auto size = static_cast<const uint64_t*>(dlsym(lib, image_size));
         std::string path = std::string(argv[2]) + "/" + unit->name + ".bin";
         FILE* f = std::fopen(path.c_str(), "rb");
         std::vector<unsigned char> blob(1 << 20);
         size_t n = f ? std::fread(blob.data(), 1, blob.size(), f) : 0;
         bool same = bytes && size && *size == n && std::memcmp(bytes, blob.data(), n) == 0;
-        std::printf("%s %s %zu %s\n", unit->name, same ? "same" : "DIFFERENT", n, unit->device_image);
+        std::printf("%s %s %zu %s\n", unit->name, same ? "same" : "DIFFERENT", n, image);
         bad += !same;
     }
     return bad ? 4 : 0;
@@ -620,7 +633,11 @@ fn images_embedded_by_the_recipe_are_read_back_byte_for_byte_through_the_symbols
     let mut objects = vec![];
     for (at, unit) in answers.iter().flat_map(|a| &a.units).enumerate() {
         let meta = &unit.meta;
-        let symbol = meta.device_image.clone().expect("a device unit");
+        let symbol = meta
+            .record("cuda")
+            .and_then(|record| record.text("image"))
+            .expect("a device unit")
+            .to_string();
         // a blob of known bytes in place of the image, which needs a device compiler that is not on this machine
         // (a zero byte and a 0xff byte first, and a length that is no multiple of the 16-byte alignment)
         let mut blob: Vec<u8> = (0..4001 + 37 * at)

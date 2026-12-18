@@ -1,6 +1,7 @@
 //! Kernels as the front end asks the lowering for them (`tests/data/typed_calls.jsonl`), lowered by the compiled libraries as the
 //! door does: the nodes of the call's dump loaded into a fresh context, the request's facts answered by the target's library for a
 //! machine of the test's own, and the lowering run on both.
+#![allow(dead_code, reason = "each test file uses some of these")]
 use aerie_lowering::lower::request::{KernelAnswer, KernelRequest};
 use aerie_lowering::Backend;
 use aether_writers::contract::types::Target;
@@ -23,6 +24,25 @@ pub struct Call {
     request: Json,
     /// The dump text of the nodes the request's sinks name.
     dump: String,
+}
+
+/// The call with its plane `from` named `to` in the request and in the nodes, as a front end that names it so would state it.
+pub fn renamed(call: &Call, from: &str, to: &str) -> Call {
+    let request = Contract::parse(
+        &call
+            .request
+            .to_text()
+            .replace(&format!("\"{from}\""), &format!("\"{to}\"")),
+    )
+    .expect("the renamed request reads")
+    .0;
+    Call {
+        name: call.name.clone(),
+        request,
+        dump: call
+            .dump
+            .replace(&format!("('name', '{from}')"), &format!("('name', '{to}')")),
+    }
 }
 
 /// Every line of the fixture, in file order.
@@ -118,6 +138,13 @@ fn members_of(call: &Call, target: Target, cards: &[(String, String)]) -> Vec<(S
             format!("{target:?}"),
             Json::Str(facts_of(target, cards)),
         )]),
+    ));
+    // the machine answer the door keeps beside the facts, which the merge hands on into the build asks; nothing here builds
+    members.push((
+        "machine".into(),
+        Json::Str(format!(
+            r#"{{"key":"replay-{target:?}","stated":{{}},"tools_absent":null}}"#
+        )),
     ));
     members
 }

@@ -5,7 +5,7 @@ use super::meta_fill::Parts;
 use super::real_bytes;
 use super::request::DeclaredSlot;
 use super::unit_meta as m;
-use aether_writers::contract::types::{Dtype, Role, Scalar, Target};
+use aether_writers::contract::types::{Dtype, Role, Scalar};
 use aether_writers::refuse::{bad, fault, not_written, Refusal};
 use aether_writers::spell::group::{key_order_slot, key_starts_slot, scratch_slot, work_array};
 use aether_writers::unit::group::{hoisted_planes, work_arrays};
@@ -125,8 +125,6 @@ fn scratch_planes(ctx: &Ctx, group: u32, scalar: Scalar) -> Result<Vec<m::GroupS
                 elements,
                 bytes: elements * width,
                 name: name.clone(),
-                host_realisation: m::ScratchRealisation::Local,
-                device_realisation: m::ScratchRealisation::Local,
                 slot: None,
                 kind: m::ScratchKind::Authored,
             })
@@ -148,8 +146,6 @@ fn entries(ctx: *mut Ctx, group: u32, scalar: Scalar) -> Result<Vec<m::GroupScra
             elements: work.lanes,
             bytes: work.lanes * width,
             name,
-            host_realisation: m::ScratchRealisation::Local,
-            device_realisation: m::ScratchRealisation::Local,
             slot: None,
             kind: m::ScratchKind::Work,
         });
@@ -157,31 +153,33 @@ fn entries(ctx: *mut Ctx, group: u32, scalar: Scalar) -> Result<Vec<m::GroupScra
     Ok(entries)
 }
 
-/// Where the text of `target` holds an entry.
-fn realisation(entry: &mut m::GroupScratch, target: Target) -> &mut m::ScratchRealisation {
-    match target {
-        Target::Host => &mut entry.host_realisation,
-        Target::Device => &mut entry.device_realisation,
-    }
-}
-
 /// Where each entry lives for the text of `target`: the unit's own text holds entries, in order, while the bytes of all of them, each rounded up to eight
 /// as the device text lays them out, stay within the card's limit (the stack of the thread that runs a group, or the shared
 /// memory of its block); an entry past it is held by the runtime, one slice per group. A card with no
 /// limit states a target that writes no group, and every entry stays local.
-fn realise(entries: &mut [m::GroupScratch], card: &BuildNumbers, target: Target) {
+fn realise(entries: &[m::GroupScratch], card: &BuildNumbers) -> Vec<m::ScratchRealisation> {
     let Some(limit) = card.group_local_scratch_bytes else {
-        return;
+        return vec![m::ScratchRealisation::Local; entries.len()];
     };
     let mut local = 0;
-    for entry in entries {
-        let bytes = (entry.bytes + 7) / 8 * 8;
-        if local + bytes > limit {
-            *realisation(entry, target) = m::ScratchRealisation::Plane;
-        } else {
-            local += bytes;
-        }
-    }
+    entries
+        .iter()
+        .map(|entry| {
+            let bytes = (entry.bytes + 7) / 8 * 8;
+            if local + bytes > limit {
+                m::ScratchRealisation::Plane
+            } else {
+                local += bytes;
+                m::ScratchRealisation::Local
+            }
+        })
+        .collect()
+}
+
+/// Where the unit's text holds each scratch entry of its group, in the entries' order; none for a unit without a group.
+pub(super) fn realisations(parts: &Parts) -> Result<Vec<m::ScratchRealisation>, Refusal> {
+    let found = entries_among(parts.ctx, &parts.pending.member.sinks, parts.request.scalar)?;
+    Ok(realise(&found, parts.card))
 }
 
 /// The indices, in the launch's lane axes, of the axes an `axes` group spans, and the lanes of one group (`None`: an extent known
@@ -336,9 +334,9 @@ pub(super) fn record(parts: &Parts) -> Result<Option<m::Group>, Refusal> {
         other => return Err(fault(format!("a group of membership {other}"))),
     };
     let mut scratch = entries(parts.ctx, group, parts.request.scalar)?;
-    realise(&mut scratch, parts.card, parts.served);
-    for plane in &mut scratch {
-        let held = *realisation(plane, parts.served) == m::ScratchRealisation::Plane;
+    let realised = realise(&scratch, parts.card);
+    for (plane, realised) in scratch.iter_mut().zip(realised) {
+        let held = realised == m::ScratchRealisation::Plane;
         plane.slot = Some(
             parts
                 .typed
@@ -400,15 +398,14 @@ pub(super) fn planed_names(
     ctx: *mut Ctx,
     sinks: &[u32],
     scalar: Scalar,
-    (card, target): (&BuildNumbers, Target),
+    card: &BuildNumbers,
 ) -> Result<Vec<String>, Refusal> {
-    let mut found = entries_among(ctx, sinks, scalar)?;
-    realise(&mut found, card, target);
+    let found = entries_among(ctx, sinks, scalar)?;
+    let realised = realise(&found, card);
     Ok(found
         .into_iter()
-        .filter_map(|mut entry| {
-            (*realisation(&mut entry, target) == m::ScratchRealisation::Plane).then_some(entry.name)
-        })
+        .zip(realised)
+        .filter_map(|(entry, held)| (held == m::ScratchRealisation::Plane).then_some(entry.name))
         .collect())
 }
 
@@ -555,7 +552,7 @@ mod tests {
         target: Target,
     ) -> KernelRequest {
         let mut request = KernelRequest::from_json(&format!(
-            r#"{{"v": 1, "name": "{name}", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "{name}", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+            r#"{{"name": "{name}", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "{name}", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
         ))
         .unwrap();
         request.targets = vec![target];
@@ -712,7 +709,7 @@ mod tests {
     fn planed_in(dump: &str, card: &BuildNumbers) -> (Vec<String>, Vec<DeclaredSlot>) {
         let (ctx, group) = loaded(dump);
         let sinks = [group];
-        let names = planed_names(ctx, &sinks, Scalar::Float64, (card, Target::Host)).unwrap();
+        let names = planed_names(ctx, &sinks, Scalar::Float64, card).unwrap();
         let slots = plane_slots(ctx, &sinks, Scalar::Float64).unwrap();
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
@@ -781,29 +778,17 @@ mod tests {
         let held: Vec<_> = record
             .scratch
             .iter()
-            .map(|e| {
-                (
-                    e.name.as_str(),
-                    e.kind,
-                    e.host_realisation,
-                    e.device_realisation,
-                )
-            })
+            .zip(realise(&record.scratch, &card))
+            .map(|(e, realised)| (e.name.as_str(), e.kind, realised))
             .collect();
         assert_eq!(
             held,
             vec![
-                (
-                    "t",
-                    m::ScratchKind::Authored,
-                    m::ScratchRealisation::Local,
-                    m::ScratchRealisation::Local
-                ),
+                ("t", m::ScratchKind::Authored, m::ScratchRealisation::Local),
                 (
                     "hawk_work_6",
                     m::ScratchKind::Work,
-                    m::ScratchRealisation::Plane,
-                    m::ScratchRealisation::Local
+                    m::ScratchRealisation::Plane
                 )
             ]
         );
@@ -818,8 +803,7 @@ mod tests {
     fn each_local_entry_counts_against_the_limit_with_its_bytes_rounded_up_to_eight() {
         let mut found = vec![plane_t(m::WireDtype::Int32, 12), work_of("hawk_work_1", 3)];
         found[1].bytes = 12;
-        realise(&mut found, &card_with_limit(Some(28)), Target::Device);
-        let held: Vec<_> = found.iter().map(|e| e.device_realisation).collect();
+        let held = realise(&found, &card_with_limit(Some(28)));
         assert_eq!(
             held,
             vec![m::ScratchRealisation::Local, m::ScratchRealisation::Plane]

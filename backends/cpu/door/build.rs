@@ -1,5 +1,5 @@
-//! Builds the host runtime into the cpu AERIE: the sources of eagle's C door that `sources.txt` lists without a `cuda`
-//! prefix are compiled with the C++ compiler `CXX` and their objects are linked into the loadable library, which then exports
+//! Builds the host runtime into the cpu AERIE: the sources of eagle's C door that `sources.txt` lists in the groups core, host and
+//! absent (the answers of a library without a device group) are compiled with the C++ compiler `CXX` and their objects are linked into the loadable library, which then exports
 //! the door's `eg_` functions beside `aerie_v1`. The device group of the door is not built; its host-only refusals are.
 //!
 //! The inputs, each refused by name when absent: `AERIE_EAGLE_SRC` (the eagle source root, which holds `eagle/door/` and
@@ -18,6 +18,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// The reader of the door's source list is the one the device library's build uses; its device flags are not read here.
+#[allow(
+    dead_code,
+    reason = "the file also serves the device library, whose build reads what this one does not"
+)]
+#[path = "../../cuda/door/object_list.rs"]
+mod object_list;
+use object_list::Group;
 
 /// The value of the environment variable `name`, or a refusal naming the variable and what it must hold.
 fn input(name: &str, holds: &str) -> String {
@@ -41,14 +50,23 @@ fn existing(path: PathBuf, what: &str) -> PathBuf {
     path
 }
 
-/// The sources of the host group, as `sources.txt` of the door lists them: a path alone is built in every mode, a `cuda` line
-/// only with the device group.
-fn host_sources(door: &Path) -> Vec<String> {
-    let list = std::fs::read_to_string(door.join("sources.txt")).expect("the door's sources.txt");
-    list.lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-        .filter(|line| !line.starts_with("cuda "))
-        .map(str::to_string)
+/// The sources a host-only library builds, as `sources.txt` lists them: the groups core, host and absent in list order, each with the
+/// compile flags of its group.
+fn host_sources(door: &Path) -> Vec<(String, Vec<String>)> {
+    let text = std::fs::read_to_string(door.join("sources.txt")).expect("the door's sources.txt");
+    let list = object_list::parse(&text).unwrap_or_else(|why| panic!("{why}"));
+    list.sources
+        .iter()
+        .filter(|source| !matches!(source.group, Group::Device))
+        .map(|source| {
+            let flags = list.flags_of(source.group).unwrap_or_else(|| {
+                panic!(
+                    "sources.txt has no `flags` line for the group {:?}",
+                    source.group
+                )
+            });
+            (source.path.clone(), flags.to_vec())
+        })
         .collect()
 }
 
@@ -143,31 +161,15 @@ fn main() {
     println!("cargo:rerun-if-changed={}", facts.display());
     println!("cargo:rerun-if-changed={}", rows.display());
 
-    let base: Vec<String> = [
-        "-std=c++23",
-        "-O2",
-        "-fPIC",
-        "-fvisibility=hidden",
-        "-fvisibility-inlines-hidden",
-        "-ffp-contract=off",
-        "-DAETHER_CPP_MODE=1",
-        "-DEAGLE_CPU_ONLY=1",
-    ]
-    .iter()
-    .map(ToString::to_string)
-    .chain(sanitizer_flags())
-    .chain([
-        "-include".to_string(),
-        facts.display().to_string(),
-        format!("-I{}", eagle.display()),
-        format!("-I{}", aether.display()),
-    ])
-    .collect();
-    // the row tables are read by Context.cpp alone
-    let with_rows: Vec<String> = base
-        .iter()
-        .cloned()
-        .chain(["-include".to_string(), rows.display().to_string()])
+    // what every source gets besides the flags of its group: the sanitizer, the facts header and the include roots
+    let added: Vec<String> = sanitizer_flags()
+        .into_iter()
+        .chain([
+            "-include".to_string(),
+            facts.display().to_string(),
+            format!("-I{}", eagle.display()),
+            format!("-I{}", aether.display()),
+        ])
         .collect();
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let jobs = std::env::var("NUM_JOBS")
@@ -176,18 +178,25 @@ fn main() {
         .unwrap_or(2)
         .max(1);
     let sources = host_sources(&door);
+    let (cxx, door, out) = (&cxx, &door, &out);
     let mut objects = Vec::new();
     for batch in sources.chunks(jobs) {
         std::thread::scope(|scope| {
             let running: Vec<_> = batch
                 .iter()
-                .map(|source| {
-                    let flags = if source == "Context.cpp" {
-                        &with_rows
-                    } else {
-                        &base
-                    };
-                    scope.spawn(|| compile(&cxx, flags, &door, source, &out))
+                .map(|(source, group_flags)| {
+                    // the row tables are read by Context.cpp alone
+                    let rows_flags = (source == "Context.cpp")
+                        .then(|| ["-include".to_string(), rows.display().to_string()])
+                        .into_iter()
+                        .flatten();
+                    let flags: Vec<String> = group_flags
+                        .iter()
+                        .cloned()
+                        .chain(added.iter().cloned())
+                        .chain(rows_flags)
+                        .collect();
+                    scope.spawn(move || compile(cxx, &flags, door, source, out))
                 })
                 .collect();
             objects.extend(running.into_iter().map(|job| job.join().unwrap()));
@@ -208,12 +217,12 @@ fn main() {
     // The objects need the C++ runtime of the compiler that made them, which may be newer than the
     // system's: the file CXX names can be a linker script that adds an archive beside it, so its
     // folder is searched too.
-    let cxx_runtime = compiler_runtime(&cxx, "libstdc++.so");
+    let cxx_runtime = compiler_runtime(cxx, "libstdc++.so");
     let beside = cxx_runtime.parent().expect("an absolute file has a folder");
     println!("cargo:rustc-link-arg-cdylib=-L{}", beside.display());
     println!("cargo:rustc-link-arg-cdylib={}", cxx_runtime.display());
     // The compiler may call helpers of its own support archive (on aarch64, the atomics of a C++ object are such calls), and
     // the Rust link names only the shared half of that runtime: the archive of the compiler that made the objects is linked too.
-    let support = compiler_runtime(&cxx, "libgcc.a");
+    let support = compiler_runtime(cxx, "libgcc.a");
     println!("cargo:rustc-link-arg-cdylib={}", support.display());
 }

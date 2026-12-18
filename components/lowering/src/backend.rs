@@ -88,7 +88,7 @@ pub trait Backend: Default + Sync + 'static {
         vec![]
     }
     /// The options a build gets when it states none, from the documents and, where the default depends on the machine, from the
-    /// toolkit's answer for the ask `ask` made with `options`.
+    /// tools the toolkit finds (`Toolkit::found`), given the `options` the ask states.
     ///
     /// # Errors
     /// Refuses a machine or a document the default cannot be read from.
@@ -96,7 +96,6 @@ pub trait Backend: Default + Sync + 'static {
         &self,
         _cards: &CardSet,
         _toolkit: &Toolkit,
-        _ask: &Json,
         _options: &Json,
     ) -> Result<Vec<(String, Json)>, toolkit::Refusal> {
         Ok(vec![])
@@ -163,14 +162,6 @@ pub trait Backend: Default + Sync + 'static {
     }
     /// The writer that renders a unit for the served target.
     fn render(&self) -> Renderer;
-    /// The width in bytes of the index type of a unit this library compiles with the build's `defines` (`NAME=value`), from the
-    /// header it embeds; none for a library whose units have no host index type.
-    ///
-    /// # Errors
-    /// Refuses a header that states no default or a type whose width the library does not know.
-    fn index_bytes(&self, _defines: &[String]) -> Result<Option<i64>, Refusal> {
-        Ok(None)
-    }
     /// The form of the artifact the library builds for the request, as its own word (the word the request's `image_format` and the
     /// answer's `device_image_format` carry); none when the request is for no target that builds one. The base carries the word and
     /// never reads it.

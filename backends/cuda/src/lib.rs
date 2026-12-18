@@ -150,9 +150,6 @@ impl Backend for Cuda {
     ) -> Result<String, toolkit::Refusal> {
         unit_build::link(parts, set_text, name, root)
     }
-    fn index_bytes(&self, defines: &[String]) -> Result<Option<i64>, Refusal> {
-        aerie_lowering::index_width::of_trees(trees::TREES, defines).map(Some)
-    }
     fn host_compiler(&self) -> Option<&'static str> {
         Some("host_compiler")
     }
@@ -235,17 +232,6 @@ mod tests {
         if without {
             assert!(answer.contains("\"runs_here\":false"), "{answer}");
         }
-    }
-
-    /// Oracle: the widths written by hand (`std::uint32_t` is 4 bytes, `std::uint64_t` 8): the library states the index width of
-    /// its units from its own embedded header and the build's defines.
-    #[test]
-    fn the_index_width_is_stated_from_the_embedded_header_and_the_defines() {
-        use super::Cuda;
-        use aerie_lowering::backend::Backend;
-        assert_eq!(Cuda.index_bytes(&[]).unwrap(), Some(4));
-        let wide = ["AETHER_INDEX_T=std::uint64_t".to_string()];
-        assert_eq!(Cuda.index_bytes(&wide).unwrap(), Some(8));
     }
 
     /// Oracle: the runtime compiler has no system C++ headers, so its served tree holds aether's seven shims under the bare standard

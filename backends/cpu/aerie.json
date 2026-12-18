@@ -1,14 +1,11 @@
 {
   "name": "cpu",
   "version": "@VERSION@",
-  "door": @DOOR@,
-  "runtime": "eagle-door/@RUNTIME_MAJOR@",
   "targets": [
     {
       "request": "host",
-      "target": "Host",
       "about": "C++ shared library for the CPU of the machine that builds it",
-      "device": false,
+      "cut": "follows",
       "entry": "host",
       "format": "host"
     }

@@ -179,7 +179,7 @@ fn the_steps_table_of_the_unit_record_is_the_one_the_build_card_states() {
             .find(|(name, _)| name == finishing)
             .expect("the finishing unit")
             .1;
-        steps_record(&text, "host_steps").expect("the host steps record")
+        steps_record(&text, "t0_steps").expect("the steps record of the first target")
     };
     let kept = record(&[]);
     assert!(

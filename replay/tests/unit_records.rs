@@ -8,6 +8,7 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
+mod merge_input;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
 use aerie_lowering::lower::unit_meta::{
@@ -167,7 +168,7 @@ fn lowered_for_both(call: &typed::Call) -> (KernelAnswer, KernelAnswer, KernelAn
     let mut beside = typed::request_for(call, Target::Host, &[], false);
     beside.peer = Some((Target::Device, device.peer.clone().expect("a record")));
     let host = typed::run(call, &beside).unwrap_or_else(|why| panic!("host: {why}"));
-    let answers = format!("[{},{}]", device.to_json(), host.to_json());
+    let answers = merge_input::input(&["cuda", "host"], &[&device.to_json(), &host.to_json()]);
     let merged = aerie_lowering::lower::merge(&answers)
         .unwrap_or_else(|why| panic!("merge: {}", why.reason));
     let merged = KernelAnswer::from_json(&merged).expect("the merged answer reads");
@@ -185,13 +186,8 @@ fn an_automatic_group_built_for_both_targets_merges_to_one_meta_that_each_answer
     let (device, host, merged) = lowered_for_both(&call);
     assert_eq!(names(&merged), names(&host));
     for unit in &merged.units {
-        let targets: Vec<Target> = unit.texts.iter().map(|t| t.target).collect();
-        assert_eq!(
-            targets,
-            [Target::Host, Target::Device],
-            "{}",
-            unit.meta.name
-        );
+        let targets: Vec<&str> = unit.texts.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(targets, ["cuda", "host"], "{}", unit.meta.name);
     }
     let group = dispatch(unit(&merged, "mix_auto"));
     assert_eq!(group.strategy, DispatchStrategy::Auto);
@@ -222,15 +218,11 @@ fn each_branch_unit_of_a_segmented_kernel_lists_itself_alone_as_its_stage_with_s
 fn a_device_unit_states_the_two_entry_names_its_text_holds_and_a_host_unit_states_none() {
     // the reference is the unit's own text: the symbols of its persistent and range entries
     let device = answer("walker_device");
-    let finish = unit(&device, "walker").finish.as_ref().unwrap();
-    assert_eq!(
-        finish.device_persist_function.as_deref(),
-        Some("walker_persist")
-    );
-    assert_eq!(
-        finish.device_range_function.as_deref(),
-        Some("walker_range")
-    );
+    let record = unit(&device, "walker")
+        .record("cuda")
+        .expect("a device record");
+    assert_eq!(record.text("persist_function"), Some("walker_persist"));
+    assert_eq!(record.text("range_function"), Some("walker_range"));
     let text = &device.units[0]
         .texts
         .iter()
@@ -239,9 +231,10 @@ fn a_device_unit_states_the_two_entry_names_its_text_holds_and_a_host_unit_state
         .text;
     assert!(text.contains("void walker_persist(") && text.contains("void walker_range("));
     let host = answer("walker_host");
-    let finish = unit(&host, "walker").finish.as_ref().unwrap();
-    assert_eq!(finish.device_persist_function, None);
-    assert_eq!(finish.device_range_function, None);
+    let record = unit(&host, "walker").record("host").expect("a host record");
+    assert_eq!(record.text("persist_function"), None);
+    assert_eq!(record.text("range_function"), None);
+    assert!(unit(&host, "walker").record("cuda").is_none());
 }
 
 #[test]
@@ -249,7 +242,9 @@ fn a_device_entry_is_exported_under_its_unit_name_and_a_suffix_so_no_unit_name_i
     // the reference is the host text's own form (`<name>_host`): a unit named `double` exports `double_device`, which is no keyword
     let answer = answer("double_device");
     assert_eq!(
-        unit(&answer, "double").device_function.as_deref(),
+        unit(&answer, "double")
+            .record("cuda")
+            .and_then(|record| record.entry.as_deref()),
         Some("double_device")
     );
     let text = &answer.units[0]
@@ -498,12 +493,7 @@ fn the_reverse_of_a_kernel_cut_at_a_whole_run_sum_is_stated_against_the_unit_tha
         .iter()
         .all(|l| reverse.body.slots[l.slot].role != SlotRole::Nsamples));
     for unit in merged.units.iter().filter(|u| !u.texts.is_empty()) {
-        let targets: Vec<Target> = unit.texts.iter().map(|t| t.target).collect();
-        assert_eq!(
-            targets,
-            [Target::Host, Target::Device],
-            "{}",
-            unit.meta.name
-        );
+        let targets: Vec<&str> = unit.texts.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(targets, ["cuda", "host"], "{}", unit.meta.name);
     }
 }

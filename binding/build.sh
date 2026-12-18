@@ -103,7 +103,7 @@ else
 fi
 # a backend folder whose library has the wrong door number, for the entry's refusal test
 mkdir -p "$here/build/abi1"
-printf '{"name": "abi1", "version": "0.0.0", "door": 1, "targets": []}\n' > "$here/build/abi1/aerie.json"
+printf '{"name": "abi1", "version": "0.0.0", "targets": []}\n' > "$here/build/abi1/aerie.json"
 clang $shared -fPIC -std=c11 -I"$repo/contract" -I"$inc" -o "$here/build/abi1/libaerie_abi1.$ext" "$here/fixture/abi1.c"
 # the unit libraries of the door's own fixtures (units; a recorded loop and its reverse; a recorded graph and its reverse; matrix-product units), for the binding's tests of the door calls
 clang $shared -fPIC -std=c11 -I"$eagle" -o "$here/build/libfixture_unit.$ext" "$eagle/eagle/door/test/fixture_unit.c"

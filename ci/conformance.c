@@ -1,6 +1,6 @@
 /* The door checks every backend library must pass on any machine, driven through the loader the way
-   hawk reaches a backend. Usage: conformance <backend folder> <runtime: 1 when the manifest states
-   one> <device: 1 when its target is a device> <folder of the door-number-1 fixture> <folder of the
+   hawk reaches a backend. Usage: conformance <backend folder> <runtime: 1 when the library carries
+   the runtime door> <device: 1 when its target is a device> <folder of the door-number-1 fixture> <folder of the
    replies fixture> <folder for built units> Prints one line per check: `PASS <check>`, `FAIL
    <check>: <why>` or `NOT RUN <check>: <why>`; ci/conformance.sh counts them. A check that needs
    the backend's own machine (a device, a toolchain) is NOT RUN where the machine lacks it, never a
@@ -646,7 +646,7 @@ static void check_machine(ob_backend* lib, const char* own)
     pass("the machine of its own target is stated with a tools_absent member");
 }
 
-/* A library whose manifest states a runtime door says what it is through eg_library_info. */
+/* A library that carries a runtime door says what it is through eg_library_info. */
 static void check_runtime(ob_backend* lib, const char* name, int device)
 {
     static const reading none = { .text = "the runtime door answered otherwise" };

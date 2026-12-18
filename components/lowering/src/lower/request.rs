@@ -1,12 +1,16 @@
 //! The request of the lowering and its answer: one request per kernel, answered with the units the kernel lowers to. Both are
 //! closed-schema JSON on the rules of the writers' contract: every key is stated, a key the reader does not know is refused by
-//! name, a required key that is missing is refused by name, and the version is checked first. Nothing here knows how a caller
+//! name, a required key that is missing is refused by name. Nothing here knows how a caller
 //! records its kernels.
 use super::derived::DerivedKernel;
-use super::unit_meta::{
-    Contraction, DispatchCosts, LibraryMeta, PeerRecord, StepsPair, UnitMeta, Wire,
+use super::request_members::{
+    build_read, derivative_read, lanes_read, plane_facts_agree, reads_first_read, run_stores_read,
+    slots_stated_once,
 };
+pub use super::request_members::{BuildAsk, DerivativeTag, FusedLane, PlaneFacts, PlaneGroup};
+use super::unit_meta::{Contraction, DispatchCosts, PeerRecord, StepsPair, UnitMeta, Wire};
 use crate::facts;
+use aerie_record::description::Description;
 use aether_writers::contract::types::{
     Access, Dtype, FoldForm, Guard, MapBits, Role, Scalar, SinkPolicy, Target, ThreadBox,
 };
@@ -16,9 +20,6 @@ use aether_writers::unit::sums::RowPlane;
 use aether_writers::unit::{CompanionFact, Facts, StepFacts};
 use raptor_wings::blocks::LinalgForm;
 use std::fmt::Debug;
-
-/// The version of the request and answer schema, written as `"v"` and checked first.
-pub const REQUEST_VERSION: u32 = 1;
 
 /// A slot the caller declares for a kernel's walk: the role and name the slot is keyed on and its type.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +48,8 @@ pub struct DeclaredSlot {
     /// The plane whose extents this slot takes, when the run makes the slot itself: a scratch plane the kernel writes and
     /// reads in its own launches and no caller binds.
     pub like: Option<String>,
+    /// What the slot's plane states for a binder only (sorted, notes, group, refine role).
+    pub facts: PlaneFacts,
 }
 
 /// One kernel body: the nodes it writes and how its walk is taken over them.
@@ -169,6 +172,53 @@ pub enum Steps {
     },
 }
 
+/// How a derived plane relates to the plane it is derived from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RelationKind {
+    /// The accumulated gradient of the plane.
+    Gradient,
+    /// The tangent of the plane.
+    Tangent,
+    /// The cotangent arriving at the plane.
+    Cotangent,
+    /// The plane's value at the next step.
+    Next,
+    /// A plane shaped like the plane it is derived from and read as its adjoint.
+    AdjointLike,
+}
+
+/// Every kind of relation, with the word a request states it by.
+pub const RELATION_KINDS: [(RelationKind, &str); 5] = [
+    (RelationKind::Gradient, "gradient"),
+    (RelationKind::Tangent, "tangent"),
+    (RelationKind::Cotangent, "cotangent"),
+    (RelationKind::Next, "next"),
+    (RelationKind::AdjointLike, "adjoint_like"),
+];
+
+impl RelationKind {
+    /// The word a request states the kind by.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        RELATION_KINDS
+            .iter()
+            .find(|(kind, _)| *kind == self)
+            .map_or("", |(_, word)| word)
+    }
+}
+
+/// One derived plane and the plane it is derived from: the request states every such pair, and the lowering decides nothing from
+/// a plane's name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Relation {
+    /// The derived plane.
+    pub plane: String,
+    /// The plane it is derived from.
+    pub of: String,
+    /// How it is derived.
+    pub kind: RelationKind,
+}
+
 /// One request: a kernel and what the lowering needs to know about it beyond the IR.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KernelRequest {
@@ -211,6 +261,9 @@ pub struct KernelRequest {
     pub cards: Vec<(String, String)>,
     /// The answer of the facts entry for each target of the request, passed back as it was given.
     pub facts: Vec<(Target, String)>,
+    /// The machine answer of the library's own target, as its machine entry answered it (text), handed on unread into the build
+    /// asks; a request lowered from recorded facts alone states none, and its answer then makes no build.
+    pub machine: Option<String>,
     /// Whether the first kernel's host texts carry the self-check exports block. A set of kernels built into one host library asks
     /// every kernel with false and takes the block once from the set text; a text that is compiled alone asks with true. A device
     /// text always keeps its block (each device unit's image is a module of its own, and its layout self-check reads the block).
@@ -224,6 +277,18 @@ pub struct KernelRequest {
     pub peer: Option<(Target, PeerRecord)>,
     /// Kernel names the runtime reserves for its own units; a kernel or a derived kernel named after one is refused.
     pub reserved_names: Vec<String>,
+    /// Every derived plane of the kernel and the plane it is derived from.
+    pub relations: Vec<Relation>,
+    /// What the kernel is to its primal, when it is a derivative.
+    pub derivative: Option<DerivativeTag>,
+    /// The planes the kernel reads before it writes them, sorted.
+    pub reads_first: Vec<String>,
+    /// The planes the kernel stores once for the whole run (a parameter's gradient): no sample owns them; sorted.
+    pub run_stores: Vec<String>,
+    /// The lanes of a fused entry.
+    pub lanes: Vec<FusedLane>,
+    /// What the build asks copy from the request.
+    pub build: BuildAsk,
 }
 
 /// The text a unit has for one target, with the facts the caller reads back.
@@ -231,6 +296,8 @@ pub struct KernelRequest {
 pub struct TargetText {
     /// The target the text is for.
     pub target: Target,
+    /// The id of the target, as the library that serves it states it; the key of the unit's record for the target.
+    pub key: String,
     /// The whole translation-unit text.
     pub text: String,
     /// The body inside the text.
@@ -260,6 +327,15 @@ fn peer_read(json: &Json) -> Result<(Target, PeerRecord), Refusal> {
 }
 
 impl KernelRequest {
+    /// The plane `plane` is the `kind` of, when the request states a relation of that kind for it.
+    #[must_use]
+    pub fn derived_from(&self, plane: &str, kind: RelationKind) -> Option<&str> {
+        self.relations
+            .iter()
+            .find(|r| r.plane == plane && r.kind == kind)
+            .map(|r| r.of.as_str())
+    }
+
     /// Whether the build this request belongs to has no target but `target`.
     pub fn alone_on(&self, target: Target) -> bool {
         self.targets == [target] && self.companions.is_empty() && self.peer.is_none()
@@ -411,16 +487,17 @@ pub struct UnitAnswer {
     pub defines: Vec<(String, String)>,
     /// The dense contraction the unit is, with the route the card chose; none for a unit that is not one.
     pub contraction: Option<Contraction>,
+    /// What a binder reads of the unit before a build, as the JSON text of its description; filled when the lowering answers, and
+    /// the merge states which backend loads it.
+    pub description: Option<String>,
 }
 
-/// The answer: the units the kernel lowers to, in order, the library record, and the C source of the meta of all the units (the
+/// The answer: the units the kernel lowers to, in order, and the C source of the meta of all the units (the
 /// constant data the front end compiles next to the kernel texts).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KernelAnswer {
     /// The units.
     pub units: Vec<UnitAnswer>,
-    /// The library record above the units.
-    pub library: LibraryMeta,
     /// The C source of the meta.
     pub meta_source: String,
     /// Bytes of per-lane storage the kernel's body declares for its library results (a chain or a fused body: all its members
@@ -435,9 +512,24 @@ pub struct KernelAnswer {
     pub dispatch_costs: Option<DispatchCosts>,
     /// What a library that lowers the same build beside this one must match.
     pub peer: Option<PeerRecord>,
-    /// The width in bytes of the index type the units are compiled with (the library's embedded default; a build's own defines
-    /// can change it, and its build answer states the result); none for a target without a host index type.
-    pub index_bytes: Option<i64>,
+    /// What the build asks copy from the request, handed on to the merge.
+    pub build: BuildAsk,
+    /// The machine answer the library lowered under, handed on to the merge; none in a merged answer.
+    pub machine: Option<String>,
+    /// The builds of the merged answer, in link order: per unit with texts, per step, the order of the plan. Empty in the answer of
+    /// one library.
+    pub builds: Vec<BuildCall>,
+}
+
+/// One build of the merged answer: the backend that builds, the unit and the ask it is handed, unread by the caller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildCall {
+    /// The backend that builds.
+    pub aerie: String,
+    /// The unit's name.
+    pub unit: String,
+    /// The input of the backend's build entry.
+    pub ask: Json,
 }
 
 /// The input of the set text: the unit records of one or several answers, and the five layout sizes the exports block states.
@@ -453,15 +545,11 @@ pub struct UnitSet {
 }
 
 impl UnitSet {
-    /// The input a JSON text describes: `{"v": 1, "units": [<meta>, ...], "answers": [<count>, ...],
+    /// The input a JSON text describes: `{"units": [<meta>, ...], "answers": [<count>, ...],
     /// "exports": [5 sizes]}`, with `answers` (the counts sum to the units; absent: one answer) and `exports` optional.
     pub fn from_json(source: &str) -> Result<UnitSet, Refusal> {
         let parsed = Contract::parse(source)?;
         let mut keys = Keys::of(&parsed.0, "unit set")?;
-        let version = int_of(keys.req("v")?, "v")?;
-        if version != i64::from(REQUEST_VERSION) {
-            return Err(unknown(format!("request version {version}")));
-        }
         let units = list_of(keys.req("units")?, "units", |j| {
             UnitMeta::get(Some(j), "units")
         })?;
@@ -641,6 +729,77 @@ pub(super) fn member_of<T: Debug + Copy>(all: &[T], json: &Json, key: &str) -> R
         key,
     )
 }
+/// The names the runtime reserves for its own units: the ones the machine answer states (`stated.reserved_names`), which the
+/// request need not repeat; a request that states them anyway must state the same names, and one that disagrees is refused naming
+/// the first name it differs by. A request with no machine answer, or a machine that states none, keeps the request's own.
+fn reserved_names(
+    machine: Option<&str>,
+    stated: Option<Vec<String>>,
+) -> Result<Vec<String>, Refusal> {
+    let Some(machine) = machine else {
+        return Ok(stated.unwrap_or_default());
+    };
+    let answer = Contract::parse(machine)
+        .map_err(|why| {
+            bad(format!(
+                "request key machine: not a JSON answer ({})",
+                why.reason
+            ))
+        })?
+        .0;
+    let Some(list) = answer.get("stated").and_then(|s| s.get("reserved_names")) else {
+        return Ok(stated.unwrap_or_default());
+    };
+    let reserved = list_of(list, "machine reserved_names", |n| {
+        text_of(n, "reserved_names")
+    })?;
+    let Some(stated) = stated else {
+        return Ok(reserved);
+    };
+    let differs = stated
+        .iter()
+        .find(|name| !reserved.contains(name))
+        .or_else(|| reserved.iter().find(|name| !stated.contains(name)));
+    match differs {
+        Some(name) => Err(bad(format!(
+            "request key reserved_names: {name:?} is not as the machine answer states the reserved names; leave the member out"
+        ))),
+        None => Ok(stated),
+    }
+}
+
+/// The relations of a request: each names a derived plane, the plane it is derived from and the kind, and a plane is derived once.
+fn relations_read(json: &Json) -> Result<Vec<Relation>, Refusal> {
+    let rows = list_of(json, "relations", |row| {
+        let mut keys = Keys::of(row, "relations")?;
+        let plane = text_of(keys.req("plane")?, "plane")?;
+        let of = text_of(keys.req("of")?, "of")?;
+        let word = text_of(keys.req("kind")?, "kind")?;
+        keys.done()?;
+        let kind = RELATION_KINDS
+            .iter()
+            .find(|(_, known)| *known == word)
+            .map(|(kind, _)| *kind)
+            .ok_or_else(|| unknown(format!("member {word} of relations kind")))?;
+        if plane == of {
+            return Err(wrong(
+                "relations",
+                &format!("the plane {plane:?} is derived from itself"),
+            ));
+        }
+        Ok(Relation { plane, of, kind })
+    })?;
+    for (at, row) in rows.iter().enumerate() {
+        if rows[..at].iter().any(|other| other.plane == row.plane) {
+            return Err(wrong(
+                "relations",
+                &format!("the plane {:?} is derived twice", row.plane),
+            ));
+        }
+    }
+    Ok(rows)
+}
+
 /// The facts answers of a request, one per target named.
 fn facts_read(json: &Json) -> Result<Vec<(Target, String)>, Refusal> {
     let Json::Obj(items) = json else {
@@ -713,6 +872,7 @@ impl DeclaredSlot {
             like: None,
             winner_of: None,
             companion_of: None,
+            facts: PlaneFacts::default(),
         }
     }
 
@@ -748,7 +908,22 @@ impl DeclaredSlot {
                 .map(|c| text_of(c, "companion_of"))
                 .transpose()?,
             like: keys.opt("like").map(|c| text_of(c, "like")).transpose()?,
+            facts: PlaneFacts::default(),
         };
+        let name = slot.name.clone();
+        let facts = PlaneFacts::read(
+            &name,
+            keys.opt("sorted"),
+            keys.opt("notes"),
+            keys.opt("group"),
+            keys.opt("refine"),
+        )?;
+        if facts.sorted && slot.tag.as_deref() != Some("index") {
+            return Err(bad(format!(
+                "slot {name:?} sorted: only an index input (tag \"index\") is declared sorted"
+            )));
+        }
+        let slot = DeclaredSlot { facts, ..slot };
         keys.done()?;
         if let Some(unlabelled) = slot.axes.iter().position(|a| a.label.is_none()) {
             return Err(bad(format!(
@@ -767,7 +942,7 @@ impl DeclaredSlot {
             ("shape".into(), ints(&self.shape)),
         ];
         if let Some(tag) = &self.tag {
-            o.push(("tag".into(), Json::Str(tag.clone())))
+            o.push(("tag".into(), Json::Str(tag.clone())));
         }
         if !self.axes.is_empty() {
             o.push((
@@ -776,20 +951,21 @@ impl DeclaredSlot {
             ))
         }
         if self.zeroed {
-            o.push(("zeroed".into(), Json::Bool(true)))
+            o.push(("zeroed".into(), Json::Bool(true)));
         }
         if let Some(counts) = &self.counts {
-            o.push(("counts".into(), Json::Str(counts.clone())))
+            o.push(("counts".into(), Json::Str(counts.clone())));
         }
         if let Some(ranked) = &self.winner_of {
-            o.push(("winner_of".into(), Json::Str(ranked.clone())))
+            o.push(("winner_of".into(), Json::Str(ranked.clone())));
         }
         if let Some(corrected) = &self.companion_of {
-            o.push(("companion_of".into(), Json::Str(corrected.clone())))
+            o.push(("companion_of".into(), Json::Str(corrected.clone())));
         }
         if let Some(like) = &self.like {
             o.push(("like".into(), Json::Str(like.clone())))
         }
+        self.facts.write(&mut o);
         Json::Obj(o)
     }
 }
@@ -879,6 +1055,7 @@ impl Member {
             exempt: list_of(keys.req("exempt")?, "exempt", |s| text_of(s, "exempt"))?,
         };
         keys.done()?;
+        slots_stated_once(&member.declared)?;
         Ok(member)
     }
     /// Writes the member.
@@ -960,7 +1137,20 @@ pub(super) fn read_part(keys: &mut Keys, into: &mut KernelRequest) -> Result<(),
             .map(|(plane, axes, _)| (plane, axes))
             .collect();
     }
-    Ok(())
+    plane_facts_agree(&declared_slots(into))
+}
+
+/// Every slot the bodies of `request` and its single step declare.
+pub(super) fn declared_slots(request: &KernelRequest) -> Vec<&DeclaredSlot> {
+    let members = match &request.body {
+        Body::Plain(member) => std::slice::from_ref(member),
+        Body::Chain(members) | Body::Fused(members) => members.as_slice(),
+    };
+    members
+        .iter()
+        .chain(request.one_step.iter())
+        .flat_map(|m| m.declared.iter())
+        .collect()
 }
 
 /// Reads the derived kernels of a request over the kernel `base`: each states its own per-kernel members, and what it leaves out is
@@ -1139,7 +1329,7 @@ fn in_range(key: &str, value: i64, low: i64, high: i64) -> Result<i64, Refusal> 
 }
 
 impl Settings {
-    /// Reads the settings; every key but the version is optional and has its default.
+    /// Reads the settings; every key is optional and has its default.
     pub(super) fn read(json: &Json) -> Result<Settings, Refusal> {
         let mut keys = Keys::of(json, "settings")?;
         let pair = |j: &Json| match j.arr() {
@@ -1255,15 +1445,11 @@ impl Settings {
 }
 
 impl KernelRequest {
-    /// The request a JSON text describes: the version is checked first; a key, a member or a version this build does not know is
+    /// The request a JSON text describes: a key or a member this build does not know is
     /// refused by name.
     pub fn from_json(source: &str) -> Result<KernelRequest, Refusal> {
         let parsed = Contract::parse(source)?;
         let mut keys = Keys::of(&parsed.0, "request")?;
-        let version = int_of(keys.req("v")?, "v")?;
-        if version != i64::from(REQUEST_VERSION) {
-            return Err(unknown(format!("request version {version}")));
-        }
         let mut request = KernelRequest {
             name: kernel_name(keys.req("name")?)?,
             scalar: member_of(&SCALARS, keys.req("scalar")?, "scalar")?,
@@ -1300,6 +1486,10 @@ impl KernelRequest {
                 .transpose()?
                 .unwrap_or_default(),
             facts: facts_read(keys.req("facts")?)?,
+            machine: keys
+                .opt("machine")
+                .map(|m| text_of(m, "machine"))
+                .transpose()?,
             exports_block: match keys.opt("exports_block") {
                 Some(flag) => flag_of(flag, "exports_block")?,
                 None => true,
@@ -1312,11 +1502,38 @@ impl KernelRequest {
                 None => vec![],
             },
             peer: keys.opt("peer").map(peer_read).transpose()?,
-            reserved_names: match keys.opt("reserved_names") {
-                Some(list) => list_of(list, "reserved_names", |n| text_of(n, "reserved_names"))?,
+            reserved_names: vec![],
+            relations: match keys.opt("relations") {
+                Some(list) => relations_read(list)?,
                 None => vec![],
             },
+            derivative: keys.opt("derivative").map(derivative_read).transpose()?,
+            reads_first: keys
+                .opt("reads_first")
+                .map(reads_first_read)
+                .transpose()?
+                .unwrap_or_default(),
+            run_stores: keys
+                .opt("run_stores")
+                .map(run_stores_read)
+                .transpose()?
+                .unwrap_or_default(),
+            lanes: keys
+                .opt("lanes")
+                .map(lanes_read)
+                .transpose()?
+                .unwrap_or_default(),
+            build: keys
+                .opt("build")
+                .map(build_read)
+                .transpose()?
+                .unwrap_or_default(),
         };
+        let stated = keys
+            .opt("reserved_names")
+            .map(|list| list_of(list, "reserved_names", |n| text_of(n, "reserved_names")))
+            .transpose()?;
+        request.reserved_names = reserved_names(request.machine.as_deref(), stated)?;
         read_part(&mut keys, &mut request)?;
         if let Some(list) = keys.opt("derived") {
             request.derived = derived_read(list, &request)?;
@@ -1384,10 +1601,9 @@ impl KernelRequest {
         o
     }
 
-    /// The request as JSON text, led by the version.
+    /// The request as JSON text.
     pub fn to_json(&self) -> String {
         let mut o: Vec<(String, Json)> = vec![
-            ("v".into(), Json::Num(REQUEST_VERSION.to_string())),
             ("name".into(), Json::Str(self.name.clone())),
             ("scalar".into(), name_of(&self.scalar)),
             (
@@ -1421,6 +1637,9 @@ impl KernelRequest {
             .map(|(target, answer)| (format!("{target:?}"), Json::Str(answer.clone())))
             .collect();
         o.push(("facts".into(), Json::Obj(answers)));
+        if let Some(machine) = &self.machine {
+            o.push(("machine".into(), Json::Str(machine.clone())))
+        }
         if !self.exports_block {
             o.push(("exports_block".into(), Json::Bool(false)))
         }
@@ -1437,16 +1656,45 @@ impl KernelRequest {
         if !self.reserved_names.is_empty() {
             o.push(("reserved_names".into(), texts(&self.reserved_names)))
         }
+        if !self.relations.is_empty() {
+            let rows = self.relations.iter().map(|r| {
+                Json::Obj(vec![
+                    ("plane".into(), Json::Str(r.plane.clone())),
+                    ("of".into(), Json::Str(r.of.clone())),
+                    ("kind".into(), Json::Str(r.kind.word().into())),
+                ])
+            });
+            o.push(("relations".into(), Json::Arr(rows.collect())))
+        }
+        if let Some(tag) = &self.derivative {
+            o.push(("derivative".into(), tag.write()))
+        }
+        if !self.reads_first.is_empty() {
+            o.push(("reads_first".into(), texts(&self.reads_first)))
+        }
+        if !self.run_stores.is_empty() {
+            o.push(("run_stores".into(), texts(&self.run_stores)))
+        }
+        if !self.lanes.is_empty() {
+            o.push((
+                "lanes".into(),
+                Json::Arr(self.lanes.iter().map(FusedLane::write).collect()),
+            ))
+        }
+        if let Some(build) = self.build.write() {
+            o.push(("build".into(), build))
+        }
         Json::Obj(o).to_text()
     }
 }
 
 impl KernelAnswer {
-    /// The answer as JSON text, led by the version.
+    /// The answer as JSON text.
     pub fn to_json(&self) -> String {
         let text = |t: &TargetText| {
             let mut o: Vec<(String, Json)> = vec![
                 ("target".into(), name_of(&t.target)),
+                ("key".into(), Json::Str(t.key.clone())),
                 ("text".into(), Json::Str(t.text.clone())),
                 ("body".into(), Json::Str(t.body.clone())),
                 ("entry".into(), Json::Str(t.entry.clone())),
@@ -1489,15 +1737,18 @@ impl KernelAnswer {
             if let Some(found) = &u.contraction {
                 o.push(("contraction".into(), found.put()));
             }
+            if let Some(description) = &u.description {
+                if let Ok(written) = Contract::parse(description) {
+                    o.push(("description".into(), written.0));
+                }
+            }
             Json::Obj(o)
         };
-        Json::Obj(vec![
-            ("v".into(), Json::Num(REQUEST_VERSION.to_string())),
+        let mut members = vec![
             (
                 "units".into(),
                 Json::Arr(self.units.iter().map(unit).collect()),
             ),
-            ("library".into(), self.library.put()),
             ("meta_source".into(), Json::Str(self.meta_source.clone())),
             (
                 "working_set_bytes".into(),
@@ -1510,19 +1761,30 @@ impl KernelAnswer {
             ("steps_reverse".into(), self.steps_reverse.put()),
             ("dispatch_costs".into(), self.dispatch_costs.put()),
             ("peer".into(), self.peer.put()),
-            ("index_bytes".into(), self.index_bytes.put()),
-        ])
-        .to_text()
+        ];
+        if let Some(build) = self.build.write() {
+            members.push(("build".into(), build));
+        }
+        if let Some(machine) = &self.machine {
+            members.push(("machine".into(), Json::Str(machine.clone())));
+        }
+        if !self.builds.is_empty() {
+            let calls = self.builds.iter().map(|call| {
+                Json::Obj(vec![
+                    ("aerie".into(), Json::Str(call.aerie.clone())),
+                    ("unit".into(), Json::Str(call.unit.clone())),
+                    ("ask".into(), call.ask.clone()),
+                ])
+            });
+            members.push(("builds".into(), Json::Arr(calls.collect())));
+        }
+        Json::Obj(members).to_text()
     }
 
     /// The answer a JSON text describes (what a caller reads back).
     pub fn from_json(source: &str) -> Result<KernelAnswer, Refusal> {
         let parsed = Contract::parse(source)?;
         let mut keys = Keys::of(&parsed.0, "answer")?;
-        let version = int_of(keys.req("v")?, "v")?;
-        if version != i64::from(REQUEST_VERSION) {
-            return Err(unknown(format!("request version {version}")));
-        }
         let read_text = |j: &Json| -> Result<TargetText, Refusal> {
             let mut k = Keys::of(j, "text")?;
             let thread_box = match k.opt("box") {
@@ -1541,6 +1803,7 @@ impl KernelAnswer {
             let symbol = text_of(k.req("symbol")?, "symbol")?;
             let text = TargetText {
                 target: target_member(k.req("target")?, "target")?,
+                key: text_of(k.req("key")?, "key")?,
                 text: text_of(k.req("text")?, "text")?,
                 body: text_of(k.req("body")?, "body")?,
                 entry: text_of(k.req("entry")?, "entry")?,
@@ -1568,12 +1831,20 @@ impl KernelAnswer {
                 meta: UnitMeta::get(k.opt("meta"), "meta")?,
                 defines,
                 contraction: Option::<Contraction>::get(k.opt("contraction"), "contraction")?,
+                description: k
+                    .opt("description")
+                    .map(|written| {
+                        let text = written.to_text();
+                        Description::from_json(&text)
+                            .map(|_| text)
+                            .map_err(|why| wrong("description", &why.message))
+                    })
+                    .transpose()?,
             };
             k.done()?;
             Ok(unit)
         };
         let units = list_of(keys.req("units")?, "units", read_unit)?;
-        let library = LibraryMeta::get(keys.opt("library"), "library")?;
         let meta_source = text_of(keys.req("meta_source")?, "meta_source")?;
         let working_set_bytes = int_of(keys.req("working_set_bytes")?, "working_set_bytes")?;
         let wide_class = keys
@@ -1584,18 +1855,40 @@ impl KernelAnswer {
         let dispatch_costs =
             Option::<DispatchCosts>::get(keys.opt("dispatch_costs"), "dispatch_costs")?;
         let peer = Option::<PeerRecord>::get(keys.opt("peer"), "peer")?;
-        let index_bytes = Option::<i64>::get(keys.opt("index_bytes"), "index_bytes")?;
+        let build = keys
+            .opt("build")
+            .map(build_read)
+            .transpose()?
+            .unwrap_or_default();
+        let machine = keys
+            .opt("machine")
+            .map(|m| text_of(m, "machine"))
+            .transpose()?;
+        let builds = match keys.opt("builds") {
+            Some(list) => list_of(list, "builds", |call| {
+                let mut k = Keys::of(call, "build call")?;
+                let found = BuildCall {
+                    aerie: text_of(k.req("aerie")?, "aerie")?,
+                    unit: text_of(k.req("unit")?, "unit")?,
+                    ask: k.req("ask")?.clone(),
+                };
+                k.done()?;
+                Ok(found)
+            })?,
+            None => vec![],
+        };
         keys.done()?;
         Ok(KernelAnswer {
             units,
-            library,
             meta_source,
             working_set_bytes,
             wide_class,
             steps_reverse,
             dispatch_costs,
             peer,
-            index_bytes,
+            build,
+            machine,
+            builds,
         })
     }
 }
@@ -1630,6 +1923,7 @@ mod tests {
                     zeroed: false,
                     counts: None,
                     like: None,
+                    facts: PlaneFacts::default(),
                     winner_of: None,
                     companion_of: None,
                     axes: vec![
@@ -1659,10 +1953,17 @@ mod tests {
             table_payloads: vec![],
             cards: vec![],
             facts: vec![(Target::Host, "{}".into())],
+            machine: None,
             exports_block: true,
             companions: vec![],
             peer: None,
             reserved_names: vec![],
+            relations: vec![],
+            derivative: None,
+            reads_first: vec![],
+            run_stores: vec![],
+            lanes: vec![],
+            build: BuildAsk::default(),
         }
     }
 
@@ -1932,7 +2233,7 @@ mod tests {
     fn a_scalar_the_library_does_not_know_is_refused_by_name() {
         let text = |scalar: &str| {
             format!(
-                r#"{{"v": 1, "name": "k", "scalar": "{scalar}", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+                r#"{{"name": "k", "scalar": "{scalar}", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
             )
         };
         for known in ["Float64", "Float32", "Banded"] {
@@ -1948,7 +2249,6 @@ mod tests {
         for wide_class in [Some("sm61".to_string()), None] {
             let answer = KernelAnswer {
                 units: vec![],
-                library: super::super::unit_meta::LibraryMeta::current(),
                 meta_source: String::new(),
                 working_set_bytes: 0,
                 wide_class,
@@ -1957,11 +2257,17 @@ mod tests {
                     launch_us: Some(2.7),
                     ..Default::default()
                 }),
-                index_bytes: None,
                 peer: Some(PeerRecord {
                     units: vec!["k".into()],
                     ..Default::default()
                 }),
+                build: BuildAsk::default(),
+                machine: Some("{}".into()),
+                builds: vec![BuildCall {
+                    aerie: "lib".into(),
+                    unit: "k".into(),
+                    ask: Json::Obj(vec![]),
+                }],
             };
             assert_eq!(KernelAnswer::from_json(&answer.to_json()).unwrap(), answer);
         }
@@ -1996,15 +2302,17 @@ mod tests {
                     meta: UnitMeta::default(),
                     defines: vec![],
                     contraction: Some(contraction(route)),
+                    description: None,
                 }],
-                library: super::super::unit_meta::LibraryMeta::current(),
                 meta_source: String::new(),
                 working_set_bytes: 0,
                 wide_class: None,
                 steps_reverse: Default::default(),
                 dispatch_costs: None,
                 peer: None,
-                index_bytes: Some(4),
+                build: BuildAsk::default(),
+                machine: None,
+                builds: vec![],
             };
             assert_eq!(KernelAnswer::from_json(&answer.to_json()).unwrap(), answer);
         }
@@ -2069,6 +2377,96 @@ mod tests {
     }
 
     #[test]
+    fn the_reserved_names_are_the_machine_answers_and_a_request_that_disagrees_is_refused_by_name()
+    {
+        let mut set = request();
+        set.machine = Some(r#"{"stated":{"reserved_names":["eg_run","eg_step"]}}"#.into());
+        let read = KernelRequest::from_json(&set.to_json()).unwrap();
+        assert_eq!(read.reserved_names, ["eg_run", "eg_step"]);
+        set.reserved_names = vec!["eg_run".into(), "eg_step".into()];
+        assert_eq!(KernelRequest::from_json(&set.to_json()), Ok(set.clone()));
+        set.reserved_names = vec!["eg_run".into(), "mine".into()];
+        let why = KernelRequest::from_json(&set.to_json()).unwrap_err().reason;
+        assert!(
+            why.contains("reserved_names") && why.contains("mine"),
+            "{why}"
+        );
+        // a machine that states none leaves the request's own
+        set.machine = Some(r#"{"stated":{}}"#.into());
+        assert_eq!(KernelRequest::from_json(&set.to_json()), Ok(set.clone()));
+        set.machine = Some("not json".into());
+        let why = KernelRequest::from_json(&set.to_json()).unwrap_err().reason;
+        assert!(why.contains("machine"), "{why}");
+    }
+
+    #[test]
+    fn a_jump_record_round_trips_and_one_that_is_no_object_or_states_a_member_twice_is_refused() {
+        let mut set = request();
+        set.derivative = Some(DerivativeTag {
+            kind: "Vjp".into(),
+            wrt: vec!["t".into()],
+            primal: "p".into(),
+            primal_unit: None,
+            jump: Some(Json::Obj(vec![("rule".into(), Json::Str("spread".into()))])),
+            steps_reverse: None,
+        });
+        let text = set.to_json();
+        assert_eq!(KernelRequest::from_json(&text), Ok(set.clone()));
+        let stated = "\"jump\":{\"rule\":\"spread\"}";
+        for bad in ["\"jump\":[]", "\"jump\":3", "\"jump\":{\"h\":1,\"h\":2}"] {
+            let hostile = text.replace(stated, bad);
+            assert_ne!(hostile, text);
+            let why = KernelRequest::from_json(&hostile).unwrap_err().reason;
+            assert!(why.contains("jump"), "{bad}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_derived_kernel_keeps_its_own_events_and_derivative_tag_and_never_the_kernels() {
+        use super::super::derived::Events;
+        use super::super::unit_meta::DerivedRole;
+        let tag = |primal: &str| DerivativeTag {
+            kind: "Vjp".into(),
+            wrt: vec!["x".into()],
+            primal: primal.into(),
+            primal_unit: None,
+            jump: None,
+            steps_reverse: None,
+        };
+        let mut kernel = DerivedKernel {
+            request: KernelRequest {
+                name: "k_vjp".into(),
+                body: Body::Plain(Member {
+                    name: "k_vjp".into(),
+                    sinks: vec![4],
+                    declared: vec![],
+                    force: None,
+                    exempt: vec![],
+                }),
+                ..request()
+            },
+            role: DerivedRole::RefineVjp,
+            facts: super::super::derived::DerivedFacts::default(),
+        };
+        kernel.facts.events = Events::Refine;
+        kernel.request.derivative = Some(tag("k"));
+        let mut set = request();
+        set.derivative = Some(tag("k_source"));
+        set.derived = vec![kernel.clone()];
+        assert_eq!(KernelRequest::from_json(&set.to_json()), Ok(set.clone()));
+        // an entry that states no tag has none, whatever the kernel's
+        set.derived[0].request.derivative = None;
+        let read = KernelRequest::from_json(&set.to_json()).unwrap();
+        assert_eq!(read.derived[0].request.derivative, None);
+        let hostile = set
+            .to_json()
+            .replace("\"events\":\"Refine\"", "\"events\":\"Later\"");
+        assert_ne!(hostile, set.to_json());
+        let why = KernelRequest::from_json(&hostile).unwrap_err().reason;
+        assert!(why.contains("events") && why.contains("Later"), "{why}");
+    }
+
+    #[test]
     fn two_members_of_one_name_are_refused_by_name() {
         let member = |name: &str| Member {
             name: name.into(),
@@ -2115,7 +2513,7 @@ mod tests {
     #[test]
     fn an_unknown_key_member_or_version_is_refused_by_name() {
         let good = request().to_json();
-        let extra = good.replacen("{\"v\":1,", "{\"v\":1,\"surprise\":1,", 1);
+        let extra = good.replacen('{', "{\"surprise\":1,", 1);
         assert_eq!(
             KernelRequest::from_json(&extra),
             Err(unknown("request key surprise"))
@@ -2130,10 +2528,59 @@ mod tests {
             KernelRequest::from_json(&missing),
             Err(unknown("request key name missing in request"))
         );
-        let version = good.replacen("{\"v\":1,", "{\"v\":2,", 1);
+        // the version member of the earlier schema is no member now
+        let version = good.replacen('{', "{\"v\":1,", 1);
         assert_eq!(
             KernelRequest::from_json(&version),
-            Err(unknown("request version 2"))
+            Err(unknown("request key v"))
         );
+    }
+
+    /// The request with its `relations` member replaced by the JSON text `rows`.
+    fn with_relations(rows: &str) -> Result<KernelRequest, Refusal> {
+        let good = request().to_json();
+        KernelRequest::from_json(&format!(
+            "{},\"relations\":{rows}}}",
+            good.strip_suffix('}').unwrap_or(&good)
+        ))
+    }
+
+    #[test]
+    fn relations_round_trip_and_each_hostile_row_is_refused_by_name() {
+        let row = |plane: &str, of: &str, kind: &str| {
+            format!(r#"{{"plane":"{plane}","of":"{of}","kind":"{kind}"}}"#)
+        };
+        let mut one = request();
+        one.relations = RELATION_KINDS
+            .iter()
+            .enumerate()
+            .map(|(at, (kind, _))| Relation {
+                plane: format!("d{at}"),
+                of: "x".into(),
+                kind: *kind,
+            })
+            .collect();
+        assert_eq!(KernelRequest::from_json(&one.to_json()), Ok(one));
+        let refused = |rows: String| with_relations(&rows).unwrap_err().reason;
+        assert!(refused("7".into()).contains("relations: not a list"));
+        assert_eq!(
+            with_relations("null").unwrap().relations,
+            vec![],
+            "null states none"
+        );
+        assert!(refused("[null]".into()).contains("relations"));
+        assert!(refused(format!("[{}]", row("g", "x", "sideways"))).contains("sideways"));
+        assert!(refused(format!("[{}]", row("g", "g", "gradient"))).contains("derived from itself"));
+        let twice = format!(
+            "[{},{}]",
+            row("g", "x", "gradient"),
+            row("g", "y", "tangent")
+        );
+        assert!(refused(twice).contains("derived twice"));
+        let missing = r#"[{"plane":"g","kind":"gradient"}]"#;
+        assert!(refused(missing.into()).contains("of"));
+        let unknown_member = r#"[{"plane":"g","of":"x","kind":"gradient","extra":1}]"#;
+        assert!(refused(unknown_member.into()).contains("extra"));
+        assert_eq!(with_relations("[]").unwrap().relations, vec![]);
     }
 }

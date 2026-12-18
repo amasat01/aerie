@@ -379,8 +379,8 @@ impl Toolkit {
         parts.extend(job.places.iter().map(|(p, v)| format!("place {p}={v}")));
         for place in places_in(&job.template) {
             if let Some(name) = place.strip_prefix("include:") {
-                if let Some(tree) = self.trees.iter().find(|t| t.name == name) {
-                    parts.push(format!("tree {name} {}", tree.digest()));
+                if let Some(digest) = self.tree_digest(name) {
+                    parts.push(format!("tree {name} {digest}"));
                 } else if let Some((_, folder)) = job.places.iter().find(|(p, _)| *p == place) {
                     // a header folder the request names by path: what is in it is read, so what is in it is a term
                     parts.push(format!(

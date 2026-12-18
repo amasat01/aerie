@@ -27,6 +27,15 @@ impl Form {
         }
     }
 
+    /// The number the unit record's `image_format` fact holds for the form.
+    fn number(self) -> i64 {
+        match self {
+            Form::Ptx => 1,
+            Form::Cubin => 2,
+            Form::Fatbin => 3,
+        }
+    }
+
     /// The key of the form's flag list in the facts answer.
     fn key(self) -> &'static str {
         match self {
@@ -87,7 +96,12 @@ pub fn command_of_facts(facts: &str, format: Form) -> Result<ImageCommand, Refus
     Ok(ImageCommand {
         compiler: text("compiler")?,
         flags: flags.join(" "),
-        isa_version: if format == Form::Cubin { 0 } else { stated },
+        format: format.number(),
+        numbers: if format == Form::Cubin {
+            vec![]
+        } else {
+            vec![("ptx_isa".into(), stated)]
+        },
     })
 }
 
@@ -134,7 +148,7 @@ mod tests {
                 let flags = |format: Form| {
                     let got = command(release, arch, format).unwrap();
                     assert_eq!(got.compiler, name);
-                    (got.flags, got.isa_version)
+                    (got.flags, got.numbers.first().map_or(0, |n| n.1))
                 };
                 let ptx = format!("-ptx -std=c++20 -arch={arch} {common}");
                 assert_eq!(flags(Form::Ptx), (ptx, isa));

@@ -15,6 +15,7 @@ pub mod boxed;
 pub mod card;
 mod chain;
 pub mod derived;
+pub mod describe;
 pub mod events;
 mod functions;
 mod fused;
@@ -27,6 +28,7 @@ mod meta_fill;
 mod peer;
 mod placed;
 pub mod request;
+mod request_members;
 mod segment;
 mod stage_block;
 mod stages;
@@ -51,8 +53,11 @@ use raptor_ir::record::{Ctx, Fault};
 use raptor_ir::value::{text_val, Val};
 use raptor_wings::team::TeamSpec;
 use raptor_wings::working_set::working_set_bytes;
-use request::{Body, DeclaredSlot, KernelAnswer, KernelRequest, Member, Settings, TargetText};
-use request::{UnitAnswer, UnitSet};
+use request::{
+    Body, DeclaredSlot, KernelAnswer, KernelRequest, Member, PlaneFacts, RelationKind, Settings,
+    TargetText,
+};
+use request::{Steps, UnitAnswer, UnitSet};
 use request::{ACCESSES, DTYPES, ROLES};
 use std::path::Path;
 
@@ -350,10 +355,16 @@ pub fn lower<B: Backend>(
         units.extend(derived_units(ctx, &request, &cards, docs, &units)?);
     }
     meta_fill::unit_digests(&mut units);
-    let library = unit_meta::LibraryMeta::current();
+    relations_name_planes(&request, &units)?;
+    run_stores_name_planes(&request, &units)?;
+    let address_bytes = address_bytes(&request);
+    for unit in &mut units {
+        unit.meta.address_bytes = address_bytes;
+    }
+    describe::fill(&request, &mut units);
     let metas: Vec<&unit_meta::UnitMeta> = units.iter().map(|u| &u.meta).collect();
     peer::check_cut(&request, &metas)?;
-    let meta_source = meta_c::source(&library, &metas)?;
+    let meta_source = meta_c::source(&metas)?;
     let fusion = match request.body {
         Body::Chain(_) => Some(chain::fusion_row(&request, cards.target.as_ref(), docs)?),
         _ => None,
@@ -370,10 +381,11 @@ pub fn lower<B: Backend>(
         wide_class: cards.target.wide_class().map(String::from),
         steps_reverse: cards.target.steps_reverse(),
         dispatch_costs: cards.target.dispatch_costs(&request, docs)?,
-        index_bytes: backend.index_bytes(&[])?,
         peer: Some(peer),
+        build: request.build.clone(),
+        machine: request.machine.clone(),
+        builds: vec![],
         units,
-        library,
         meta_source,
     })
 }
@@ -472,10 +484,7 @@ pub fn set_text(input: &str) -> Result<String, Refusal> {
     let sizes = set.exports.map_or(Exports::Derived, Exports::Sizes);
     let block = aether_writers::unit::exports(&sizes, false)?;
     let units = in_table_numbers(&set);
-    let meta = meta_c::source(
-        &unit_meta::LibraryMeta::current(),
-        &units.iter().collect::<Vec<_>>(),
-    )?;
+    let meta = meta_c::source(&units.iter().collect::<Vec<_>>())?;
     Ok(format!("{SET_HEADERS}{block}{meta}"))
 }
 
@@ -680,6 +689,7 @@ fn write(
             .map(|(_, define)| (cards.served_name.to_string(), define))
             .collect(),
         contraction,
+        description: None,
     })
 }
 
@@ -721,12 +731,8 @@ fn write_target(
         unit.exports = Exports::Text(String::new());
     }
     unit.functions = functions::table(ctx, walk, cards.served_name)?;
-    unit.planed_scratch = group::planed_names(
-        ctx,
-        &pending.member.sinks,
-        request.scalar,
-        (&cards.deciding, target),
-    )?;
+    unit.planed_scratch =
+        group::planed_names(ctx, &pending.member.sinks, request.scalar, &cards.deciding)?;
     unit.segment = pending.segment.clone();
     unit.one_step = pending
         .one_step
@@ -771,6 +777,7 @@ fn write_target(
     let meta = source.meta;
     Ok(TargetText {
         target,
+        key: cards.served_name.to_string(),
         text: source.text,
         body: source.body,
         entry: source.entry,
@@ -779,6 +786,95 @@ fn write_target(
         vectorised: meta.vectorised,
         thread_box: meta.thread_box.filter(|b| b.axis.is_some()),
     })
+}
+
+/// Every plane of the kernel: the planes the request plans, the slots its bodies declare and the slots its units bind.
+fn kernel_planes<'a>(request: &'a KernelRequest, units: &'a [UnitAnswer]) -> Vec<&'a str> {
+    let mut members = vec![];
+    members_of(request, &mut members);
+    let declared = members
+        .into_iter()
+        .flat_map(|m| &m.declared)
+        .map(|s| s.name.as_str());
+    let bound = units
+        .iter()
+        .flat_map(|u| &u.meta.body.slots)
+        .map(|s| s.name.as_str());
+    request
+        .planes
+        .iter()
+        .map(String::as_str)
+        .chain(declared)
+        .chain(bound)
+        .collect()
+}
+
+/// Refuses a relation whose plane the kernel does not have (not declared, not planned by the request and bound by no unit) and
+/// a relation of no name: `of` is the name of the plane the relation's plane is of, which a derived kernel need not bind. The next
+/// value a reverse kernel's cotangent arrives at is named by that cotangent's relation, and the kernel need not bind it either.
+fn relations_name_planes(request: &KernelRequest, units: &[UnitAnswer]) -> Result<(), Refusal> {
+    let known = kernel_planes(request, units);
+    for relation in &request.relations {
+        let arrived_at = relation.kind == RelationKind::Next
+            && request.relations.iter().any(|r| {
+                r.kind == RelationKind::Cotangent
+                    && r.of == relation.plane
+                    && known.contains(&r.plane.as_str())
+            });
+        if !known.contains(&relation.plane.as_str()) && !arrived_at {
+            return Err(bad(format!(
+                "lower: the relation names plane '{}', which is no plane of the kernel",
+                relation.plane
+            )));
+        }
+        if relation.of.is_empty() {
+            return Err(bad(format!(
+                "lower: the relation of plane '{}' names no plane it is of",
+                relation.plane
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a `run_stores` name that is empty or that no plane of the kernel is (not planned, not declared, bound by no unit): a
+/// plane the walk writes is the kernel's though the request neither lists nor declares it.
+fn run_stores_name_planes(request: &KernelRequest, units: &[UnitAnswer]) -> Result<(), Refusal> {
+    let known = kernel_planes(request, units);
+    for name in &request.run_stores {
+        if name.is_empty() {
+            return Err(bad("request key run_stores names no plane"));
+        }
+        if !known.contains(&name.as_str()) {
+            return Err(bad(format!(
+                "request key run_stores names {name:?}, which is no plane of the kernel"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The bytes of the address type the request's units are compiled with: the width `rcore::integers::address_bits_for` states for
+/// the largest element count the request names (a plane's extents with its axes, the lane space, or the steps of a launch).
+fn address_bytes(request: &KernelRequest) -> i32 {
+    let product = |extents: &mut dyn Iterator<Item = i64>| {
+        extents.fold(1u64, |count, e| {
+            count.saturating_mul(e.max(1).unsigned_abs())
+        })
+    };
+    let mut members = vec![];
+    members_of(request, &mut members);
+    let planes = members.iter().flat_map(|m| &m.declared).map(|slot| {
+        let axes = slot.axes.iter().filter_map(|axis| axis.extent);
+        product(&mut slot.shape.iter().copied().chain(axes))
+    });
+    let lanes = product(&mut request.lane_space.iter().filter_map(|axis| axis.extent));
+    let steps = match request.steps {
+        Some(Steps::Fixed(n) | Steps::Auto { max: n }) => n.unsigned_abs(),
+        None => 0,
+    };
+    let largest = planes.chain([lanes, steps]).max().unwrap_or(0);
+    i32::try_from(rcore::integers::address_bits_for(largest) / 8).unwrap_or(8)
 }
 
 /// Every body the request writes: its own bodies, then those of each derived kernel; the lowering indexes the nodes they name.
@@ -1008,6 +1104,7 @@ fn leaf_slots(ctx: *mut Ctx, walk: u32) -> Result<Vec<DeclaredSlot>, Refusal> {
                     .find(|(count, _)| count == name)
                     .map(|(_, of)| of.clone()),
                 like: None,
+                facts: PlaneFacts::default(),
                 winner_of: read
                     .winners
                     .iter()
@@ -1407,7 +1504,7 @@ mod tests {
     /// A host request with no body of its own, the caller's settings all at their defaults.
     fn plain_request() -> KernelRequest {
         KernelRequest::from_json(
-            r#"{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}, "facts": {"Host": "{}"}}"#,
+            r#"{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}, "facts": {"Host": "{}"}}"#,
         )
         .unwrap()
     }
@@ -1424,6 +1521,7 @@ mod tests {
             zeroed: false,
             counts: None,
             like: None,
+            facts: PlaneFacts::default(),
             winner_of: None,
             companion_of: None,
         }
@@ -1737,5 +1835,73 @@ mod tests {
         let refusal = distinct_names(&units(&["k", "k_2", "k_2"])).unwrap_err();
         assert_eq!(refusal.kind, RefusalKind::Fault);
         assert!(refusal.reason.contains("named k_2"), "{}", refusal.reason);
+    }
+
+    /// Oracle: `address_bits_for` of the same count (the type holds a count when the count itself is a value of the type): a plane
+    /// of 2^32 - 1 elements fits 32 bits, one more element needs 64.
+    #[test]
+    fn a_request_states_the_wide_address_exactly_when_a_count_of_it_needs_64_bits() {
+        let with_extent = |extent: i64| {
+            let mut request = plain_request();
+            let mut wide = slot("w", Dtype::F64);
+            wide.shape = vec![extent];
+            let Body::Plain(member) = &mut request.body else {
+                unreachable!("the request is a plain body")
+            };
+            member.declared.push(wide);
+            request
+        };
+        assert_eq!(address_bytes(&plain_request()), 4);
+        assert_eq!(address_bytes(&with_extent(4_294_967_295)), 4);
+        assert_eq!(address_bytes(&with_extent(4_294_967_296)), 8);
+        let mut axes = with_extent(65_536);
+        axes.lane_space = vec![request::LaneAxis {
+            label: None,
+            extent: Some(65_536),
+        }];
+        assert_eq!(
+            address_bytes(&axes),
+            4,
+            "axes are not multiplied across planes"
+        );
+    }
+
+    /// A request for the plain kernel that also declares a plane taking the extents of `x`, with the relations `rows`.
+    fn request_with_derived_plane(rows: &[(&str, &str)]) -> KernelRequest {
+        let mut request = plain_request();
+        let mut gradient = slot("g", Dtype::F64);
+        gradient.like = Some("x".into());
+        let Body::Plain(member) = &mut request.body else {
+            unreachable!("the request is a plain body")
+        };
+        member.declared.extend([slot("x", Dtype::F64), gradient]);
+        request.relations = rows
+            .iter()
+            .map(|(plane, of)| request::Relation {
+                plane: (*plane).into(),
+                of: (*of).into(),
+                kind: RelationKind::Gradient,
+            })
+            .collect();
+        request
+    }
+
+    #[test]
+    fn a_relation_of_a_plane_the_kernel_lacks_is_refused_by_name_and_an_of_outside_it_is_kept() {
+        let named =
+            |rows: &[(&str, &str)]| relations_name_planes(&request_with_derived_plane(rows), &[]);
+        assert!(named(&[("g", "x")]).is_ok());
+        // `of` names the plane the relation's plane is of, which a derived kernel need not bind
+        assert!(named(&[("g", "nowhere")]).is_ok());
+        let why = named(&[("ghost", "x")]).unwrap_err();
+        assert_eq!(
+            why.reason,
+            "lower: the relation names plane 'ghost', which is no plane of the kernel"
+        );
+        let why = named(&[("g", "")]).unwrap_err();
+        assert_eq!(
+            why.reason,
+            "lower: the relation of plane 'g' names no plane it is of"
+        );
     }
 }
