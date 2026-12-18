@@ -9,7 +9,6 @@ import gc
 import math
 import os
 import platform
-import struct
 import sys
 import weakref
 
@@ -43,11 +42,6 @@ def door_major():
 def digest(byte):
     """The 32-byte digest of a fixture unit: its one byte repeated."""
     return bytes([byte]) * o.EG_DIGEST_BYTES
-
-
-def uniform(value):
-    """A float64 uniform as the bytes of its slot's dtype."""
-    return struct.pack("<d", value)
 
 
 def refusal_text(door, error):
@@ -630,7 +624,7 @@ def check_auto_set(door, done, raises):
     import tempfile
 
     source = open(os.path.join(HERE, "fixture", "auto_set_meta.c")).read()
-    entries = re.findall(r'M\(host_entry, "([^"]+)"\)', source)
+    entries = re.findall(r'M\(entry, "([^"]+)"\)', source)
     root = os.environ["AERIE_EAGLE_SRC"]
     # the meta carries no code: the entries are empty functions, and the size block is the one every
     # unit library exports (GRefMirror, ScalarHandle, IntHandle, the index type, the triple)
@@ -986,7 +980,7 @@ def check_graph_reverse(door, done, raises):
     plans = []
     for k, (read, written) in ((k1, ("x", "y")), (k2, ("y", "z"))):
         plan = door.plan_new(uscale, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, n)
-        door.bind(plan, [0, 2], [planes[read], planes[written]], [1], [uniform(k)])
+        door.bind(plan, [0, 2], [planes[read], planes[written]], [1], [k])
         plans.append(plan)
     door.record_begin()
     for plan in plans:
@@ -1015,6 +1009,133 @@ def check_graph_reverse(door, done, raises):
     done.append(
         "graph_reverse: the gradient of a by-value parameter, asked per launch and with one plane "
         "for two launches (their sum), matches the closed form"
+    )
+
+
+def check_typed_uniforms(door, done, raises):
+    """A uniform is given as a Python number and arrives with its kind.
+
+    The door's own reason for each refusal names the kind it read, so a wrong kind or a cut value
+    shows in the text.
+    """
+    unif = door.unit_load(FIXTURE, "unif", digest(0xFA))
+    unif32 = door.unit_load(FIXTURE, "unif32", digest(0xFB))
+    plan = door.plan_new(unif, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, 5)
+    plan32 = door.plan_new(unif32, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, 1)
+    i32, u32, i64, real, flag = 1, 2, 3, 4, 5
+
+    def bound(slot, value, which=plan):
+        """Bind `value` to the uniform `slot` of the plan."""
+        door.bind(which, [], [], [slot], [value])
+
+    def refusal(slot, value, reason, which=plan):
+        """The door's refusal of `value` in `slot`, which must say `reason`."""
+        e = raises(
+            o.BadRequest, lambda: bound(slot, value, which), f"bind: {value!r} in slot {slot}"
+        )
+        assert reason in refusal_text(door, e), (value, reason, str(e))
+
+    # each kind converts where the door's table says it does
+    for slot, value in ((i32, 7), (u32, 7), (i64, -(2**63)), (i64, 2**63 - 1), (i32, 5.0)):
+        bound(slot, value)
+    for slot, value in ((real, 2**53), (real, -0.5), (real, 3), (flag, True), (flag, 0)):
+        bound(slot, value)
+    bound(i32, True)  # a bool in an integer slot is 0 or 1
+    bound(1, 0.1, plan32)  # a float32 slot takes a float64 and rounds it
+    # a refusal is the door's, whose reason names what was read: the kind survives the crossing
+    refusal(i32, 2**31, "does not fit int32")
+    refusal(u32, -1, "does not fit uint32")
+    refusal(i32, 2.5, "is not a whole number")
+    refusal(i32, float("nan"), "is not finite")
+    refusal(i32, float("inf"), "is not finite")
+    refusal(real, 2**53 + 1, "is not exact in float64")
+    refusal(real, True, "is a bool")
+    refusal(real, float("nan"), "is not finite")
+    refusal(real, float("-inf"), "is not finite")
+    refusal(flag, 2, "is not 0 or 1")
+    refusal(flag, 0.0, "is not a bool")
+    refusal(1, 1e39, "does not fit float32", plan32)
+    refusal(real, float("nan"), "unit 'unif': slot 4 ('r')")  # the text names unit and slot
+    # the one call is atomic: a refused value stores none of the call's other values
+    e = raises(
+        o.BadRequest,
+        lambda: door.bind(plan, [], [], [real, i32], [9.0, 2**31]),
+        "bind: a refused uniform beside an accepted one",
+    )
+    refusal_text(door, e)
+    # what only the binding can refuse: a value of no number kind, one past 64 bits
+    for hostile, error in ((None, TypeError), ("1", TypeError), (b"\x01", TypeError)):
+        raises(error, lambda h=hostile: bound(real, h), f"bind: a uniform that is {hostile!r}")
+    for hostile in (2**63, -(2**63) - 1, 2**200):
+        e = raises(OverflowError, lambda h=hostile: bound(i64, h), "bind: past 64 bits")
+        assert "uniform value 0" in str(e) and "64 bits" in str(e), str(e)
+    e = raises(TypeError, lambda: bound(real, None), "bind: a uniform that is None names it")
+    assert "uniform value 0 is a NoneType" in str(e), str(e)
+    raises(
+        ValueError,
+        lambda: door.bind(plan, [], [], [real, i32], [1.0]),
+        "bind: uniform slots and values of different length",
+    )
+    for handle in (plan, plan32):
+        door.plan_free(handle)
+    for unit in (unif, unif32):
+        door.unit_free(unit)
+    done.append(
+        "bind: a bool, an int and a float cross as their kind and convert or are refused with "
+        "the door's reason; a value of another type or past 64 bits is refused by name"
+    )
+
+
+def check_unbind(door, done, raises):
+    """Unbind drops the planes of the named slots, and each refusal is the door's by name."""
+    axpb = door.unit_load(FIXTURE, "axpb", digest(0xA1))
+    x, y = np.arange(4.0), np.zeros(4)
+    px, py = door.plane_wrap(x), door.plane_wrap(y)
+    plan = door.plan_new(axpb, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, 4)
+    door.bind(plan, [0, 1], [py, px], [2, 3], [2.0, 1.0])
+    door.launch(plan)
+    assert np.array_equal(y, 2.0 * x + 1.0)
+
+    def refused(slots, reason):
+        """The door's refusal of unbinding `slots`, saying `reason`; the plan is as it was."""
+        e = raises(o.BadRequest, lambda: door.unbind(plan, slots), f"unbind: {slots}")
+        assert reason in refusal_text(door, e), (slots, reason, str(e))
+
+    refused([2], "is a uniform")
+    refused([99], "slot 99")
+    refused([-1], "slot -1")
+    refused([1, 1], "twice")
+    door.launch(plan)  # a refused unbind changed nothing
+    door.unbind(plan, [])
+    door.unbind(plan, [1])
+    e = raises(o.BadRequest, lambda: door.launch(plan), "launch: a plane unbound")
+    assert "slot 1" in refusal_text(door, e)
+    refused([1], "is unbound")  # twice
+    door.bind(plan, [1], [px])  # a bind after an unbind; every other binding stayed
+    y[:] = 0.0
+    door.launch(plan)
+    assert np.array_equal(y, 2.0 * x + 1.0)
+    # a plan a graph holds keeps its planes until the graph is freed
+    door.record_begin()
+    door.launch(plan)
+    graph = door.record_end()
+    refused([1], "held by a graph")
+    door.graph_free(graph)
+    door.unbind(plan, [0, 1])
+    door.bind(plan, [0, 1], [py, px])
+    raises(TypeError, lambda: door.unbind(plan, None), "unbind: slots None")
+    raises(TypeError, lambda: door.unbind(plan, ["1"]), "unbind: a slot that is a string")
+    raises(TypeError, lambda: door.unbind(px, [0]), "unbind: a plane in place of a plan")
+    raises(OverflowError, lambda: door.unbind(plan, [2**31]), "unbind: a slot past 32 bits")
+    door.plan_free(plan)
+    e = raises(ValueError, lambda: door.unbind(plan, [0]), "unbind: a freed plan")
+    assert str(e)
+    for plane in (px, py):
+        door.plane_free(plane)
+    door.unit_free(axpb)
+    done.append(
+        "unbind: a plane slot is dropped and rebound; a uniform, a slot out of range, a twice "
+        "named or unbound slot and a plan a graph holds are refused with the door's reason"
     )
 
 
@@ -1138,7 +1259,7 @@ def check_graph_members_and_plan_reads(door, done, raises):
 
     # a host graph holds a table for a runtime of the caller's, only of HOST_TEAM launches
     axpb = door.unit_load(FIXTURE, "axpb", digest(0xA1))
-    a_b = [uniform(0.5), uniform(1.0)]
+    a_b = [0.5, 1.0]
     y = np.full(8, 4.0)
     py = door.plane_wrap(y)
     team = door.plan_new(axpb, o.EG_STRUCTURE_HOST_TEAM, o.EG_REDUCE_COMPENSATED, 8)
@@ -1632,7 +1753,7 @@ def check_step_graphs_and_loops(door, done, raises):
         [0, 1, 2, 4],
         [door.plane_wrap(a) for a in state],
         [5, 6],
-        [uniform(0.5), uniform(0.25)],
+        [0.5, 0.25],
     )
     gx, gw, gy = np.arange(1.0, n + 1), np.array([0.5]), np.zeros(n)
     scale_plan = door.plan_new(scale, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, n)
@@ -2376,7 +2497,7 @@ def run(done, raises, not_run, backends):
     px, py = door.plane_wrap(x), door.plane_wrap(y)
     for structure in (o.EG_STRUCTURE_HOST_TEAM, o.EG_STRUCTURE_HOST_SERIAL):
         plan = door.plan_new(axpb, structure, o.EG_REDUCE_COMPENSATED, N)
-        door.bind(plan, [0, 1], [py, px], [2, 3], [uniform(2.0), uniform(-1.5)])
+        door.bind(plan, [0, 1], [py, px], [2, 3], [2.0, -1.5])
         y[:] = 0.0
         tiles = door.launch(plan)
         assert isinstance(tiles, int) and tiles >= 1, tiles
@@ -2386,7 +2507,7 @@ def run(done, raises, not_run, backends):
     plan = door.plan_new(
         axpb, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, N, [0, N // 2], [N // 2, N // 2]
     )
-    door.bind(plan, [0, 1], [py, px], [2, 3], [uniform(3.0), uniform(0.0)])
+    door.bind(plan, [0, 1], [py, px], [2, 3], [3.0, 0.0])
     door.launch(plan)
     assert np.array_equal(y, 3.0 * x)
     door.plan_free(plan)
@@ -2413,17 +2534,12 @@ def run(done, raises, not_run, backends):
         lambda: door.bind(plan, [0, 1], [py]),
         "bind: slots and planes of different length",
     )
-    raises(
-        ValueError,
-        lambda: door.bind(plan, [0], [py], [2], [b"123456789"]),
-        "bind: a uniform of 9 bytes",
-    )
     raises(TypeError, lambda: door.bind(plan, [0], [plan]), "bind: a handle of another kind")
     raises(TypeError, lambda: o.Door(cpu).launch(plan), "launch: a handle of another Door")
     done.append("bind and launch refusals: the door's reasons, and the binding's argument checks")
 
     # ---- clear and set_count ----
-    door.bind(plan, [0, 1], [py, px], [2, 3], [uniform(1.0), uniform(5.0)])
+    door.bind(plan, [0, 1], [py, px], [2, 3], [1.0, 5.0])
     door.launch(plan)
     assert np.array_equal(y, x + 5.0)
     door.clear(plan, [0])
@@ -2541,7 +2657,7 @@ def run(done, raises, not_run, backends):
     y2 = np.zeros(N)
     py2 = door.plane_wrap(y2)
     plan2 = door.plan_new(axpb, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, N)
-    door.bind(plan2, [0, 1], [py2, px], [2, 3], [uniform(2.0), uniform(1.0)])
+    door.bind(plan2, [0, 1], [py2, px], [2, 3], [2.0, 1.0])
     door.record_begin()
     e = raises(o.BadRequest, lambda: door.record_begin(), "record_begin: already recording")
     refusal_text(door, e)
@@ -2833,7 +2949,7 @@ def run(done, raises, not_run, backends):
     mine = door.plane_new([N], 2, 64, flags=o.EG_PLANE_ZERO)
     mine_view = np.from_dlpack(Export(door.plane_dlpack(mine, (1, 0))))
     plan = door.plan_new(axpb, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, N)
-    door.bind(plan, [0, 1], [mine, px], [2, 3], [uniform(4.0), uniform(1.0)])
+    door.bind(plan, [0, 1], [mine, px], [2, 3], [4.0, 1.0])
     door.launch(plan)
     assert np.array_equal(mine_view, 4.0 * x + 1.0)
     done.append("plane_new, plane_dlpack: numpy sees shape, dtype, zeros and a launch's results")
@@ -2904,7 +3020,7 @@ def run(done, raises, not_run, backends):
     start = {name: a.copy() for name, a in state.items()}
     lin_planes = [door.plane_wrap(state[name]) for name in ("x", "t", "done", "T")]
     lin_plan = door.plan_new(lin, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, n)
-    door.bind(lin_plan, [0, 1, 2, 4], lin_planes, [5, 6], [uniform(0.5), uniform(0.25)])
+    door.bind(lin_plan, [0, 1, 2, 4], lin_planes, [5, 6], [0.5, 0.25])
     recorded = door.runner_new(
         [lin_plan],
         steps,
@@ -2935,6 +3051,8 @@ def run(done, raises, not_run, backends):
     check_gemm(door, done, raises)
     check_graph_reverse(door, done, raises)
     check_host_nodes(door, cpu, done, raises)
+    check_typed_uniforms(door, done, raises)
+    check_unbind(door, done, raises)
     check_unit_made_slots(door, done, raises)
     check_unit_slot_names(door, done, raises)
     check_fork_and_cond(door, done, raises)

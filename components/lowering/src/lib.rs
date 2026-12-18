@@ -10,7 +10,6 @@ pub use aerie_record::abi::aerie_h;
 pub mod backend;
 pub mod door;
 pub mod facts;
-pub mod index_width;
 pub mod lower;
 pub mod raise;
 #[cfg(test)]

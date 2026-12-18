@@ -8,6 +8,9 @@ pub struct ImageCommand {
     pub compiler: String,
     /// The flags of the command, joined by one space. The host compiler of the set's objects (`-ccbin`) is the place `{host_compiler}` of the compile template, not among them.
     pub flags: String,
-    /// The version of the instruction text the image carries, as major * 10 + minor (85 is 8.5); 0 when it carries none.
-    pub isa_version: i64,
+    /// The form of the image, as the number the unit record's `image_format` fact holds.
+    pub format: i64,
+    /// The numbers the backend states of its image besides the form (a version of the text the image carries, for one), as
+    /// (fact name, value) pairs; a number the image has none of is not listed.
+    pub numbers: Vec<(String, i64)>,
 }

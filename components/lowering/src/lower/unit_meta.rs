@@ -34,6 +34,14 @@ impl Wire for i64 {
         fits(json, key)
     }
 }
+impl Wire for i32 {
+    fn put(&self) -> Json {
+        Json::Num(self.to_string())
+    }
+    fn get(json: Option<&Json>, key: &str) -> Result<Self, Refusal> {
+        fits(json, key)
+    }
+}
 impl Wire for u32 {
     fn put(&self) -> Json {
         Json::Num(self.to_string())
@@ -178,34 +186,6 @@ closed! {
         /** Banded accumulators. */ Banded = 2 => "EG_SCALAR_BANDED",
     }
 }
-/// The form of the artifact a unit's library builds: the word of the backend that builds it, carried as stated and never read here.
-/// A unit with no artifact has the word `None`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ArtifactForm(pub String);
-
-impl Default for ArtifactForm {
-    /// No artifact: the header's `EG_IMAGE_NONE`.
-    fn default() -> Self {
-        ArtifactForm("None".into())
-    }
-}
-
-impl ArtifactForm {
-    /// The header's macro name of the form: `EG_IMAGE_` and the word in capitals.
-    pub fn c_name(&self) -> String {
-        format!("EG_IMAGE_{}", self.0.to_uppercase())
-    }
-}
-
-impl Wire for ArtifactForm {
-    fn put(&self) -> Json {
-        Json::Str(self.0.clone())
-    }
-    fn get(json: Option<&Json>, key: &str) -> Result<Self, Refusal> {
-        text_of(present(json, key)?, key).map(ArtifactForm)
-    }
-}
-
 closed! {
     /// What a slot holds.
     pub enum SlotRole {
@@ -348,7 +328,12 @@ pub const SLOT_ZEROED: u32 = 1 << 4;
 /// The slot flag of a matrix plane the unit reads only at lane indices.
 pub const SLOT_GATHER: u32 = 1 << 2;
 /// The flag bits of a unit record, with the header's macro names.
-pub const UNIT_FLAGS: [(u32, &str); 1] = [(UNIT_CALLER_CARDS, "EG_UNIT_CALLER_CARDS")];
+pub const UNIT_FLAGS: [(u32, &str); 2] = [
+    (UNIT_CALLER_CARDS, "EG_UNIT_CALLER_CARDS"),
+    (UNIT_CHECKED, "EG_UNIT_CHECKED"),
+];
+/// The flag of a unit whose generated map read is range-checked: it states the slot of the fault cells the door makes.
+pub const UNIT_CHECKED: u32 = 1 << 1;
 /// The flag of a unit lowered under data documents the caller stated, not the ones the library ships.
 pub const UNIT_CALLER_CARDS: u32 = 1 << 0;
 /// The flag bits of a branch cost record that this library states, with the header's macro names.
@@ -364,8 +349,6 @@ pub const BRANCH_UNPRICED: u32 = 1 << 3;
 pub const FINISH_FLAGS: [(u32, &str); 1] = [(FINISH_ENTRY_COUNTS, "EG_FINISH_ENTRY_COUNTS")];
 /// The flag of a finishing unit whose fast entries count the samples finished on entry.
 pub const FINISH_ENTRY_COUNTS: u32 = 1 << 0;
-/// The schema major the records are written for.
-pub const SCHEMA_MAJOR: u32 = 1;
 /// The name of the one function a unit library exports.
 pub const LIBRARY_META_SYMBOL: &str = "eg_unit_library_meta";
 
@@ -417,10 +400,6 @@ record! {
         pub slot: usize,
         /// The slot it compensates.
         pub target_slot: usize,
-        /// The host symbol of the entry that folds it into its target.
-        pub host_fold_entry: Option<String>,
-        /// The fold function's name inside the device image.
-        pub device_fold_function: Option<String>,
     }
 }
 record! {
@@ -593,6 +572,10 @@ record! {
         pub sweep: Option<UnitRef>,
         /// The cost of each branch of an auto group, in branch order; empty for any other group.
         pub branch_costs: Vec<BranchCost>,
+        /// Whether no sink of the kernel writes a plane the selector reads.
+        pub static_selector: bool,
+        /// The `[role, name]` slots the selector reads in the kernel's walk, sorted.
+        pub selector_reads: Vec<Vec<String>>,
     }
 }
 record! {
@@ -667,10 +650,6 @@ record! {
         pub lane_extents: Vec<i64>,
         /// The named axes of the sinks.
         pub plane_axes: Vec<PlaneAxes>,
-        /// The host entry's box.
-        pub host_box: Option<ThreadBox>,
-        /// The device function's box.
-        pub device_box: Option<ThreadBox>,
     }
 }
 record! {
@@ -701,22 +680,14 @@ record! {
         pub steps_slot: Option<usize>,
         /// The steps one launch takes, -1 for auto, never 0.
         pub steps: i64,
-        /// The most steps of an auto launch, 0 for none.
+        /// The most steps of an auto launch, none for a fixed count (the C record writes 0).
         pub steps_max: Option<i64>,
         /// One step's operation count, -1 for not counted.
         pub step_ops: Option<i64>,
         /// One step's 64-bit float operations in the IR, -1 for not counted.
         pub fp64_ops_ir: Option<i64>,
-        /// The host's measured rows.
-        pub host_steps_reverse: Option<StepsTable>,
-        /// The device's measured rows.
-        pub device_steps_reverse: Option<StepsTable>,
         /// The comparisons of the stop rule, counted from the kernel's IR: 0 when it has none.
         pub n_events: i64,
-        /// The persistent entry of the device text, as the device writer names it; none for a unit without one.
-        pub device_persist_function: Option<String>,
-        /// The contiguous-range entry of the device text, as the device writer names it; none for a unit without one.
-        pub device_range_function: Option<String>,
     }
 }
 record! {
@@ -757,10 +728,6 @@ record! {
         pub bytes: i64,
         /// The declared name.
         pub name: String,
-        /// Where the host's text holds the entry.
-        pub host_realisation: ScratchRealisation,
-        /// Where the device's text holds the entry.
-        pub device_realisation: ScratchRealisation,
         /// The slot the runtime makes for the entry where a target holds it in a plane; every lowered entry states one.
         pub slot: Option<usize>,
     }
@@ -964,6 +931,86 @@ record! {
         pub links: Vec<Link>,
     }
 }
+/// The value of a fact a target's library states of a unit: a text or a whole number.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FactValue {
+    /// A name or a word.
+    Text(String),
+    /// A whole number.
+    Number(i64),
+}
+
+impl Default for FactValue {
+    fn default() -> Self {
+        FactValue::Number(0)
+    }
+}
+
+impl Wire for FactValue {
+    fn put(&self) -> Json {
+        match self {
+            FactValue::Text(text) => Json::Str(text.clone()),
+            FactValue::Number(number) => Json::Num(number.to_string()),
+        }
+    }
+    fn get(json: Option<&Json>, key: &str) -> Result<Self, Refusal> {
+        match present(json, key)? {
+            Json::Str(text) => Ok(FactValue::Text(text.clone())),
+            Json::Num(_) => i64::get(json, key).map(FactValue::Number),
+            _ => Err(wrong(key, "neither a text nor a whole number")),
+        }
+    }
+}
+
+record! {
+    /// One fact a target's library states of a unit, by name.
+    pub struct TargetFact {
+        /// The fact's name.
+        pub name: String,
+        /// Its value.
+        pub value: FactValue,
+    }
+}
+record! {
+    /// What the library of one target states of a unit: the members that differ between targets. A runtime reads its own key's record
+    /// only.
+    pub struct TargetRecord {
+        /// The target's id.
+        pub key: String,
+        /// The symbol the target's code is called by, when it has one.
+        pub entry: Option<String>,
+        /// The thread box of the launch, when the unit has one with an axis.
+        pub thread_box: Option<ThreadBox>,
+        /// The symbol that folds each companion plane of the body, one per companion, in order.
+        pub folds: Vec<Option<String>>,
+        /// Where the target's text holds each scratch entry of the group, one per entry, in order.
+        pub realisations: Vec<ScratchRealisation>,
+        /// The target's measured `steps_reverse` rows.
+        pub steps_reverse: Option<StepsTable>,
+        /// The library's own facts of the unit, sorted by name.
+        pub facts: Vec<TargetFact>,
+    }
+}
+impl TargetRecord {
+    /// The text the fact `name` states, none when the record does not state it or states it as a number.
+    #[must_use]
+    pub fn text(&self, name: &str) -> Option<&str> {
+        match self.facts.iter().find(|fact| fact.name == name)?.value {
+            FactValue::Text(ref text) => Some(text),
+            FactValue::Number(_) => None,
+        }
+    }
+
+    /// The number the fact `name` states, none when the record does not state it or states it as a text.
+    #[must_use]
+    pub fn number(&self, name: &str) -> Option<i64> {
+        match self.facts.iter().find(|fact| fact.name == name)?.value {
+            FactValue::Number(number) => Some(number),
+            FactValue::Text(_) => None,
+        }
+    }
+}
+
 record! {
     /// One unit of the library.
     pub struct UnitMeta {
@@ -977,16 +1024,8 @@ record! {
         pub pattern: Pattern,
         /// What `Real` is.
         pub scalar_type: ScalarType,
-        /// The symbol of the serial entry.
-        pub host_entry: Option<String>,
-        /// The symbol of the device image's bytes.
-        pub device_image: Option<String>,
-        /// The kernel's name inside the image.
-        pub device_function: Option<String>,
-        /// The image's length when the size symbol is not used: written 0.
-        pub device_image_bytes: i64,
-        /// The form of the image, the word the backend that builds it gives (`None` for a unit with no image).
-        pub device_image_format: ArtifactForm,
+        /// The bytes of the unit's address type: 4, or 8 when the request states a count of elements that 32 bits do not hold.
+        pub address_bytes: i32,
         /// The stages of a split unit.
         pub stages: Vec<Stage>,
         /// The typed walk.
@@ -995,20 +1034,14 @@ record! {
         pub launch: Launch,
         /// The finish record.
         pub finish: Option<Finish>,
-        /// The symbol of the image's byte count.
-        pub device_image_size: Option<String>,
         /// What the unit is to its primal, absent for a primal unit.
         pub derived: Option<Derived>,
-        /// The compiler that made the image (its tool and release), absent without an image.
-        pub device_compiler: Option<String>,
-        /// The flags of the compile command, as given, absent without an image.
-        pub device_flags: Option<String>,
-        /// The instruction-set version of a text image as major * 10 + minor (85 is 8.5); 0 when the image is not text.
-        pub device_ptx_isa: i64,
         /// The matrix products the unit is, when it is one dense contraction the card routes.
         pub gemm: Option<Gemm>,
         /// The group of lanes the unit's body runs over, when it has one.
         pub group: Option<Group>,
+        /// What each target the unit is lowered for states of it, in the plan's library order.
+        pub targets: Vec<TargetRecord>,
     }
 }
 record! {
@@ -1087,23 +1120,11 @@ record! {
         pub local_over_plane: Option<f64>,
     }
 }
-record! {
-    /// The top of the tree; its units are the answer's units, in order.
-    pub struct LibraryMeta {
-        /// The schema major.
-        pub schema_major: u32,
-        /// The schema minor.
-        pub schema_minor: u32,
-    }
-}
-
-impl LibraryMeta {
-    /// The record of the schema this library writes.
-    pub fn current() -> LibraryMeta {
-        LibraryMeta {
-            schema_major: SCHEMA_MAJOR,
-            schema_minor: 0,
-        }
+impl UnitMeta {
+    /// What the library of the target `key` states of the unit, none when no library of that target lowered it.
+    #[must_use]
+    pub fn record(&self, key: &str) -> Option<&TargetRecord> {
+        self.targets.iter().find(|record| record.key == key)
     }
 }
 

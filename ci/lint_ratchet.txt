@@ -22,7 +22,7 @@ aerie_gen clippy::similar_names 1
 aerie_gen clippy::too_many_lines 2
 aerie_gen clippy::unwrap_used 2
 aerie_lowering clippy::assert_is_empty 5
-aerie_lowering clippy::assigning_clones 17
+aerie_lowering clippy::assigning_clones 3
 aerie_lowering clippy::borrow_as_ptr 10
 aerie_lowering clippy::cast_lossless 1
 aerie_lowering clippy::cast_possible_truncation 7
@@ -35,8 +35,8 @@ aerie_lowering clippy::implicit_clone 1
 aerie_lowering clippy::implicit_hasher 1
 aerie_lowering clippy::items_after_statements 2
 aerie_lowering clippy::match_bool 15
-aerie_lowering clippy::missing_errors_doc 48
-aerie_lowering clippy::must_use_candidate 19
+aerie_lowering clippy::missing_errors_doc 47
+aerie_lowering clippy::must_use_candidate 17
 aerie_lowering clippy::needless_pass_by_value 3
 aerie_lowering clippy::option_option 1
 aerie_lowering clippy::ptr_as_ptr 4

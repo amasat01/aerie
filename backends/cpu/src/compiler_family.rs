@@ -50,6 +50,14 @@ mod tests {
     /// compiler identity and the stated machine of an `x86_64` host that names the vector math profile, the masked-call witness
     /// having found the flag fixes the compiler.
     fn stated_by(name: &str, version: &str, macros: &str) -> (String, crate::host_state::Stated) {
+        let body = format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) printf '%s\\n' '{version}';;\n-dM) printf '%s\\n' '{macros}';;\nesac\n"
+        );
+        stated_by_script(name, &body)
+    }
+
+    /// What the toolkit states for the compiler `name` whose program is the shell text `body`, as `stated_by` states it.
+    fn stated_by_script(name: &str, body: &str) -> (String, crate::host_state::Stated) {
         let dir = std::env::temp_dir().join(format!(
             "family-{}-{}",
             std::process::id(),
@@ -57,9 +65,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
-        let body = format!(
-            "#!/bin/sh\ncase \"$1\" in\n--version) printf '%s\\n' '{version}';;\n-dM) printf '%s\\n' '{macros}';;\nesac\n"
-        );
         let wrote = std::process::Command::new("sh")
             .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
             .arg(&path)
@@ -134,6 +139,28 @@ mod tests {
         assert!(built_for_identity(crate::unit_build::NO_COMPILER, &stated).is_ok());
         let refused = built_for_identity("c++ || c++ 1.0 || 0", &stated).unwrap_err();
         assert!(refused.contains("compiler family"), "{refused}");
+    }
+
+    /// Oracle: the failing compiler's own words. A compiler whose macros cannot be read is refused with the command of the probe,
+    /// what the compiler said and the tool's way out, before the family the machine therefore cannot state.
+    #[test]
+    fn a_compiler_whose_macros_cannot_be_read_is_refused_with_its_own_complaint_first() {
+        let body = "#!/bin/sh\ncase \"$1\" in\n--version) echo 'cc 1.0';;\n*) echo 'error: boom' >&2; exit 1;;\nesac\n";
+        let (identity, stated) = stated_by_script("failing-cc", body);
+        let refused = built_for_identity(&identity, &stated).unwrap_err();
+        let at = |words: &str| {
+            refused
+                .find(words)
+                .unwrap_or_else(|| panic!("{words}: {refused}"))
+        };
+        let family = at("compiler family");
+        for words in [
+            "failing-cc -dM -E -x c++ /dev/null",
+            "error: boom",
+            "set HAWK_CXX",
+        ] {
+            assert!(at(words) < family, "{words}: {refused}");
+        }
     }
 
     /// Oracle: the predefined macros each compiler states, as the compilers print them: GCC defines `__GNUC__` and not `__clang__`,

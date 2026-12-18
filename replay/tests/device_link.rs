@@ -70,7 +70,7 @@ fn built<B: aerie_lowering::backend::Backend + Default>(
     text: &str,
     root: &Path,
 ) -> String {
-    let request = format!(r#"{{"name": "k", "text": {text:?}, "machine": {machine}}}"#);
+    let request = format!(r#"{{"name": "k", "text": {text:?}, "machine": {machine:?}}}"#);
     tool::build(library, &request, root).unwrap()
 }
 
@@ -163,7 +163,7 @@ fn a_set_of_device_units_alone_is_linked_by_the_device_library() {
     }
     let machine = device_machine(&root);
     let request = format!(
-        r#"{{"name": "k", "text": "__global__ void k() {{}}", "machine": {machine}, "defines": ["WIDTH=4"]}}"#
+        r#"{{"name": "k", "text": "__global__ void k() {{}}", "machine": {machine:?}, "defines": ["WIDTH=4"]}}"#
     );
     let parts = format!(
         "[{}]",

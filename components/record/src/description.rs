@@ -360,9 +360,10 @@ fn check_kept(name: &str, value: &J) -> Result<(), Refusal> {
         )),
         "stages" => {
             for stage in value.arr() {
-                if let Some(own) = stage.get("description") {
-                    Description::from_value(own)?;
-                }
+                let own = stage.get("description").ok_or_else(|| {
+                    Refusal::bad_request("a unit description's stage states no description")
+                })?;
+                Description::from_value(own)?;
             }
             Ok(())
         }

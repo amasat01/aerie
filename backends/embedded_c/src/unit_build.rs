@@ -138,7 +138,6 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
         ("artifact", wire::s(&c_name)),
         ("source", wire::s(&h_name)),
         ("format", wire::s(CBackend.format())),
-        ("index_bytes", J::Null),
         ("key", wire::s(&slot)),
         ("hit", J::Bool(hit)),
         (

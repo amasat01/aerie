@@ -8,7 +8,7 @@ use super::active::{self, COUNT_PLANE, MAP_PLANE};
 use super::card::BuildNumbers;
 use super::meta_fill;
 use super::placed::{interchanged, place_sinks, place_unit};
-use super::request::{DeclaredSlot, KernelRequest, Member, DTYPES, ROLES};
+use super::request::{DeclaredSlot, KernelRequest, Member, PlaneFacts, DTYPES, ROLES};
 use super::stage_block::{
     CellRecord, KeyedRecord, KeysGrid, PlaneRecord, ScatterGrid, StageBlock, StageRecord,
     StageSpace, TeamRecord,
@@ -325,6 +325,7 @@ fn cut_corrections(ctx: *mut Ctx, cut: &Cut) -> Result<Vec<DeclaredSlot>, Refusa
                 winner_of: None,
                 companion_of: Some(corrected.clone()),
                 like: None,
+                facts: PlaneFacts::default(),
             })
         })
         .collect()
@@ -426,6 +427,7 @@ pub(super) fn source_unit(
         meta_fill::mark_set(&mut launch, request, &slots);
     }
     Ok(UnitMeta {
+        flags: meta_fill::checked(request, &slots),
         name: format!("{}_source", member.name),
         digest,
         scalar_type: meta_fill::scalar(request.scalar),
@@ -476,6 +478,26 @@ fn own_scratch(slot: &DeclaredSlot) -> Result<PlaneRecord, Refusal> {
     })
 }
 
+/// Whether a stage of the cut that runs on no team asks for its wide values in scratch planes.
+fn wide_wanted(
+    ctx: *mut Ctx,
+    request: &KernelRequest,
+    card: &BuildNumbers,
+    (unit, cut, made): (&Pending, &Cut, &[DeclaredSlot]),
+) -> Result<bool, Refusal> {
+    let mut wide = false;
+    for stage in cut.stages.iter().filter(|stage| stage.team.is_none()) {
+        let declared = stage_declared(ctx, &unit.member, (&stage.sinks, made))?;
+        let member = Member {
+            sinks: stage.sinks.clone(),
+            declared,
+            ..unit.member.clone()
+        };
+        wide |= placement_wanted(ctx, request, card, (&member, unit.lanes.is_some()))?;
+    }
+    Ok(wide)
+}
+
 /// The pending units of a cut kernel, its wide values placed in scratch planes shared across the stages.
 fn staged(
     ctx: *mut Ctx,
@@ -500,16 +522,7 @@ fn staged(
         })
         .collect();
     let made = cut_corrections(ctx, &cut)?;
-    let mut wide = false;
-    for stage in cut.stages.iter().filter(|stage| stage.team.is_none()) {
-        let declared = stage_declared(ctx, &unit.member, (&stage.sinks, &made))?;
-        let member = Member {
-            sinks: stage.sinks.clone(),
-            declared,
-            ..unit.member.clone()
-        };
-        wide |= placement_wanted(ctx, request, card, (&member, unit.lanes.is_some()))?;
-    }
+    let wide = wide_wanted(ctx, request, card, (&unit, &cut, &made))?;
     let mut out = vec![];
     for (index, stage) in cut.stages.iter().enumerate() {
         let name = match index {
@@ -751,6 +764,7 @@ fn read_slots(ctx: *mut Ctx, reads: &[u32]) -> Result<Vec<DeclaredSlot>, Refusal
                 zeroed: false,
                 counts: None,
                 like: None,
+                facts: PlaneFacts::default(),
                 winner_of: None,
                 companion_of: None,
             })
@@ -849,7 +863,7 @@ mod tests {
             )
             .unwrap();
         let request = KernelRequest::from_json(&format!(
-            r#"{{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {kind}, "body": {{"Plain": {{"name": "k", "sinks": [{out}], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+            r#"{{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {kind}, "body": {{"Plain": {{"name": "k", "sinks": [{out}], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
         ))
         .unwrap();
         let RequestBody::Plain(member) = &request.body else {
@@ -910,7 +924,7 @@ mod tests {
             .new_node("Assign", "(('name', 'z'), ('value', #0))", &[x])
             .unwrap();
         let request = KernelRequest::from_json(&format!(
-            r#"{{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [{sum}, {keyed}], "declared": [{{"role": "PlaneOut", "name": "s_c", "dtype": "F64", "shape": [], "axes": [{{"label": "k"}}], "zeroed": true, "companion_of": "s"}}], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+            r#"{{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [{sum}, {keyed}], "declared": [{{"role": "PlaneOut", "name": "s_c", "dtype": "F64", "shape": [], "axes": [{{"label": "k"}}], "zeroed": true, "companion_of": "s"}}], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
         ))
         .unwrap();
         let RequestBody::Plain(whole) = &request.body else {

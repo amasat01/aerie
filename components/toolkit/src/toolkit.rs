@@ -20,6 +20,9 @@ pub struct Toolkit {
     pub(crate) spec: J,
     /// The header trees the AERIE embeds.
     pub(crate) trees: Vec<HeaderTree>,
+    /// The digest of each tree of `trees`, in the same order, computed once when the toolkit is made: a machine answer and a build
+    /// key state them on every call.
+    digests: Vec<String>,
     /// The environment the discovery and the tools run in.
     pub(crate) env: Env,
     /// Why the library this toolkit belongs to cannot run a target on any machine, when its build left the runtime out.
@@ -45,6 +48,7 @@ impl Toolkit {
         Ok(Toolkit {
             spec,
             trees: trees.to_vec(),
+            digests: trees.iter().map(HeaderTree::digest).collect(),
             env,
             runtime_absent: None,
             probes: vec![],
@@ -126,17 +130,12 @@ impl Toolkit {
         let env = self.env.fresh();
         let found = discover::find(&self.spec, &env, &self.answers, &self.grammars)?;
         let (runtime, absent) = self.runtime_for(&found)?;
-        let tools = J::Obj(
-            found
-                .tools
-                .iter()
-                .map(|(n, t)| (n.clone(), discover::stated(t)))
-                .collect(),
-        );
+        let tools = stated_tools(&found);
         let headers = J::Obj(
             self.trees
                 .iter()
-                .map(|t| (t.name.to_string(), wire::s(&t.digest())))
+                .zip(&self.digests)
+                .map(|(t, digest)| (t.name.to_string(), wire::s(digest)))
                 .collect(),
         );
         let mut stated = vec![("tools", tools), ("headers", headers)];
@@ -201,6 +200,27 @@ impl Toolkit {
             ("runs_here", J::Bool(runs_here)),
             ("why", wire::s(&why)),
         ])))
+    }
+
+    /// The tools of the machine alone, as a machine answer states them: `{"stated": {"tools": ...}, "tools_absent": <reason> |
+    /// null}`. It runs the discovery `machine` begins with and nothing else: no probe, no header digest, no key. A caller that
+    /// needs only the tools (a default that depends on the compiler) asks this, so one machine ask costs one machine run.
+    ///
+    /// # Errors
+    /// Refuses a malformed table.
+    pub fn found(&self) -> Done<String> {
+        let found = discover::find(&self.spec, &self.env.fresh(), &self.answers, &self.grammars)?;
+        let (_, absent) = self.runtime_for(&found)?;
+        Ok(wire::render(&wire::obj(vec![
+            ("stated", wire::obj(vec![("tools", stated_tools(&found))])),
+            ("tools_absent", absent.map_or(J::Null, |r| wire::s(&r))),
+        ])))
+    }
+
+    /// The digest of the embedded header tree `name`, none when the library embeds no tree of that name.
+    pub(crate) fn tree_digest(&self, name: &str) -> Option<&str> {
+        let at = self.trees.iter().position(|t| t.name == name)?;
+        self.digests.get(at).map(String::as_str)
     }
 
     /// The path of the tool `name` of the table, found by the same rules as `machine`.
@@ -434,6 +454,17 @@ fn runtime_stated(runtime: &Runtime) -> Done<J> {
     ]))
 }
 
+/// The record of each tool the discovery found, by name.
+fn stated_tools(found: &Machine) -> J {
+    J::Obj(
+        found
+            .tools
+            .iter()
+            .map(|(n, t)| (n.clone(), discover::stated(t)))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +485,39 @@ mod tests {
         // the table states that 0 disables a limit: no cap on the compiles that run at once
         let none = host_toolkit(&[("HAWK_COMPILE_JOBS", "0")]);
         assert_eq!(none.limit("jobs", 99).unwrap(), 0);
+    }
+
+    /// The tools alone are one discovery: no probe runs for them, and what they state is what the machine answer states.
+    #[test]
+    fn the_tools_alone_run_no_probe_and_state_what_the_machine_states() {
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        #[allow(clippy::unnecessary_wraps, reason = "the signature of a probe")]
+        fn counted(_: &crate::registry::ProbeInput<'_>) -> Done<crate::registry::ProbeAnswer> {
+            ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(crate::registry::ProbeAnswer {
+                facts: wire::obj(vec![]),
+                blocked: None,
+            })
+        }
+        let toolkit = host_toolkit(&[]).with_probe("counted", counted);
+        let tools = wire::parse("tools", &toolkit.found().unwrap()).unwrap();
+        assert_eq!(ASKED.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let machine = wire::parse(
+            "machine",
+            &toolkit
+                .machine(r#"{"counted": true, "key_terms": []}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ASKED.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let shown = |answer: &J| {
+            let tools = answer.get("stated").and_then(|s| s.get("tools"));
+            (
+                tools.map(wire::render),
+                answer.get("tools_absent").map(wire::render),
+            )
+        };
+        assert_eq!(shown(&tools), shown(&machine));
     }
 
     #[test]

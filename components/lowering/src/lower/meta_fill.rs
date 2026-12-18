@@ -2,7 +2,7 @@
 //! stages decided for the kernel. A member nothing here knows is left absent (see `NOT_COMPUTED`), never given a value.
 use super::active::{COUNT_PLANE, MAP_PLANE};
 use super::card::{BuildNumbers, ContractionRoute};
-use super::request::{Body, KernelRequest, LaneAxis, Steps, TargetText, UnitAnswer};
+use super::request::{Body, KernelRequest, LaneAxis, RelationKind, Steps, TargetText, UnitAnswer};
 use super::segment::FUSED_STEPS_PLANE;
 use super::stage_block::{KeyedRecord, PlaneRecord, StageBlock, StageSpace, TeamRecord};
 use super::stages::cell_records;
@@ -147,7 +147,7 @@ pub(super) fn slots(
                 compact_matrix,
                 scalar_table,
                 patterns,
-                &s.name,
+                (&s.name, primal_of(request, &s.name)),
                 gathered.contains(&s.name),
                 request.lane_space.len(),
             );
@@ -164,14 +164,15 @@ pub(super) fn slots(
                     } else {
                         0
                     }
-                    | if shared.contains(&s.name) {
+                    | if shared.contains(&s.name) || super::active::is_fault_cells(request, &s.name)
+                    {
                         m::SLOT_SHARED
                     } else {
                         0
                     },
                 role: role(s.role),
                 dtype: dtype(s.role, s.dtype),
-                like_slot: like_slot(typed, at),
+                like_slot: like_slot(request, typed, at),
                 gather,
                 written: is_written(s.role, &s.name, typed.finish.as_deref()),
                 shape,
@@ -192,9 +193,6 @@ fn is_written(role: Role, name: &str, finish_mask: Option<&str>) -> bool {
     }
 }
 
-/// The prefix of the name of the tangent of a plane.
-const TANGENT_PREFIX: &str = "dot_";
-
 /// The request's broadcast pattern, checked against the unit: each plane states one flag for each lane axis. A kernel cut into
 /// stages has units that read only some of its planes, so a plane a unit does not bind (nor the primal of a tangent plane it binds)
 /// is no fault of that unit; the plane must still be one the kernel's request declares as a plane.
@@ -205,10 +203,9 @@ fn patterns<'a>(
     let axes = request.lane_space.len().max(1);
     for (plane, flags) in &request.broadcast {
         let declared = request.planes.iter().any(|p| p == plane);
-        let bound = typed
-            .slots
-            .iter()
-            .any(|s| s.name == *plane || s.name == format!("{TANGENT_PREFIX}{plane}"));
+        let bound = typed.slots.iter().any(|s| {
+            s.name == *plane || request.derived_from(&s.name, RelationKind::Tangent) == Some(plane)
+        });
         if !(bound || declared) || flags.len() != axes {
             return Err(bad(format!(
                 "request key broadcast: the plane {plane:?} is not a plane of the kernel, or its flags are not one per lane axis ({axes})"
@@ -218,10 +215,16 @@ fn patterns<'a>(
     Ok(&request.broadcast)
 }
 
+/// The plane whose pattern and payload `name` takes: its primal when the request states `name` as a tangent, else itself.
+fn primal_of<'a>(request: &'a KernelRequest, name: &'a str) -> &'a str {
+    request
+        .derived_from(name, RelationKind::Tangent)
+        .unwrap_or(name)
+}
+
 /// The lane axes a gathered plane varies along: the pattern of its own name, else of its primal plane (a tangent plane takes its
 /// primal's); none when the request states none.
-fn pattern_of(patterns: &[(String, Vec<bool>)], name: &str) -> Option<Vec<bool>> {
-    let primal = name.strip_prefix(TANGENT_PREFIX).unwrap_or(name);
+fn pattern_of(patterns: &[(String, Vec<bool>)], name: &str, primal: &str) -> Option<Vec<bool>> {
     patterns
         .iter()
         .find(|(plane, _)| plane == name)
@@ -232,7 +235,7 @@ fn pattern_of(patterns: &[(String, Vec<bool>)], name: &str) -> Option<Vec<bool>>
 /// The payload the request states for the broadcast table `name` (the primal's for a tangent plane): the extents of its own leading
 /// dimensions, empty for a table of scalars; none when the request states a pattern with no payload, or no pattern.
 fn payload_of_table(request: &KernelRequest, name: &str) -> Option<Vec<i64>> {
-    let primal = name.strip_prefix(TANGENT_PREFIX).unwrap_or(name);
+    let primal = primal_of(request, name);
     let stated = |plane: &str| {
         request
             .table_payloads
@@ -252,27 +255,25 @@ fn gather_mask(
     compact_matrix: bool,
     scalar_table: bool,
     patterns: &[(String, Vec<bool>)],
-    name: &str,
+    (name, primal): (&str, &str),
     read_through_a_gather: bool,
     lane_axes: usize,
 ) -> Option<Vec<bool>> {
     if compact_matrix {
-        pattern_of(patterns, name).or_else(|| read_through_a_gather.then(|| vec![true; lane_axes]))
+        pattern_of(patterns, name, primal)
+            .or_else(|| read_through_a_gather.then(|| vec![true; lane_axes]))
     } else if scalar_table {
-        pattern_of(patterns, name)
+        pattern_of(patterns, name, primal)
     } else {
         None
     }
 }
 
-/// The prefix of the name of the accumulated gradient of a plane.
-const ADJOINT_PREFIX: &str = "bar_";
-
-/// The lookup or wide input slot a gradient slot is sized like: the accumulated output `bar_<plane>` of a plane the unit reads by
-/// index, whatever the lane count.
-fn like_slot(typed: &Walk, at: usize) -> Option<usize> {
+/// The lookup or wide input slot a gradient slot is sized like: the accumulated output the request states as the gradient of a
+/// plane the unit reads by index, whatever the lane count.
+fn like_slot(request: &KernelRequest, typed: &Walk, at: usize) -> Option<usize> {
     let slot = &typed.slots[at];
-    let plane = slot.name.strip_prefix(ADJOINT_PREFIX)?;
+    let plane = request.derived_from(&slot.name, RelationKind::Gradient)?;
     (slot.role == Role::PlaneOut && slot.zeroed).then_some(())?;
     typed
         .slots
@@ -280,13 +281,9 @@ fn like_slot(typed: &Walk, at: usize) -> Option<usize> {
         .position(|s| s.name == plane && matches!(s.role, Role::Lookup | Role::WideIn))
 }
 
-/// The thread box a unit's text of a target states.
-fn thread_box(texts: &[TargetText], target: Target) -> Option<m::ThreadBox> {
-    let held = texts
-        .iter()
-        .find(|t| t.target == target)?
-        .thread_box
-        .as_ref()?;
+/// The thread box a unit's text states.
+fn thread_box(text: &TargetText) -> Option<m::ThreadBox> {
+    let held = text.thread_box.as_ref()?;
     Some(m::ThreadBox {
         axis: held.axis.unwrap_or(0),
         t: held.t,
@@ -370,8 +367,6 @@ fn launch(parts: &Parts, slots: &[m::Slot]) -> m::Launch {
     };
     let mut found = m::Launch {
         group: parts.request.group,
-        host_box: thread_box(parts.texts, Target::Host),
-        device_box: thread_box(parts.texts, Target::Device),
         block: block_threads(parts),
         lane_labels: space.iter().map(|a| a.label.clone()).collect(),
         lane_extents: space.iter().map(|a| a.extent.unwrap_or(-1)).collect(),
@@ -388,6 +383,18 @@ fn launch(parts: &Parts, slots: &[m::Slot]) -> m::Launch {
     found
 }
 
+/// The checked flag of a unit with `slots`: set when it declares the fault cells of a caller's map, whose read it range-checks.
+pub(super) fn checked(request: &KernelRequest, slots: &[m::Slot]) -> u32 {
+    if slots
+        .iter()
+        .any(|s| super::active::is_fault_cells(request, &s.name))
+    {
+        m::UNIT_CHECKED
+    } else {
+        0
+    }
+}
+
 /// The finish record of a unit that finishes samples: its mask and its counter.
 fn finish(parts: &Parts, slots: &[m::Slot]) -> Result<Option<m::Finish>, Refusal> {
     let Some(mask) = &parts.typed.finish else {
@@ -398,7 +405,7 @@ fn finish(parts: &Parts, slots: &[m::Slot]) -> Result<Option<m::Finish>, Refusal
             .ok_or_else(|| fault(format!("a finishing unit without the slot {name}")))
     };
     let (steps, steps_max) = match parts.request.steps {
-        Some(Steps::Fixed(n)) => (n, Some(0)),
+        Some(Steps::Fixed(n)) => (n, None),
         Some(Steps::Auto { max }) => (AUTO_STEPS, Some(max)),
         None => {
             return Err(bad(
@@ -407,7 +414,6 @@ fn finish(parts: &Parts, slots: &[m::Slot]) -> Result<Option<m::Finish>, Refusal
         }
     };
     let step = parts.texts.first().and_then(|t| t.facts.step.as_ref());
-    let device = parts.texts.iter().find(|t| t.target == Target::Device);
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let n_events = super::events::count(
         unsafe { &*parts.ctx },
@@ -427,24 +433,9 @@ fn finish(parts: &Parts, slots: &[m::Slot]) -> Result<Option<m::Finish>, Refusal
                 .map_err(wing)?,
             None => None,
         },
-        // the device writer names its fast entries; the record copies the names
-        device_persist_function: device.and_then(|t| t.facts.persist_function.clone()),
-        device_range_function: device.and_then(|t| t.facts.range_function.clone()),
         mask_slot: slot(mask)?,
         counter_slot: slot(FINISHED_PLANE)?,
         n_events,
-        host_steps_reverse: parts
-            .request
-            .targets
-            .contains(&Target::Host)
-            .then(|| parts.card.steps_reverse.clone())
-            .flatten(),
-        device_steps_reverse: parts
-            .request
-            .targets
-            .contains(&Target::Device)
-            .then(|| parts.card.device_steps_reverse.clone())
-            .flatten(),
         steps,
         steps_max,
         steps_slot: slot_at(slots, FUSED_STEPS_PLANE).filter(|_| steps == AUTO_STEPS),
@@ -574,6 +565,8 @@ fn dispatches(parts: &Parts, slots: &[m::Slot]) -> Result<Vec<m::Dispatch>, Refu
             k: group.k,
             branches: group.branches.iter().map(|name| by_name(name)).collect(),
             sweep: group.sweep.as_deref().map(by_name),
+            static_selector: group.sweep.is_none(),
+            selector_reads: pairs(&group.selector_reads),
             ..m::Dispatch::default()
         }]);
     }
@@ -583,42 +576,57 @@ fn dispatches(parts: &Parts, slots: &[m::Slot]) -> Result<Vec<m::Dispatch>, Refu
     let order = &walk_of(parts.ctx, parts.walk)?.order;
     let nodes = ctx.dispatch_nodes(order).map_err(wing)?;
     let costs = group_costs(ctx, order, &found)?;
+    let listed = walk_of(parts.ctx, parts.walk)?;
+    let selectors = listed.static_selector.iter().zip(&listed.selector_reads);
     found
         .into_iter()
         .zip(nodes)
         .zip(costs)
-        .map(|(((name, strategy), node), branch_costs)| {
-            let mix_slot = match strategy {
-                Strategy::Auto => {
-                    let plane = parts
-                        .texts
-                        .first()
-                        .and_then(|t| t.facts.mix_planes.iter().find(|(group, _)| *group == name));
-                    let held = plane.and_then(|(_, plane)| slot_at(slots, plane));
-                    Some(held.ok_or_else(|| {
-                        fault(format!("the branch-mix plane of the group {name}"))
-                    })?)
-                }
-                _ => None,
-            };
-            let set = parts.pending.auto_set.as_ref().filter(|g| g.name == name);
-            Ok(m::Dispatch {
-                strategy: match strategy {
-                    Strategy::Predicated => m::DispatchStrategy::Predicated,
-                    Strategy::Switch => m::DispatchStrategy::Switch,
-                    Strategy::Segmented => m::DispatchStrategy::Segmented,
-                    Strategy::Auto => m::DispatchStrategy::Auto,
-                },
-                mix_slot,
-                branch_costs,
-                // the segmented set of an automatic group, when the request asked for it: the refs of the fused unit's record
-                classify: set.and_then(|g| g.classify.as_deref().map(by_name)),
-                branches: set.map_or(vec![], |g| g.branches.iter().map(|b| by_name(b)).collect()),
-                name,
-                k: ctx.nodes[node as usize].ops.len() - 1,
-                ..m::Dispatch::default()
-            })
-        })
+        .zip(selectors)
+        .map(
+            |((((name, strategy), node), branch_costs), (fixed, reads))| {
+                let mix_slot = match strategy {
+                    Strategy::Auto => {
+                        let plane = parts.texts.first().and_then(|t| {
+                            t.facts.mix_planes.iter().find(|(group, _)| *group == name)
+                        });
+                        let held = plane.and_then(|(_, plane)| slot_at(slots, plane));
+                        Some(held.ok_or_else(|| {
+                            fault(format!("the branch-mix plane of the group {name}"))
+                        })?)
+                    }
+                    _ => None,
+                };
+                let set = parts.pending.auto_set.as_ref().filter(|g| g.name == name);
+                Ok(m::Dispatch {
+                    strategy: match strategy {
+                        Strategy::Predicated => m::DispatchStrategy::Predicated,
+                        Strategy::Switch => m::DispatchStrategy::Switch,
+                        Strategy::Segmented => m::DispatchStrategy::Segmented,
+                        Strategy::Auto => m::DispatchStrategy::Auto,
+                    },
+                    mix_slot,
+                    branch_costs,
+                    // the segmented set of an automatic group, when the request asked for it: the refs of the fused unit's record
+                    classify: set.and_then(|g| g.classify.as_deref().map(by_name)),
+                    branches: set
+                        .map_or(vec![], |g| g.branches.iter().map(|b| by_name(b)).collect()),
+                    name,
+                    k: ctx.nodes[node as usize].ops.len() - 1,
+                    static_selector: *fixed,
+                    selector_reads: pairs(reads),
+                    ..m::Dispatch::default()
+                })
+            },
+        )
+        .collect()
+}
+
+/// The `[role, name]` lists of `(role, name)` slots.
+fn pairs(slots: &[(String, String)]) -> Vec<Vec<String>> {
+    slots
+        .iter()
+        .map(|(role, name)| vec![role.clone(), name.clone()])
         .collect()
 }
 
@@ -641,6 +649,82 @@ pub(super) fn unit_digests(units: &mut [UnitAnswer]) {
             }
         }
     }
+}
+
+/// The facts of a unit's image the library that builds one states: where the image and its size are defined, its form (1 text, 2
+/// binary, 3 fat binary), the command that made it, and the entries the writer names for the persistent and the contiguous-range
+/// launches. A fact the library has no value for is absent, and the facts are sorted by name.
+fn image_facts(parts: &Parts, text: &TargetText) -> Vec<m::TargetFact> {
+    let name = &parts.pending.member.name;
+    let (image, size) = m::image_symbols(name);
+    let text_fact = |fact: &str, value: String| m::TargetFact {
+        name: fact.into(),
+        value: m::FactValue::Text(value),
+    };
+    let number_fact = |fact: &str, value: i64| m::TargetFact {
+        name: fact.into(),
+        value: m::FactValue::Number(value),
+    };
+    let mut facts = vec![text_fact("image", image), text_fact("image_size", size)];
+    if let Some(command) = parts.image {
+        facts.push(number_fact("image_format", command.format));
+        facts.push(text_fact("compiler", command.compiler.clone()));
+        facts.push(text_fact("flags", command.flags.clone()));
+        for (fact, value) in &command.numbers {
+            facts.push(number_fact(fact, *value));
+        }
+    }
+    let entries = [
+        ("persist_function", &text.facts.persist_function),
+        ("range_function", &text.facts.range_function),
+    ];
+    for (fact, value) in entries {
+        if let Some(entry) = value {
+            facts.push(text_fact(fact, entry.clone()));
+        }
+    }
+    facts.sort_by(|a, b| a.name.cmp(&b.name));
+    facts
+}
+
+/// What each target's text of the unit states: its entry, thread box, the entry that folds each companion plane, where it holds
+/// each scratch entry of the group, its measured `steps_reverse` rows and the facts of its library, one record per text, keyed by
+/// the id of the target.
+fn target_records(parts: &Parts, meta: &m::UnitMeta) -> Result<Vec<m::TargetRecord>, Refusal> {
+    let realisations = super::group::realisations(parts)?;
+    let companions = parts.texts.first().map(|t| t.facts.companions.as_slice());
+    let mut records = parts
+        .texts
+        .iter()
+        .map(|text| {
+            let folds = companions.unwrap_or_default().iter().map(|c| {
+                text.facts
+                    .companions
+                    .iter()
+                    .find(|own| own.plane == c.plane)
+                    .map(|own| own.fold_entry.clone())
+            });
+            let steps_reverse = match parts.served {
+                Target::Host => parts.card.steps_reverse.clone(),
+                Target::Device => parts.card.device_steps_reverse.clone(),
+            };
+            Ok(m::TargetRecord {
+                key: text.key.clone(),
+                entry: Some(text.facts.symbol.clone()),
+                thread_box: thread_box(text),
+                folds: folds.collect(),
+                realisations: realisations.clone(),
+                steps_reverse: steps_reverse.filter(|_| meta.finish.is_some()),
+                facts: if parts.artifact.is_some() {
+                    image_facts(parts, text)
+                } else {
+                    vec![]
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, Refusal>>()?;
+    records.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(records)
 }
 
 /// The meta of one unit, without what only its kernel's stages tell (see `stages`), and the contraction the unit is when it is
@@ -679,22 +763,6 @@ pub(super) fn unit(parts: &Parts) -> Result<(m::UnitMeta, Option<m::Contraction>
         })
         .collect::<Result<Vec<_>, Refusal>>()?;
     let name = &parts.pending.member.name;
-    let entry = |target: Target| parts.texts.iter().find(|t| t.target == target);
-    let device = entry(Target::Device).map(|t| t.facts.symbol.clone());
-    let image = parts.image.filter(|_| device.is_some());
-    let device_format = device
-        .as_ref()
-        .and(parts.artifact)
-        .map_or_else(m::ArtifactForm::default, |form| {
-            m::ArtifactForm(form.to_string())
-        });
-    let host = entry(Target::Host);
-    let device_text = entry(Target::Device);
-    // the symbol that folds a companion plane, as the target's text states it
-    let fold_of = |text: Option<&TargetText>, plane: &String| {
-        text.and_then(|t| t.facts.companions.iter().find(|h| h.plane == *plane))
-            .map(|h| h.fold_entry.clone())
-    };
     let dispatches = dispatches(parts, &slots)?;
     let products = recognised_products(parts, &slots)?;
     let gemm = products
@@ -725,8 +793,6 @@ pub(super) fn unit(parts: &Parts) -> Result<(m::UnitMeta, Option<m::Contraction>
             Ok(m::Companion {
                 slot: at(comp)?,
                 target_slot: at(target)?,
-                host_fold_entry: fold_of(host, comp),
-                device_fold_function: fold_of(device_text, comp),
             })
         })
         .collect::<Result<Vec<_>, Refusal>>()?;
@@ -762,25 +828,17 @@ pub(super) fn unit(parts: &Parts) -> Result<(m::UnitMeta, Option<m::Contraction>
     let made =
         raptor_wings::cells::walk_companions(unsafe { &*parts.ctx }, parts.walk).map_err(wing)?;
     let cells = compensated(cells, &companions, &slots, &made)?;
-    let meta = m::UnitMeta {
+    let mut meta = m::UnitMeta {
         flags: if parts.request.cards.is_empty() {
             0
         } else {
             m::UNIT_CALLER_CARDS
-        },
+        } | checked(parts.request, &slots),
         name: name.clone(),
         digest: parts.digest.to_string(),
         scalar_type: scalar(parts.request.scalar),
-        host_entry: entry(Target::Host).map(|t| t.facts.symbol.clone()),
-        device_image: device.as_ref().map(|_| m::image_symbols(name).0),
-        device_image_size: device.as_ref().map(|_| m::image_symbols(name).1),
-        device_image_format: device_format,
-        device_compiler: image.map(|i| i.compiler.clone()),
-        device_flags: image.map(|i| i.flags.clone()),
-        device_ptx_isa: image.map_or(0, |i| i.isa_version),
         gemm,
         group: super::group::record(parts)?,
-        device_function: device,
         launch: launch(parts, &slots),
         finish: finish(parts, &slots)?,
         body: m::Body {
@@ -796,6 +854,7 @@ pub(super) fn unit(parts: &Parts) -> Result<(m::UnitMeta, Option<m::Contraction>
         },
         ..m::UnitMeta::default()
     };
+    meta.targets = target_records(parts, &meta)?;
     Ok((meta, contraction))
 }
 
@@ -1069,6 +1128,7 @@ pub(super) fn stages(
                     meta: source.clone(),
                     defines: vec![],
                     contraction: None,
+                    description: None,
                 },
             );
             0
@@ -1221,6 +1281,7 @@ mod tests {
             },
             defines: vec![],
             contraction: None,
+            description: None,
         };
         let keyed = KeyedRecord {
             name: "tmb0_gp".into(),
@@ -1302,7 +1363,7 @@ mod tests {
         let row = |plane: &&str| format!(r#"{{"plane": "{plane}", "axes": [true]}}"#);
         let rows: Vec<String> = rows.iter().map(row).collect();
         let text = format!(
-            r#"{{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}, "planes": ["x", "y"], "broadcast": [{}]}}"#,
+            r#"{{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}, "planes": ["x", "y"], "broadcast": [{}]}}"#,
             rows.join(", ")
         );
         KernelRequest::from_json(&text).unwrap()

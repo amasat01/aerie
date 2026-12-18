@@ -9,6 +9,7 @@
 )]
 
 mod fakes;
+mod merge_input;
 use aerie_lowering::backend::Backend;
 use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, LaneAxis};
 use aerie_lowering::tool;
@@ -94,7 +95,7 @@ fn request_over(
     lane_space: &str,
 ) -> KernelRequest {
     let base = format!(
-        r#"{{"v": 1, "name": "k", "scalar": "{scalar}", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": {sinks}, "declared": {declared}, "exempt": []}}}}, "lane_space": {lane_space}, "facts": {{"Host": "{{}}"}}}}"#
+        r#"{{"name": "k", "scalar": "{scalar}", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": {sinks}, "declared": {declared}, "exempt": []}}}}, "lane_space": {lane_space}, "facts": {{"Host": "{{}}"}}}}"#
     );
     let mut request = KernelRequest::from_json(&base).unwrap();
     let dir = aerie_replay::merged_facts();
@@ -112,6 +113,10 @@ fn request_over(
     .unwrap();
     request.targets = vec![target];
     request.facts = vec![(target, facts)];
+    // the machine answer the door keeps beside the facts, which the merge hands on into the build asks
+    request.machine = Some(format!(
+        r#"{{"key":"replay-{target:?}","stated":{{}},"tools_absent":null}}"#
+    ));
     request.image_format = (target == Target::Device).then(|| "Cubin".to_string());
     request
 }
@@ -171,20 +176,34 @@ fn a_library_states_the_same_texts_whether_or_not_the_other_is_in_the_build() {
 }
 
 #[test]
-fn the_merge_of_the_two_answers_holds_both_targets_in_the_order_host_then_device() {
+fn the_merge_of_the_two_answers_holds_both_targets_in_the_order_of_their_ids() {
     let (ctx, sink) = plain_kernel();
     let (lead, beside) = both(ctx, sink);
     // the answers are given in the other order than the merge's
-    let merged = aerie_lowering::lower::merge(&format!("[{lead},{beside}]")).unwrap();
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &beside]))
+            .unwrap();
     let answer = KernelAnswer::from_json(&merged).unwrap();
-    let targets: Vec<Target> = answer.units[0].texts.iter().map(|t| t.target).collect();
-    assert_eq!(targets, [Target::Host, Target::Device]);
+    let keys: Vec<&str> = answer.units[0]
+        .texts
+        .iter()
+        .map(|t| t.key.as_str())
+        .collect();
+    assert_eq!(keys, ["cuda", "host"]);
     let meta = &answer.units[0].meta;
-    assert!(meta.host_entry.is_some() && meta.device_function.is_some());
+    let records: Vec<&str> = meta.targets.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(records, ["cuda", "host"]);
+    assert!(meta.targets.iter().all(|record| record.entry.is_some()));
     assert!(answer.steps_reverse.host.is_some() && answer.steps_reverse.device.is_some());
     assert!(answer.peer.is_none() && !answer.meta_source.is_empty());
-    let twice = aerie_lowering::lower::merge(&format!("[{lead},{lead}]")).unwrap_err();
-    assert!(twice.reason.contains("same target"), "{}", twice.reason);
+    let twice =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &lead]))
+            .unwrap_err();
+    assert!(
+        twice.reason.contains("two answers are for the target"),
+        "{}",
+        twice.reason
+    );
     // SAFETY: the context is not used again.
     unsafe { rx_ctx_free(ctx) };
 }
@@ -213,7 +232,7 @@ fn a_companion_refuses_a_cut_it_cannot_meet_by_naming_both_cuts() {
 fn the_merged_answer_states_the_dispatch_costs_of_a_host_only_build_with_every_member_unstated() {
     let (ctx, sink) = plain_kernel();
     let host = lowered(ctx, &request_for(Target::Host, sink)).unwrap();
-    let merged = aerie_lowering::lower::merge(&format!("[{host}]")).unwrap();
+    let merged = aerie_lowering::lower::merge(&merge_input::input(&["host"], &[&host])).unwrap();
     let costs = KernelAnswer::from_json(&merged)
         .unwrap()
         .dispatch_costs
@@ -356,15 +375,19 @@ fn a_two_library_merge_keeps_the_defines_of_the_device_and_states_none_for_the_h
         stating.contains("\"defines\":{\"cuda\":[\"HAWK_FAST_ENTRIES=1\"]}"),
         "{stating}"
     );
-    let merged = aerie_lowering::lower::merge(&format!("[{stating},{beside}]")).unwrap();
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&stating, &beside]))
+            .unwrap();
     assert_eq!(
         defines(&merged),
         [("cuda".to_string(), "HAWK_FAST_ENTRIES=1".to_string())]
     );
-    let plain = aerie_lowering::lower::merge(&format!("[{lead},{beside}]")).unwrap();
+    let plain =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &beside]))
+            .unwrap();
     assert!(
-        !plain.contains("\"defines\""),
-        "an answer with no define has no member"
+        defines(&plain).is_empty() && !plain.contains("\"defines\":{"),
+        "a unit with no define states no member"
     );
     // SAFETY: the context is not used again.
     unsafe { rx_ctx_free(ctx) };
@@ -377,7 +400,8 @@ fn a_merged_pair_states_each_member_of_a_target_as_the_library_of_that_target_di
     let (ctx, sink) = plain_kernel();
     let (lead, beside) = both(ctx, sink);
     let merged = KernelAnswer::from_json(
-        &aerie_lowering::lower::merge(&format!("[{lead},{beside}]")).unwrap(),
+        &aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &beside]))
+            .unwrap(),
     )
     .unwrap();
     let (device, host) = (
@@ -407,24 +431,8 @@ fn a_merged_pair_states_each_member_of_a_target_as_the_library_of_that_target_di
         &device.units[0].meta,
         &host.units[0].meta,
     );
-    assert_eq!(
-        (
-            &m.device_function,
-            &m.device_image_format,
-            &m.device_flags,
-            &m.launch.device_box
-        ),
-        (
-            &d.device_function,
-            &d.device_image_format,
-            &d.device_flags,
-            &d.launch.device_box
-        )
-    );
-    assert_eq!(
-        (&m.host_entry, &m.launch.host_box),
-        (&h.host_entry, &h.launch.host_box)
-    );
+    assert_eq!(m.record("cuda"), d.record("cuda"));
+    assert_eq!(m.record("host"), h.record("host"));
     // SAFETY: the context is not used again.
     unsafe { rx_ctx_free(ctx) };
 }
@@ -438,8 +446,11 @@ fn the_device_build_request_filled_from_the_merged_answer_carries_the_define_in_
 {
     let (ctx, sink) = plain_kernel();
     let (lead, beside) = both(ctx, sink);
-    let merged =
-        aerie_lowering::lower::merge(&format!("[{},{beside}]", with_device_define(&lead))).unwrap();
+    let merged = aerie_lowering::lower::merge(&merge_input::input(
+        &["cuda", "host"],
+        &[&with_device_define(&lead), &beside],
+    ))
+    .unwrap();
     let answer = KernelAnswer::from_json(&merged).unwrap();
     let defines: Vec<String> = answer.units[0]
         .defines
@@ -473,7 +484,7 @@ fn the_device_build_request_filled_from_the_merged_answer_carries_the_define_in_
     let ask = r#"{"target": "cuda", "options": {"arch": "sm_61"}, "opt_level": ""}"#;
     let machine = tool::machine(&aerie_cuda_lib::Cuda, ask).unwrap();
     let request = format!(
-        r#"{{"name": "k", "text": {text:?}, "machine": {machine}, "defines": [{}]}}"#,
+        r#"{{"name": "k", "text": {text:?}, "machine": {machine:?}, "defines": [{}]}}"#,
         defines.join(", ")
     );
     tool::build(&aerie_cuda_lib::Cuda, &request, &root).unwrap();

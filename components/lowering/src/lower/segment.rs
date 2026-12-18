@@ -42,6 +42,8 @@ pub(crate) struct Group {
     pub branches: Vec<String>,
     /// The unit that sweeps the stale samples, for a selector the kernel writes.
     pub sweep: Option<String>,
+    /// The `(role, name)` slots the selector reads in the kernel's walk, sorted.
+    pub selector_reads: Vec<(String, String)>,
 }
 
 /// The segmented split as a step: a kernel with a segmented dispatch becomes one pending unit per branch in order, and (for a
@@ -88,13 +90,12 @@ enum Find {
     Auto,
 }
 
-/// The segmented dispatch of a body and whether its selector is one no sink of the kernel writes, or none when the body has no
-/// segmented dispatch.
-fn split_of(
-    ctx: *mut Ctx,
-    member: &Member,
-    find: Find,
-) -> Result<Option<(SegmentedDispatch, bool)>, Refusal> {
+/// A segmented dispatch, whether its selector is one no sink of the kernel writes, and the `(role, name)` slots the selector reads.
+type Split = (SegmentedDispatch, bool, Vec<(String, String)>);
+
+/// The segmented dispatch of a body, whether its selector is one no sink of the kernel writes and the slots the selector reads, or
+/// none when the body has no segmented dispatch.
+fn split_of(ctx: *mut Ctx, member: &Member, find: Find) -> Result<Option<Split>, Refusal> {
     // the probe walk binds no declared plane but the correction planes, which a walk of a compensated accumulate needs
     let bare = Member {
         declared: corrections(&member.declared),
@@ -113,8 +114,13 @@ fn split_of(
         return Ok(None);
     };
     let fixed = selector_is_static(ctx, walk, split.index)?;
+    let reads = walk_of(ctx, walk)?
+        .selector_reads
+        .get(split.index)
+        .cloned()
+        .ok_or_else(|| fault("a dispatch listing without the dispatch"))?;
     // an automatic group gets units only when nothing writes its selector: the sweep of a moving selector is the segmented kernel's own
-    Ok(Some((split, fixed)).filter(|(_, fixed)| *fixed || find == Find::Segmented))
+    Ok(Some((split, fixed, reads)).filter(|(_, fixed, _)| *fixed || find == Find::Segmented))
 }
 
 /// The units a split lowers to and the group they form, or none when the kernel has no dispatch of the kind asked for.
@@ -124,7 +130,7 @@ fn branches(
     member: &Member,
     find: Find,
 ) -> Result<Option<(Vec<Pending>, Group)>, Refusal> {
-    let Some((split, fixed)) = split_of(ctx, member, find)? else {
+    let Some((split, fixed, selector_reads)) = split_of(ctx, member, find)? else {
         return Ok(None);
     };
     if !fixed && !matches!(request.body, Body::Plain(_)) {
@@ -144,6 +150,7 @@ fn branches(
             .map(|branch| format!("{}__k{branch}", request.name))
             .collect(),
         sweep: (!fixed).then(|| sweep_name(&request.name)),
+        selector_reads,
     };
     let mut units = vec![];
     for branch in 0..split.branches {
@@ -309,7 +316,7 @@ pub(super) fn sweep_request(
     let Body::Plain(member) = &request.body else {
         return Ok(None);
     };
-    let Some((split, false)) = split_of(ctx, member, Find::Segmented)? else {
+    let Some((split, false, _)) = split_of(ctx, member, Find::Segmented)? else {
         return Ok(None);
     };
     // SAFETY: the caller's context is not read elsewhere while the sweep's IR is made.
@@ -430,7 +437,7 @@ mod tests {
         };
         assert_eq!(status, RX_OK, "{:?}", unsafe { (*ctx).err.clone() });
         let request = KernelRequest::from_json(
-            r#"{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}, "facts": {"Host": "{}"}}"#,
+            r#"{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}, "facts": {"Host": "{}"}}"#,
         )
         .unwrap();
         let member = Member {

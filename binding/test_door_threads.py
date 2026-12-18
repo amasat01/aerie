@@ -187,7 +187,7 @@ def compile_leaves_other_threads_running(done, lib_path):
     ask = json.dumps({"target": "host", "options": {}, "opt_level": "O0", "root": root})
     machine = json.loads(c.backend_machine(lib, ask))
     assert machine["tools_absent"] is None, machine["tools_absent"]
-    unit = json.dumps({"name": "slow", "text": SLOW_UNIT, "machine": machine})
+    unit = json.dumps({"name": "slow", "text": SLOW_UNIT, "machine": json.dumps(machine)})
     ticks, window, outcome = [], [], []
     inside, stop = threading.Event(), threading.Event()
 
@@ -278,7 +278,7 @@ def state_counters_follow_their_builds(done, lib_path):
         for number in range(COUNTED_UNITS):
             name = f"counted_{own}_{number}"
             text = f'extern "C" int {name}() {{ return {number}; }}\n'
-            unit = json.dumps({"name": name, "text": text, "machine": machine})
+            unit = json.dumps({"name": name, "text": text, "machine": json.dumps(machine)})
             for _ in range(2):
                 c.backend_build(lib, unit, root)
 

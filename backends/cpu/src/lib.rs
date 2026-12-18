@@ -120,10 +120,9 @@ impl Backend for Cpu {
         &self,
         cards: &CardSet,
         toolkit: &Toolkit,
-        ask: &Json,
         options: &Json,
     ) -> Result<Vec<(String, Json)>, toolkit::Refusal> {
-        unit_build::default_options(cards, toolkit, ask, options)
+        unit_build::default_options(cards, toolkit, options)
     }
     fn stated_extras(&self, asked: &Json) -> Result<Vec<(String, Json)>, toolkit::Refusal> {
         unit_build::stated_extras(asked)
@@ -147,9 +146,6 @@ impl Backend for Cpu {
         root: &std::path::Path,
     ) -> Result<String, toolkit::Refusal> {
         unit_build::link(parts, set_text, name, root)
-    }
-    fn index_bytes(&self, defines: &[String]) -> Result<Option<i64>, Refusal> {
-        aerie_lowering::index_width::of_trees(trees::TREES, defines).map(Some)
     }
     fn host_compiler(&self) -> Option<&'static str> {
         Some("compiler")
@@ -201,6 +197,8 @@ pub fn table() -> &'static ObTable {
 mod tests {
     //! The host row of the manifest names its object by the vocabulary of a bundle manifest's formats.
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use toolkit::{ProbeAnswer, ProbeInput};
 
     /// A bundle manifest's formats are `ptx`, `cubin`, `fatbin` and `host`; its reader refuses any other word, so the
     /// host target's format, in the library and in the manifest beside it, is `host`.
@@ -214,6 +212,35 @@ mod tests {
         );
     }
 
+    /// Oracle: a probe counted under the host section's name. The default profile is read from the tools alone, so the machine ask
+    /// that follows is the one run of the ask: the host probe of a machine answer is not run to find a default.
+    #[test]
+    fn the_default_options_are_found_without_a_machine_run() {
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        #[allow(clippy::unnecessary_wraps, reason = "the signature of a probe")]
+        fn counted(_: &ProbeInput<'_>) -> Result<ProbeAnswer, toolkit::Refusal> {
+            RUNS.fetch_add(1, Ordering::Relaxed);
+            Ok(ProbeAnswer {
+                facts: rcore::json::J::Obj(vec![]),
+                blocked: None,
+            })
+        }
+        let toolkit = Toolkit::new(TOOL_TABLE, trees::TREES, Env::process())
+            .map(register)
+            .unwrap()
+            .with_probe(host::SECTION, counted);
+        if toolkit.found().unwrap().contains("\"tools_absent\":null") {
+            let cards = CardSet::new(&testing::shipped(), &[], &CARDS);
+            let added = unit_build::default_options(&cards, &toolkit, &Json::Obj(vec![])).unwrap();
+            assert_eq!(
+                added.len(),
+                1,
+                "a machine with a compiler defaults the profile"
+            );
+            assert_eq!(RUNS.load(Ordering::Relaxed), 0);
+        }
+    }
+
     /// Oracle: the toolkit's own answer for a machine with no compiler (`tools_absent` is a text); the ask for the default options
     /// of such a machine is answered with none, where it used to be refused as a bad request.
     #[test]
@@ -223,8 +250,7 @@ mod tests {
             .map(register)
             .unwrap();
         let cards = CardSet::new(&testing::shipped(), &[], &CARDS);
-        let ask = Json::Obj(vec![]);
-        let added = unit_build::default_options(&cards, &toolkit, &ask, &Json::Obj(vec![]));
+        let added = unit_build::default_options(&cards, &toolkit, &Json::Obj(vec![]));
         assert_eq!(added.unwrap(), vec![]);
     }
 }

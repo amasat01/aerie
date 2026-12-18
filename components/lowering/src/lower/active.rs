@@ -2,7 +2,7 @@
 //! the map plane and the count plane, and the unit carries the binding of each so the launch runs only the listed samples.
 use super::request::{DeclaredSlot, IndexSet, KernelRequest};
 use super::{canonical, leaf_slots, Cards, Pending};
-use aether_writers::contract::types::{Active, Dtype, Guard, MapBits, Role};
+use aether_writers::contract::types::{Active, Dtype, Guard, MapBits, MapFault, Role};
 use aether_writers::refuse::{bad, not_written, Refusal};
 use aether_writers::spell::binding_name;
 use raptor_ir::record::Ctx;
@@ -11,6 +11,8 @@ use raptor_ir::record::Ctx;
 pub(super) const MAP_PLANE: &str = "active_map";
 /// The plane that holds the number of listed samples.
 pub(super) const COUNT_PLANE: &str = "active_count";
+/// The plane of the fault cells a range-checked read of a caller's map claims: the unit declares it, the door makes it.
+pub(super) const FAULT_PLANE: &str = "active_fault";
 
 /// The roles a walk's leaves are re-declared with: a written output and a row sum's companion are not leaves.
 const LEAF_ROLES: [Role; 7] = [
@@ -36,7 +38,8 @@ fn index_set(request: &KernelRequest) -> IndexSet {
     })
 }
 
-/// The planes a unit that reads the kernel's index set binds: the map (none for a prefix) and the count.
+/// The planes a unit that reads the kernel's index set binds: the map (none for a prefix), the count, and the fault cells of a
+/// caller's map.
 pub(super) fn index_planes(request: &KernelRequest) -> Vec<DeclaredSlot> {
     let IndexSet { bits, prefix } = index_set(request);
     let map = (!prefix).then(|| {
@@ -49,7 +52,26 @@ pub(super) fn index_planes(request: &KernelRequest) -> Vec<DeclaredSlot> {
     });
     map.into_iter()
         .chain([DeclaredSlot::lookup(COUNT_PLANE, Dtype::Uint32)])
+        .chain(caller_map(request).then(fault_plane))
         .collect()
+}
+
+/// Whether the unit reads a map the caller builds (not a prefix, not the set the runtime fills): its map read is range-checked.
+pub(super) fn caller_map(request: &KernelRequest) -> bool {
+    request.kind.lanes.is_some_and(|lanes| !lanes.prefix)
+}
+
+/// Whether the slot `name` of a unit of `request` is the fault cells the door makes: the name is reserved only under a caller's map,
+/// so a parameter of that name elsewhere is the caller's own.
+pub(super) fn is_fault_cells(request: &KernelRequest, name: &str) -> bool {
+    caller_map(request) && name == FAULT_PLANE
+}
+
+/// The fault cells of a caller's map: two 64-bit words (the violated slot, the offending word), one for the whole unit.
+fn fault_plane() -> DeclaredSlot {
+    let mut slot = DeclaredSlot::lookup(FAULT_PLANE, Dtype::I64);
+    slot.shape = vec![2];
+    slot
 }
 
 /// The step: every unit of a kernel whose kind reads an index map gets the map and count planes declared and its active set.
@@ -127,7 +149,7 @@ fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result
     let reserved: &[&str] = if prefix {
         &[COUNT_PLANE]
     } else {
-        &[MAP_PLANE, COUNT_PLANE]
+        &[MAP_PLANE, COUNT_PLANE, FAULT_PLANE]
     };
     if let Some(taken) = leaves
         .iter()
@@ -152,6 +174,19 @@ fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result
             .cloned(),
     );
     unit.member.declared = declared;
+    let fault = if caller_map(request) {
+        let (walk, _) = canonical(ctx, &unit.member)?;
+        let at = leaf_slots(ctx, walk)?
+            .iter()
+            .position(|slot| slot.name == MAP_PLANE)
+            .ok_or_else(|| bad(format!("{name:?}: the walk lost the index map plane")))?;
+        Some(MapFault {
+            binding: binding_name("lookup", 1, FAULT_PLANE)?,
+            map_slot: i64::try_from(at).map_err(|_| bad("a slot ordinal out of range"))?,
+        })
+    } else {
+        None
+    };
     unit.active = Some(Active {
         map_binding: if prefix {
             None
@@ -162,6 +197,7 @@ fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result
         group: request.group,
         map_bits: if prefix { MapBits::B32 } else { bits },
         lane_set: lane_set.is_some() && (prefix || bits == MapBits::B32),
+        fault,
     });
     Ok(unit)
 }

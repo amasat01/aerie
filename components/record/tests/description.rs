@@ -83,6 +83,21 @@ fn a_stage_description_is_held_to_the_same_members() {
 }
 
 #[test]
+fn a_stage_that_states_no_description_is_refused() {
+    let stage = common::description("k_1", "lib", &["host"], None);
+    let text = common::description("k", "lib", &["host"], Some(stage)).to_json();
+    let planted = edited(
+        &text,
+        r#""stages":[{"kernel":"k_1","description":"#,
+        r#""stages":[{"kernel":"k_1","held":"#,
+    );
+    assert_eq!(
+        refusal(&planted),
+        "a unit description's stage states no description"
+    );
+}
+
+#[test]
 fn a_box_under_launch_is_refused_naming_its_place() {
     let text = common::description("k", "lib", &["host"], None).to_json();
     let planted = edited(

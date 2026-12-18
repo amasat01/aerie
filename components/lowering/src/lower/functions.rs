@@ -1,5 +1,5 @@
 //! The function table of a unit: the functions its walk calls, each after the functions its body calls, as the writers take them.
-use super::request::DeclaredSlot;
+use super::request::{DeclaredSlot, PlaneFacts};
 use super::{declared_leaf, fault, typed_walk, walk_of, walk_refusal, DTYPES};
 use aether_writers::contract::types::{
     FunctionBody, FunctionParam, FunctionUnit, Role, TracedBody,
@@ -202,6 +202,7 @@ fn traced_body(
         zeroed: false,
         counts: None,
         like: None,
+        facts: PlaneFacts::default(),
         winner_of: None,
         companion_of: None,
     };

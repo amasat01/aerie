@@ -66,7 +66,7 @@ pub fn machine<B: Backend>(backend: &B, ask: &str) -> Result<String, toolkit::Re
             .map(|(option, ask)| (*option, toolkit.ask_from_env(ask)))
             .collect::<Vec<_>>(),
     );
-    let (level, options) = resolved_ask(backend, toolkit, &ask, level, options)?;
+    let (level, options) = resolved_ask(backend, toolkit, level, options)?;
     known_level(backend, toolkit, &level, from_env)?;
     let level = level.as_str();
     let terms = vec![
@@ -140,7 +140,6 @@ pub fn tool_ask<B: Backend>(backend: &B, ask: &Json, options: &Json, terms: Vec<
 fn resolved_ask<B: Backend>(
     backend: &B,
     toolkit: &Toolkit,
-    ask: &Json,
     level: String,
     options: Json,
 ) -> Result<(String, Json), toolkit::Refusal> {
@@ -155,7 +154,7 @@ fn resolved_ask<B: Backend>(
     let Json::Obj(mut members) = options else {
         return Ok((level, options));
     };
-    let added = backend.default_options(&cards, toolkit, ask, &Json::Obj(members.clone()))?;
+    let added = backend.default_options(&cards, toolkit, &Json::Obj(members.clone()))?;
     members.extend(added);
     Ok((level, in_name_order(Json::Obj(members))))
 }
@@ -236,8 +235,9 @@ pub fn facts_for<B: Backend>(backend: &B, machine: &Json) -> Result<String, Fail
 }
 
 /// The request of a lowering with its facts: a request that states `facts` (the replay tools, recorded corpora) is lowered as it
-/// is, its `machine` member dropped; one that states `machine` for the library's target gets the facts answer derived from it;
-/// one that states neither is refused by name.
+/// is, its `machine` member dropped; one that states `machine` for the library's target gets the facts answer derived from it,
+/// and keeps the library's own machine answer as text, which the answer hands on into the build asks; one that states neither is
+/// refused by name.
 ///
 /// # Errors
 /// Refuses a request that is not JSON, states neither member, or whose machine has no answer for the library's target.
@@ -265,6 +265,7 @@ pub fn with_facts<B: Backend>(backend: &B, request: &str) -> Result<String, Refu
     let answer = facts_for(backend, own).map_err(Failed::refusal)?;
     backend.with_facts_request(own, &answer, parts)?;
     parts.push(("facts".into(), Json::Obj(vec![(target, Json::Str(answer))])));
+    parts.push(("machine".into(), Json::Str(own.to_text())));
     Ok(json.to_text())
 }
 
@@ -278,26 +279,30 @@ pub fn strings(j: Option<&Json>) -> Vec<String> {
     })
 }
 
-/// Builds one unit: `{"name", "text", "machine", "defines"?}` in; the toolkit's answer out with what a caller publishes and links
-/// from it: `artifact` (the object's file name), `source` (the source's), `format`, `seconds`, `files` (name to path) and
-/// `link_recipe`, the opaque instructions the link needs, which the caller hands back untouched in `parts`. The build itself is the
-/// backend's ([`Backend::build_unit`]).
+/// Builds one unit from the ask the merge made for it: `{"name", "text", "machine", "defines"?}` and the members the merge states
+/// besides (`key`, `meta`, `opt_level`, `block`), which the build does not read: `machine` is the text of the library's machine
+/// answer, `defines` the list the compile gets. The answer is the toolkit's with what a caller publishes and links from it:
+/// `artifact` (the object's file name), `source` (the source's), `format`, `seconds`, `files` (name to path) and `link_recipe`, the
+/// opaque instructions the link needs, which the caller hands back untouched in `parts`. The build itself is the backend's
+/// ([`Backend::build_unit`]).
 ///
 /// # Errors
-/// Refuses a request without a machine, a machine for another target, and what the tool side refuses.
+/// Refuses an ask without a machine or whose machine is not the text of an answer, a machine for another target, and what the
+/// tool side refuses.
 pub fn build<B: Backend>(
     backend: &B,
     request: &str,
     root: &Path,
 ) -> Result<String, toolkit::Refusal> {
     let req = parse("the build request", request)?;
-    let machine = req
-        .get("machine")
-        .ok_or_else(|| refuse("build: the request carries no `machine`"))?;
-    if let Some(reason) = text(machine, "tools_absent") {
+    let machine = text(&req, "machine").ok_or_else(|| {
+        refuse("build: the request carries no `machine` (the text of the machine answer)")
+    })?;
+    let machine = parse("the build request's machine", machine)?;
+    if let Some(reason) = text(&machine, "tools_absent") {
         return Err(toolkit::Refusal::new(toolkit::Kind::ToolAbsent, reason));
     }
-    backend.build_unit(&req, machine, root)
+    backend.build_unit(&req, &machine, root)
 }
 
 /// Links the library `name` of a set: `parts` are the build answers as given, `set_text` the text of the set. The link is the

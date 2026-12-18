@@ -475,7 +475,6 @@ fn set_text_of(answers: &str) -> Result<String, Refusal> {
     let mut input = String::new();
     json_text(
         &Json::Obj(vec![
-            ("v".into(), Json::Num("1".into())),
             ("units".into(), Json::Arr(metas)),
             ("answers".into(), Json::Arr(counts)),
         ]),

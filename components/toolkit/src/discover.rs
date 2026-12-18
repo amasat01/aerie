@@ -90,6 +90,8 @@ pub struct Tool {
     pub identity: String,
     /// The probe results by probe name.
     pub facts: Vec<(String, J)>,
+    /// What each probe that did not run said, by probe name: its command, the tool's complaint and the tool's way out.
+    pub failed: Vec<(String, String)>,
 }
 
 /// Every tool of a table, in the table's order.
@@ -470,17 +472,21 @@ fn describe(
     };
     let digest = &sha256::hex(format!("{}\0{text}", real.display()).as_bytes())[..16];
     let identity = format!("{}||{first}||{digest}", path.display());
-    let mut facts = vec![];
+    let (mut facts, mut failed) = (vec![], vec![]);
     for p in spec.get("probes").map_or(&[][..], J::arr) {
         let name = wire::text(p, "name", "probe")?;
-        let answer = probe(
-            path,
-            &wire::texts(p, "args", "probe")?,
-            env,
-            passed,
-            answers,
-        )
-        .ok();
+        let probe_args = wire::texts(p, "args", "probe")?;
+        let answer = match probe(path, &probe_args, env, passed, answers) {
+            Ok(text) => Some(text),
+            Err(why) => {
+                let command = format!("{} {}", path.display(), probe_args.join(" "));
+                failed.push((
+                    name.to_string(),
+                    format!("$ {command}\n{why}\n{}", fix(spec)),
+                ));
+                None
+            }
+        };
         facts.push((
             name.to_string(),
             read_probe(p, answer.as_deref(), grammars)?,
@@ -490,6 +496,7 @@ fn describe(
         path: path.to_path_buf(),
         identity,
         facts,
+        failed,
     }))
 }
 
@@ -592,7 +599,7 @@ fn tool_dir(machine: &Machine, name: &str) -> Done<PathBuf> {
         })
 }
 
-/// The stated record of one tool: its path, identity and probe facts.
+/// The stated record of one tool: its path, identity and probe facts, and what each probe that did not run said (`failed`).
 #[must_use]
 pub fn stated(tool: &Tool) -> J {
     let mut pairs = vec![
@@ -600,6 +607,13 @@ pub fn stated(tool: &Tool) -> J {
         ("identity", wire::s(&tool.identity)),
     ];
     pairs.extend(tool.facts.iter().map(|(k, v)| (k.as_str(), v.clone())));
+    if !tool.failed.is_empty() {
+        let failed = tool
+            .failed
+            .iter()
+            .map(|(k, why)| (k.as_str(), wire::s(why)));
+        pairs.push(("failed", wire::obj(failed.collect())));
+    }
     wire::obj(pairs)
 }
 

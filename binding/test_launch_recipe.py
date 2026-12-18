@@ -6,7 +6,6 @@ own fixture units; the oracles are the NumPy formula of each kernel and math.fsu
 
 import math
 import os
-import struct
 import sys
 import threading
 
@@ -30,11 +29,6 @@ N = 1000
 def digest(byte):
     """The 32-byte digest of a fixture unit: its one byte repeated."""
     return bytes([byte]) * o.EG_DIGEST_BYTES
-
-
-def uniform(value):
-    """A float64 uniform as the bytes of its slot's dtype."""
-    return struct.pack("<d", value)
 
 
 def call(number, shapes, *operands, **options):
@@ -73,7 +67,7 @@ def check_formula(door, done):
     """Rows (a) and (b): a kernel called eagerly, under jit and under vmap equals its formula."""
     kernel = Kernel(door, "axpb", 0xA1, N)
     a, b = 2.5, -1.25
-    door.bind(kernel.plan, [], [], [kernel.slot["a"], kernel.slot["b"]], [uniform(a), uniform(b)])
+    door.bind(kernel.plan, [], [], [kernel.slot["a"], kernel.slot["b"]], [a, b])
     number = door.launch_recipe(kernel.plan, [kernel.slot["x"]], [kernel.slot["y"]])
     x = np.random.default_rng(3).standard_normal(N)
     want = a * x + b
@@ -96,34 +90,31 @@ def check_formula(door, done):
 
 
 def check_plan_after_call(door, done, raises):
-    """Row: a plan of a launch recipe stays bound to buffers the framework took back, so Python
-    does not launch, clear or run it, before or after the recipe is freed.
+    """Row: a call unbinds the buffers the framework took back, so Python cannot reach them.
+
+    The plan keeps its uniforms, a launch from Python is refused naming the unbound slot, and the
+    next call binds the new buffers again.
     """
     kernel = Kernel(door, "axpb", 0xA1, N)
-    door.bind(
-        kernel.plan, [], [], [kernel.slot["a"], kernel.slot["b"]], [uniform(2.0), uniform(1.0)]
-    )
+    door.bind(kernel.plan, [], [], [kernel.slot["a"], kernel.slot["b"]], [2.0, 1.0])
     number = door.launch_recipe(kernel.plan, [kernel.slot["x"]], [kernel.slot["y"]])
     x = np.arange(float(N))
-    (got,) = call(number, [((N,), np.float64)], jnp.asarray(x))
-    assert (np.asarray(got) == 2.0 * x + 1.0).all()
-    uses = (
-        ("launch", lambda: door.launch(kernel.plan)),
-        ("launch_block", lambda: door.launch_block(kernel.plan, 1)),
-        ("clear", lambda: door.clear(kernel.plan, [kernel.slot["y"]])),
-        ("runner_new", lambda: door.runner_new([kernel.plan], 1)),
-    )
-
-    def refused(when):
-        """Check that every use of the plan is refused by name."""
-        for what, use in uses:
-            error = raises(ValueError, use, f"{what}: the plan of a launch recipe {when}")
-            assert "served a launch recipe" in str(error), str(error)
-
-    refused("while the recipe stands")
+    for _ in range(2):
+        (got,) = call(number, [((N,), np.float64)], jnp.asarray(x))
+        assert (np.asarray(got) == 2.0 * x + 1.0).all()
+        error = raises(
+            o.BadRequest, lambda: door.launch(kernel.plan), "launch: a plan after a recipe call"
+        )
+        assert f"slot {kernel.slot['y']} " in str(error), str(error)
+        assert door.error() == str(error), (door.error(), str(error))
+        error = raises(
+            o.BadRequest,
+            lambda: door.unbind(kernel.plan, [kernel.slot["x"]]),
+            "unbind: a slot the recipe call already unbound",
+        )
+        assert "is unbound" in str(error), str(error)
     door.launch_recipe_free(number)
-    refused("after it is freed")
-    done.append("launch_recipe: a plan bound to the framework's buffers is refused by name")
+    done.append("launch_recipe: a call leaves the framework's buffers unbound, the next call binds")
     kernel.close()
 
 
@@ -219,7 +210,7 @@ def check_state(door, done, raises):
 def check_refusals(door, done, raises):
     """Rows (e) and (g): the refusals, each by name, and a freed recipe."""
     kernel = Kernel(door, "axpb", 0xA1, N)
-    door.bind(kernel.plan, [], [], [2, 3], [uniform(1.0), uniform(0.0)])
+    door.bind(kernel.plan, [], [], [2, 3], [1.0, 0.0])
     slot = kernel.slot
     number = door.launch_recipe(kernel.plan, [slot["x"]], [slot["y"]])
     shape = [((N,), np.float64)]
@@ -280,9 +271,7 @@ def check_refusals(door, done, raises):
 def check_key(door, done, raises):
     """Row (h): a recipe registered under the caller's key is called by that key and no other."""
     kernel = Kernel(door, "axpb", 0xA1, N)
-    door.bind(
-        kernel.plan, [], [], [kernel.slot["a"], kernel.slot["b"]], [uniform(2.0), uniform(1.0)]
-    )
+    door.bind(kernel.plan, [], [], [kernel.slot["a"], kernel.slot["b"]], [2.0, 1.0])
     slot = kernel.slot
     key = (1 << 62) + 5
     assert door.launch_recipe(kernel.plan, [slot["x"]], [slot["y"]], key=key) == key
@@ -317,7 +306,7 @@ def check_threads(door, done):
     """Row (f): two threads calling one recipe get what each asked for."""
     kernel = Kernel(door, "axpb", 0xA1, N)
     a, b = 3.0, 0.5
-    door.bind(kernel.plan, [], [], [kernel.slot["a"], kernel.slot["b"]], [uniform(a), uniform(b)])
+    door.bind(kernel.plan, [], [], [kernel.slot["a"], kernel.slot["b"]], [a, b])
     number = door.launch_recipe(kernel.plan, [kernel.slot["x"]], [kernel.slot["y"]])
     shape = [((N,), np.float64)]
     failures = []

@@ -1,6 +1,6 @@
 //! The fused step: lanes written one after the other in one body, each in a scope of its own, as one unit. The unit's walk binds
 //! every slot each lane binds, so that the fused entry has the signature of all its lanes.
-use super::request::{DeclaredSlot, LaneAxis, Member};
+use super::request::{DeclaredSlot, LaneAxis, Member, PlaneFacts};
 use super::{
     canonical, carries_no_forced_access, held_exempt, merge_slot, typed_walk, walk_of, Pending,
 };
@@ -36,6 +36,7 @@ fn bound_slots(ctx: *mut Ctx, lane: &Member) -> Result<Vec<DeclaredSlot>, Refusa
                 .find(|(count, _)| *count == slot.name)
                 .map(|(_, of)| of.clone()),
             like: None,
+            facts: PlaneFacts::default(),
             winner_of: winners
                 .iter()
                 .find(|(winner, _)| *winner == slot.name)

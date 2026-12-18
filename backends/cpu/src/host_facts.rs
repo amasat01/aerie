@@ -197,12 +197,17 @@ pub fn host_fusion(cards: &CardSet, answer: &str) -> Result<FusionRow, Failed> {
 /// Whether the compiler of a stated machine is GCC proper, as the macros the compiler predefines said when the machine was asked.
 ///
 /// # Errors
-/// Refuses a machine that does not state it: no compiler was found, or its macros could not be read.
+/// Refuses a machine that does not state it: no compiler was found, or its macros could not be read, in which case what the compiler
+/// said comes first.
 pub fn is_gcc(stated: &Stated) -> Result<bool, Failed> {
     stated.gcc.ok_or_else(|| {
-        Failed::Bad(
-            "stated machine: the compiler family is not stated (no compiler, or its predefined macros could not be read)".into(),
-        )
+        let said = stated
+            .family_failed
+            .as_ref()
+            .map_or(String::new(), |why| format!("{why}\n"));
+        Failed::Bad(format!(
+            "{said}stated machine: the compiler family is not stated (no compiler, or its predefined macros could not be read)"
+        ))
     })
 }
 

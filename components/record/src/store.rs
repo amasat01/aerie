@@ -273,12 +273,12 @@ pub fn publish(inputs: &str, folder: &Path) -> Result<String, Refusal> {
 /// Writes `draft` into `folder` whole, or answers the whole build already there.
 fn place(draft: Draft, folder: &Path, store: Option<&Layout>) -> Result<String, Refusal> {
     if let Some(answer) = present(folder)? {
-        clear_left(folder, store);
-        return Ok(answer);
+        return held(&draft.record.key, folder, answer, store);
     }
     let parent = folder.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| Refusal::io(&parent.display().to_string(), &e))?;
     let private = sibling(folder, "part");
+    let key = draft.record.key.clone();
     let written = draft.write(&private);
     // another publisher may have placed the folder (and removed this one's private folder as a leftover) meanwhile
     let placed = written.and_then(|_| {
@@ -292,10 +292,34 @@ fn place(draft: Draft, folder: &Path, store: Option<&Layout>) -> Result<String, 
         let _ = std::fs::remove_dir_all(&private);
     }
     if let Err(why) = placed {
-        return present(folder)?.ok_or(why);
+        return match present(folder)? {
+            Some(answer) => held(&key, folder, answer, store),
+            None => Err(why),
+        };
     }
     clear_left(folder, store);
     published(folder)
+}
+
+/// The `answer` of the build `folder` holds, when that build is the one of `key`.
+///
+/// # Errors
+/// An `io` refusal naming both keys when the folder holds another build.
+fn held(
+    key: &str,
+    folder: &Path,
+    answer: String,
+    store: Option<&Layout>,
+) -> Result<String, Refusal> {
+    let present = BuildRecord::from_json(&answer)?.key;
+    if present != key {
+        return Err(io(format!(
+            "{}: holds the build {present}, not {key}; publish into another folder",
+            folder.display()
+        )));
+    }
+    clear_left(folder, store);
+    Ok(answer)
 }
 
 /// Removes the private folders publishes of `folder`'s key left beside it (a killed publish leaves one), when `folder`
@@ -651,9 +675,14 @@ fn built_unit(units: &mut [UnitRecord], call: &J, build: &J) -> Result<String, R
         .ok_or_else(|| bad("build call's unit"))?;
     let ask = call.get("ask").ok_or_else(|| bad("build call's ask"))?;
     let target = ask
-        .get("target")
+        .get("key")
         .and_then(J::str)
-        .ok_or_else(|| bad("build call's target"))?;
+        .ok_or_else(|| bad("build call's key"))?;
+    let machine = ask
+        .get("machine")
+        .and_then(J::str)
+        .and_then(|text| parse(text).ok())
+        .ok_or_else(|| bad("build call's machine (the text of a machine answer)"))?;
     let unit = units.iter_mut().find(|u| u.name == name).ok_or_else(|| {
         Refusal::bad_request(format!(
             "the build call of unit {} names no unit of the answer",
@@ -681,11 +710,7 @@ fn built_unit(units: &mut [UnitRecord], call: &J, build: &J) -> Result<String, R
             .to_string(),
         figures: member("figures"),
         measured: member("launch"),
-        stated: ask
-            .get("machine")
-            .and_then(|m| m.get("stated"))
-            .cloned()
-            .unwrap_or(J::Null),
+        stated: machine.get("stated").cloned().unwrap_or(J::Null),
     });
     Ok(name.to_string())
 }

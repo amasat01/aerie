@@ -34,12 +34,14 @@ pub struct Stated {
     pub gcc: Option<bool>,
     /// The release of a GCC compiler as `major.minor`, as its predefined macros say.
     pub gcc_release: Option<String>,
+    /// What the compiler said when its predefined macros could not be read: the command, its complaint and the way out.
+    pub family_failed: Option<String>,
     /// What the masked-call witness did on the compiler: `fixed`, `miscompile` or `unrun`; none counts as `unrun`.
     pub masked_call_witness: Option<String>,
 }
 
 /// The stated host machine of its JSON record (`isa`, `vector_isa`, `l1d_bytes`, `l2_bytes`, `cache_source`, `host_profile`,
-/// `headers`, `opt_level`, `gcc`, `gcc_release`, `masked_call_witness`, each optional); a key outside these, a value of the wrong kind and a
+/// `headers`, `opt_level`, `gcc`, `gcc_release`, `family_failed`, `masked_call_witness`, each optional); a key outside these, a value of the wrong kind and a
 /// cache record with a part missing are refused by name.
 pub fn read_stated(record: &Json) -> Result<Stated, Failed> {
     stated_closed(
@@ -55,6 +57,7 @@ pub fn read_stated(record: &Json) -> Result<Stated, Failed> {
             "opt_level",
             "gcc",
             "gcc_release",
+            "family_failed",
             "masked_call_witness",
         ],
     )?;
@@ -92,6 +95,7 @@ pub fn read_stated(record: &Json) -> Result<Stated, Failed> {
             }
         },
         gcc_release: stated_text(record, "gcc_release")?,
+        family_failed: stated_text(record, "family_failed")?,
         masked_call_witness: stated_text(record, "masked_call_witness")?,
     })
 }

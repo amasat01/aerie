@@ -37,9 +37,10 @@ fn inputs(work: &Path) -> String {
             ("launch".into(), parse(r#"{"registers":32}"#).unwrap()),
         ])
     };
+    // the ask as the merge makes it: the step's target id under `key`, the machine answer as its text
     let call = |aerie: &str, target: &str| {
         parse(&format!(
-            r#"{{"aerie":"{aerie}","unit":"k","ask":{{"name":"k","target":"{target}","machine":{{"key":"m","stated":{{"cores":14}}}}}}}}"#
+            r#"{{"aerie":"{aerie}","unit":"k","ask":{{"name":"k","key":"{target}","machine":"{{\"key\":\"m\",\"stated\":{{\"cores\":14}}}}"}}}}"#
         ))
         .unwrap()
     };
@@ -194,6 +195,24 @@ fn a_second_publish_of_one_key_writes_nothing_and_answers_the_first() {
         std::fs::read(folder.join("k.c")).unwrap(),
         b"int k(void) { return 0; }"
     );
+}
+
+#[test]
+fn a_publish_into_a_folder_holding_another_build_is_refused_by_both_keys_and_writes_nothing() {
+    let (root, folder, answer) = one_build("other_key");
+    let other = "d4".repeat(32);
+    let draft = inputs(&root.join("work")).replace(&"c3".repeat(32), &other);
+    let why = publish(&draft, &folder).expect_err("refused");
+    assert_eq!(why.kind, Kind::Io);
+    assert_eq!(
+        why.message,
+        format!(
+            "{}: holds the build {}, not {other}; publish into another folder",
+            folder.display(),
+            "c3".repeat(32)
+        )
+    );
+    assert_eq!(published(&folder).unwrap(), answer);
 }
 
 #[test]
@@ -366,7 +385,7 @@ fn inputs_that_disagree_are_refused_by_name() {
         why.message
     };
     assert_eq!(
-        refused(&text.replacen(r#""target":"dev""#, r#""target":"far""#, 1)),
+        refused(&text.replacen(r#""key":"dev""#, r#""key":"far""#, 1)),
         "the build of unit 'k' is for target 'far', which its description does not state"
     );
     assert_eq!(

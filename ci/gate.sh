@@ -6,7 +6,7 @@
 # skips, saying so, when the interpreter is absent; the default is the macOS command line tools' one). The siblings ../raptor and ../aether are inputs (RAPTOR names the first);
 # every leg that builds first builds the contract's static libraries in it (raptor_ir, raptor_wings, raptor_support; a no-op when current), so no prior build is needed.
 # Eagle source root (AERIE_EAGLE_SRC), the one input of the runtime: a checkout of eagle that holds eagle/door/ (the door's header, its source
-# list sources.txt and its sources) and plugin/ (the DLPack header). The cpu library is built from its host group, the binding is compiled against its header,
+# list sources.txt and its sources) and plugin/ (the DLPack header). The list names each source with its group and each group with its flags; the cpu library is built from the groups core, host and absent, the cuda library from core, host and device, the binding is compiled against its header,
 # and the libraries embed the headers it holds. The binding and tidy legs refuse by name a root that lacks one of eagle/door/eg_door.h, eagle/door/sources.txt
 # and plugin/dlpack.h. The build also needs CXX (a C++23 compiler; the cpu library links no threading runtime: the exports leg refuses one)
 # and the raptor sibling's cpu facts and host door rows (RAPTOR);

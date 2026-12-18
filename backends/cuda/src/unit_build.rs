@@ -217,9 +217,6 @@ fn build_device(
         &facts_for(backend, machine).map_err(|f| refuse(String::from(f)))?,
     )?;
     let (name, unit, defines, form) = device_unit(req, machine, &facts)?;
-    let index_bytes = backend
-        .index_bytes(&strings(req.get("defines")))
-        .map_err(|why| refuse(why.reason))?;
     let answer = wire::parse(
         "the toolkit's answer",
         &backend.toolkit()?.build(&wire::render(&unit), root)?,
@@ -254,10 +251,6 @@ fn build_device(
         ("artifact", wire::s(&image)),
         ("source", wire::s(&source)),
         ("format", wire::s(&form)),
-        (
-            "index_bytes",
-            index_bytes.map_or(J::Null, |bytes| wire::n(bytes.unsigned_abs())),
-        ),
         ("key", answer.get("key").cloned().unwrap_or_else(null)),
         ("hit", answer.get("hit").cloned().unwrap_or_else(null)),
         (

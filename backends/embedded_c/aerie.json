@@ -1,13 +1,11 @@
 {
   "name": "embedded_c",
   "version": "@VERSION@",
-  "door": @DOOR@,
   "targets": [
     {
       "request": "embedded-c",
-      "target": "Host",
       "about": "freestanding C source, header and report of a kernel for an embedded build",
-      "device": false,
+      "cut": "follows",
       "entry": "source",
       "format": "c"
     }
