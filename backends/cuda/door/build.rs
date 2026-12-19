@@ -16,6 +16,7 @@
 
 use std::path::{Path, PathBuf};
 use toolkit::door_sources::{self, Compile, Group, List};
+use toolkit::facts_header::{write_headers, Headers};
 
 mod gencode;
 use gencode::gencode;
@@ -27,13 +28,12 @@ use toolkit::inputs::{self, Input, Stated};
 const SERVED_ARCHS: [u32; 4] = [61, 70, 80, 90];
 /// The one source that reads the row tables.
 const ROWS_SOURCE: &str = "Context.cpp";
-/// The host facts header every C++ source is compiled with, from the folder that holds the checkouts (a file of the stated crate
-/// `raptor/rs/wings`).
-const HOST_FACTS: &str = "raptor/rs/wings/cards/cpu/raptor_facts.h";
-/// The device facts header the `.cu` source is compiled with.
-const DEVICE_FACTS: &str = "raptor/rs/wings/cards/cuda/raptor_facts.h";
-/// The row tables of a runtime with a device group.
-const ROWS: &str = "raptor/rs/wings/cards/door/host_device/eagle_door_rows.h";
+/// The host variant, from the folder that holds the checkouts: the host numbers the cpu library shares. The host facts header
+/// every C++ source is compiled with, the device facts header the `.cu` source is compiled with and the row tables of a runtime
+/// with a device group are made from it and from the library's own card into this build's output folder.
+const HOST_CARD: &str = "aerie/variants/host/host.json";
+/// The library's own card, in its own folder (the door package sits one folder below it).
+const DEVICE_CARD: &str = "facts/cuda.json";
 
 /// What the build reads, each path checked to exist when this is made.
 struct Build {
@@ -45,6 +45,8 @@ struct Build {
     root: PathBuf,
     /// The library's stated inputs.
     stated: Stated,
+    /// The generated headers of this build.
+    headers: Headers,
 }
 
 /// The path `path`, or a refusal naming the missing entry.
@@ -62,17 +64,9 @@ impl Build {
     /// The include flag of every stated header root the runtime's sources include by their checkout's name, and the root of
     /// raptor's integer header (`raptor_integers.h`), which both include.
     fn roots(&self) -> Vec<String> {
-        self.stated
-            .lines
+        inputs::include_roots(&self.stated, &self.root)
             .iter()
-            .filter_map(|input| match input {
-                Input::Tree { name, path }
-                    if ["aether", "eagle", "raptor"].contains(&name.as_str()) =>
-                {
-                    Some(format!("-I{}", self.root.join(path).display()))
-                }
-                _ => None,
-            })
+            .map(|folder| format!("-I{}", folder.display()))
             .collect()
     }
 
@@ -92,7 +86,7 @@ impl Build {
     /// group sees the CUDA headers, the one source that reads the row tables gets them, and every other source is host code
     /// with the flags of its group.
     fn compiles(&self, list: &List, door: &Path, out: &Path) -> Vec<Compile> {
-        let host_facts = existing(self.root.join(HOST_FACTS), "the host facts header");
+        let host_facts = self.headers.host.join("raptor_facts.h");
         let flags_of = |group: Group| -> Vec<String> {
             list.flags_of(group)
                 .unwrap_or_else(|| {
@@ -104,7 +98,7 @@ impl Build {
                 .chain(self.roots())
                 .collect()
         };
-        let rows = existing(self.root.join(ROWS), "the host and device row tables");
+        let rows = self.headers.rows.clone();
         let device_code: Vec<String> = ["-std=c++20", "-O2"]
             .map(ToString::to_string)
             .into_iter()
@@ -123,10 +117,14 @@ impl Build {
                 ]
                 .map(ToString::to_string),
             )
-            .chain(force_include(&existing(
-                self.root.join(DEVICE_FACTS),
-                "the device facts header",
-            )))
+            .chain(force_include(
+                &self
+                    .headers
+                    .device
+                    .as_ref()
+                    .expect("the build writes the device header")
+                    .join("raptor_facts.h"),
+            ))
             .chain(self.roots())
             .collect();
         let nvcc = existing(self.toolkit.join("bin/nvcc"), "the toolkit's nvcc");
@@ -216,7 +214,15 @@ fn main() {
         .expect("the door package sits four folders below the checkouts")
         .to_path_buf();
     let list_file = here.parent().unwrap().join("inputs.txt");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let headers = write_headers(
+        &root.join(HOST_CARD),
+        Some(&here.parent().unwrap().join(DEVICE_CARD)),
+        &out.join("generated"),
+    )
+    .unwrap_or_else(|why| panic!("{why}"));
     let build = Build {
+        headers,
         stated: inputs::read_stated(&list_file, &root).unwrap_or_else(|why| panic!("{why}")),
         cxx: std::env::var("CXX")
             .expect("CXX names the C++23 compiler, also the host compiler of nvcc"),
@@ -232,7 +238,6 @@ fn main() {
         &std::fs::read_to_string(&list_path).expect("the runtime's sources.txt"),
     )
     .unwrap_or_else(|why| panic!("{why}"));
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let compiles = build.compiles(&list, list_path.parent().unwrap(), &out);
     let parallel = std::env::var("NUM_JOBS")
         .ok()

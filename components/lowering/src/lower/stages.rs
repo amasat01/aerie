@@ -2,6 +2,9 @@
 //! run in sequence, and a kernel the host runs with interchanged loops has its wide values placed in scratch planes (shared by
 //! name across the stages). The IR decisions are the wing's; this module turns each stage into a pending unit and notes what the
 //! answer's stage block says of it.
+use aether_contract::names::{self, CompanionPart};
+use aether_contract::refuse::from_status;
+use raptor_door::safe::{walk_accum_companions, Part, RxCtxPtr};
 use rcore::integers::IndexWidth;
 use std::collections::BTreeSet;
 
@@ -20,7 +23,6 @@ use super::{
     canonical, corrected_pairs, corrections_of, dtype_named, finished_slot, ranked_pairs,
     typed_walk, Cards, Pending, FINISHED_PLANE,
 };
-use crate::lower::request::Target;
 use aether_contract::refuse::{bad, fault, nib, Refusal};
 use aether_contract::types::Role;
 use aether_contract::types::{
@@ -65,24 +67,25 @@ pub(super) fn split(
 ) -> Result<Vec<Pending>, Refusal> {
     let mut out = vec![];
     for unit in pending {
-        out.extend(one_unit(ctx, request, &cards.deciding, unit)?);
+        out.extend(one_unit(ctx, request, cards, unit)?);
     }
     Ok(out)
 }
 
-/// The warp rows the build may take: those of the card for the build's scalar type when the build has no target but a device (a
-/// host has no warp), none otherwise. The card has already dropped a double row for a device whose FP64 rate is low.
-fn warp_rows(request: &KernelRequest, card: &BuildNumbers) -> Vec<WarpEntry> {
+/// The warp rows the build may take: those of the card for the build's scalar type when this library's writer writes the warp form
+/// and every other writer of the build does too (a host writes no warp), none otherwise. The card has already dropped a double row for a device whose FP64 rate is low.
+fn warp_rows(request: &KernelRequest, card: &BuildNumbers) -> Result<Vec<WarpEntry>, Refusal> {
     let scalar = match request.scalar {
         Scalar::Float32 => "float32",
         Scalar::Float64 => "float64",
-        Scalar::Banded => return vec![],
+        Scalar::Banded => return Ok(vec![]),
     };
-    if !request.alone_on(Target::Device) {
-        return vec![];
+    let writers = request.build_writers()?;
+    if !(writers.own_warp_form && writers.all_warp_form) {
+        return Ok(vec![]);
     }
     let fits = |row: &&WarpEntry| row.scalar == scalar;
-    card.warp_entries.iter().filter(fits).cloned().collect()
+    Ok(card.warp_entries.iter().filter(fits).cloned().collect())
 }
 
 /// What the split reads besides the IR: the request's settings and the deciding card's limits.
@@ -105,7 +108,7 @@ pub(super) fn stage_facts(
             team_threads_large: card.team_threads_large,
             forced: request.settings.team_threads,
             warp_threads: card.warp_size,
-            warp_eigh: warp_rows(request, card),
+            warp_eigh: warp_rows(request, card)?,
         },
         in_place: !over_set,
         active_set: over_set,
@@ -136,9 +139,10 @@ pub(super) fn stage_facts_of(
 fn one_unit(
     ctx: *mut Ctx,
     request: &KernelRequest,
-    card: &BuildNumbers,
+    cards: &Cards,
     mut unit: Pending,
 ) -> Result<Vec<Pending>, Refusal> {
+    let card = &cards.deciding;
     // A warp per lane is one launch with no stages and no placed value: the slicing already decided where its values live.
     if unit.warp.is_some() {
         return Ok(vec![unit]);
@@ -152,7 +156,7 @@ fn one_unit(
             "the block stages of a sum over the lanes of a key of this shape",
         )),
         Stages::Whole => {
-            if placement_wanted(ctx, request, card, (&unit.member, unit.lanes.is_some()))?
+            if placement_wanted(ctx, request, cards, (&unit.member, unit.lanes.is_some()))?
                 && place_unit(ctx, request, card, &mut unit)?
             {
                 unit.note = Some(whole_note(ctx, &unit)?);
@@ -172,7 +176,7 @@ fn one_unit(
                     unit.member.name
                 )));
             }
-            staged(ctx, request, card, (unit, cut))
+            staged(ctx, request, cards, (unit, cut))
         }
     }
 }
@@ -183,12 +187,12 @@ fn one_unit(
 fn placement_wanted(
     ctx: *mut Ctx,
     request: &KernelRequest,
-    card: &BuildNumbers,
+    cards: &Cards,
     (member, fused): (&Member, bool),
 ) -> Result<bool, Refusal> {
-    let device = request.build_has(Target::Device) && !fused;
-    Ok(device
-        || (card.interchanges_loops && interchanged(ctx, member, request.kernel_index_width()?)?))
+    let device = request.build_writers()?.any_sample_per_thread && !fused;
+    let asked = (request.kernel_index_width()?, cards.interchanged_loops);
+    Ok(device || (cards.deciding.interchanges_loops && interchanged(ctx, member, asked)?))
 }
 
 /// What a placed whole kernel says of itself: one stage, its cells and the planes its placement made.
@@ -350,7 +354,7 @@ fn unheld_compensations(
     let (walk, _) = canonical(ctx, whole, width)?;
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let summed = raptor_wings::cells::walk_companions(unsafe { &*ctx }, walk).map_err(wing)?;
-    let keyed = aether_writers::ir::analysis::companions(super::door_ctx(ctx), walk)?;
+    let keyed = companion_pairs(super::door_ctx(ctx), walk)?;
     let mut unheld: BTreeSet<String> = summed
         .into_iter()
         .map(|(_, plane)| plane)
@@ -503,7 +507,7 @@ fn own_scratch(slot: &DeclaredSlot) -> Result<PlaneRecord, Refusal> {
 fn wide_wanted(
     ctx: *mut Ctx,
     request: &KernelRequest,
-    card: &BuildNumbers,
+    cards: &Cards,
     (unit, cut, made): (&Pending, &Cut, &[DeclaredSlot]),
 ) -> Result<bool, Refusal> {
     let mut wide = false;
@@ -519,7 +523,7 @@ fn wide_wanted(
             declared,
             ..unit.member.clone()
         };
-        wide |= placement_wanted(ctx, request, card, (&member, unit.lanes.is_some()))?;
+        wide |= placement_wanted(ctx, request, cards, (&member, unit.lanes.is_some()))?;
     }
     Ok(wide)
 }
@@ -528,7 +532,7 @@ fn wide_wanted(
 fn staged(
     ctx: *mut Ctx,
     request: &KernelRequest,
-    card: &BuildNumbers,
+    cards: &Cards,
     (unit, cut): (Pending, Cut),
 ) -> Result<Vec<Pending>, Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
@@ -548,7 +552,7 @@ fn staged(
         })
         .collect();
     let made = cut_corrections(ctx, &cut)?;
-    let wide = wide_wanted(ctx, request, card, (&unit, &cut, &made))?;
+    let wide = wide_wanted(ctx, request, cards, (&unit, &cut, &made))?;
     let mut out = vec![];
     for (index, stage) in cut.stages.iter().enumerate() {
         let name = match index {
@@ -558,7 +562,7 @@ fn staged(
         let mut sinks = stage.sinks.clone();
         let mut planes = team_planes(stage.team.as_ref(), request.scalar == Scalar::Banded);
         if wide && stage.team.is_none() && stage.space == Space::Lanes {
-            if let Some(placed) = place_sinks(ctx, request, card, &sinks, &taken)? {
+            if let Some(placed) = place_sinks(ctx, request, &cards.deciding, &sinks, &taken)? {
                 // SAFETY: `ctx` is the live context the caller holds; it is only read here.
                 planes = planes_under(unsafe { &*ctx }, &placed)?;
                 taken.extend(planes.iter().map(|p| p.name.clone()));
@@ -854,6 +858,18 @@ pub(super) fn team_form(
     Ok((Some(Form::TeamStage(stage)), shape))
 }
 
+/// The companion pairs of the walk `walk`, as the IR's door answers them and the contract's check reads them.
+fn companion_pairs(ctx: RxCtxPtr, walk: u32) -> Result<Vec<(String, String)>, Refusal> {
+    let part = |held: Part| match held {
+        Part::Absent => CompanionPart::Absent,
+        Part::Number(n) => CompanionPart::Number(n),
+        Part::Text(t) => CompanionPart::Text(t),
+    };
+    let parts = walk_accum_companions(ctx, walk)
+        .map_err(|error| from_status(error.status, error.reason))?;
+    names::companion_pairs(parts.into_iter().map(|(a, b)| (part(a), part(b))).collect())
+}
+
 #[cfg(test)]
 mod tests {
     //! The source unit of a cut kernel is the caller's face of it: it lists the index set the stages read and marks it.
@@ -891,7 +907,7 @@ mod tests {
             )
             .unwrap();
         let request = KernelRequest::from_json(&format!(
-            r#"{{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {kind}, "body": {{"Plain": {{"name": "k", "sinks": [{out}], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+            r#"{{"name": "k", "scalar": "Float64", "target": "host", "kind": {kind}, "body": {{"Plain": {{"name": "k", "sinks": [{out}], "declared": [], "exempt": []}}}}}}"#
         ))
         .unwrap();
         let RequestBody::Plain(member) = &request.body else {
@@ -952,7 +968,7 @@ mod tests {
             .new_node("Assign", "(('name', 'z'), ('value', #0))", &[x])
             .unwrap();
         let request = KernelRequest::from_json(&format!(
-            r#"{{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [{sum}, {keyed}], "declared": [{{"role": "PlaneOut", "name": "s_c", "dtype": "F64", "shape": [], "axes": [{{"label": "k"}}], "zeroed": true, "companion_of": "s"}}], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+            r#"{{"name": "k", "scalar": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [{sum}, {keyed}], "declared": [{{"role": "PlaneOut", "name": "s_c", "dtype": "F64", "shape": [], "axes": [{{"label": "k"}}], "zeroed": true, "companion_of": "s"}}], "exempt": []}}}}}}"#
         ))
         .unwrap();
         let RequestBody::Plain(whole) = &request.body else {

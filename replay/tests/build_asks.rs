@@ -4,19 +4,21 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod merge_input;
 mod typed;
-use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{BuildAsk, DerivativeTag, FusedLane, KernelAnswer};
+use aerie_replay::Target;
 use aether_contract::json::{Contract, Json};
 
 /// The answers of the two libraries to the first call, the build settings stated in the request.
 fn both_answers(build: &BuildAsk) -> (KernelAnswer, KernelAnswer) {
     let call = typed::calls().into_iter().next().unwrap();
-    let mut lead = typed::request_for(&call, Target::Device, &[], false);
-    lead.companions = vec![Target::Host];
+    let mut lead = typed::request_for(&call, Target::Device, false);
+    lead.companions = vec!["host".into()];
+    lead.writers = vec![("host".into(), typed::writer_of("host"))];
     lead.build = build.clone();
     let device = typed::run(&call, &lead).unwrap();
-    let mut beside = typed::request_for(&call, Target::Host, &[], false);
-    beside.peer = Some((Target::Device, device.peer.clone().unwrap()));
+    let mut beside = typed::request_for(&call, Target::Host, false);
+    beside.peer = Some(("cuda".into(), device.peer.clone().unwrap()));
+    beside.writers = vec![("cuda".into(), typed::writer_of("cuda"))];
     beside.build = build.clone();
     (device, typed::run(&call, &beside).unwrap())
 }
@@ -109,7 +111,7 @@ fn a_merge_that_cannot_make_its_builds_is_refused_by_name() {
 fn the_members_a_request_states_for_the_binder_and_the_build_read_back_and_hostile_ones_are_refused_by_name(
 ) {
     let call = typed::calls().into_iter().next().unwrap();
-    let mut request = typed::request_for(&call, Target::Host, &[], false);
+    let mut request = typed::request_for(&call, Target::Host, false);
     request.derivative = Some(DerivativeTag {
         kind: "Vjp".into(),
         wrt: vec!["x".into()],
@@ -129,6 +131,8 @@ fn the_members_a_request_states_for_the_binder_and_the_build_read_back_and_hosti
         opt_level: "O2".into(),
         block: Some(64),
     };
+    // the facts answer is no member of the request: the door derives it from the machine
+    request.facts = String::new();
     let text = request.to_json();
     assert_eq!(
         aerie_lowering::lower::request::KernelRequest::from_json(&text).unwrap(),

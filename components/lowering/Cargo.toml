@@ -14,7 +14,6 @@ aether_contract = { path = "../../../aether/rs/contract" }
 aether_writers = { path = "../../../aether/rs/writers" }
 toolkit = { path = "../toolkit" }
 aerie_record = { path = "../record" }
-aether_raise = { path = "../../../aether/rs/raise" }
 
 # The test backends of the crate write their units through the host and device arms.
 [dev-dependencies]

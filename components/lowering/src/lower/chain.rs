@@ -235,7 +235,7 @@ mod tests {
         let first = write(ctx, "y", op(ctx, "exp", &[read(ctx, "x")]));
         let second = write(ctx, "z", op(ctx, "exp", &[read(ctx, "y")]));
         let request = KernelRequest::from_json(&format!(
-            r#"{{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Chain": [{{"name": "a", "sinks": [{first}], "declared": [], "exempt": []}}, {{"name": "b", "sinks": [{second}], "declared": [], "exempt": []}}]}}, "facts": {{"Host": "{{}}"}}}}"#
+            r#"{{"name": "k", "scalar": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Chain": [{{"name": "a", "sinks": [{first}], "declared": [], "exempt": []}}, {{"name": "b", "sinks": [{second}], "declared": [], "exempt": []}}]}}}}"#
         ))
         .unwrap();
         let RequestBody::Chain(bodies) = &request.body else {

@@ -7,7 +7,6 @@ use aerie_lowering::lower::card::{
     wide_thresholds, BuildNumbers, ContractionRoute, TargetCards, WarpForm,
 };
 use aerie_lowering::lower::image::ImageCommand;
-use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{KernelRequest, Keys};
 use aerie_lowering::lower::unit_meta::{DispatchCosts, StepsPair};
 use aether_contract::json::Json;
@@ -66,8 +65,7 @@ impl TargetCards for HostCards {
         None
     }
     fn fusion_row(&self, request: &KernelRequest, docs: &CardSet) -> Result<FusionRow, Refusal> {
-        host_fusion(docs, request.facts_for(Target::Host)?)
-            .map_err(aerie_lowering::facts::Failed::refusal)
+        host_fusion(docs, request.own_facts()?).map_err(aerie_lowering::facts::Failed::refusal)
     }
     fn dispatch_costs(
         &self,
@@ -164,7 +162,6 @@ pub fn host_build(text: &str) -> Result<BuildNumbers, Refusal> {
         group_local_scratch_bytes: Some(group_local_scratch_bytes(&mut top)?),
         box_lanes: box_lanes(&section(&mut top, "thread_box")?, "build.json")?,
         steps_reverse: Some(steps_reverse(top.req("steps_reverse")?, "build.json")?),
-        device_steps_reverse: None,
         wide: wide_thresholds(&section(&mut top, "host_wide")?)?,
         settings: setting_names(
             top.req("settings")
@@ -182,27 +179,18 @@ mod tests {
     use super::*;
     use aerie_lowering::lower::unit_meta::StepsRegime;
 
-    /// The shipped build card with the lean width changed to 64, as a stated document.
-    fn lean_card() -> Vec<(String, String)> {
-        let text = std::fs::read_to_string(crate::testing::shipped().join("build.json")).unwrap();
-        vec![(
-            "build.json".into(),
-            text.replace("\"lean_width\": 4", "\"lean_width\": 64"),
-        )]
-    }
-
-    /// Oracle: the shipped build card states a lean width of 4.
+    /// Oracle: the build card the library holds states a lean width of 4, and a set built over a copy with the number changed reads
+    /// the changed number: the set reads its documents, nothing else.
     #[test]
-    fn a_build_card_stated_in_the_request_replaces_the_file_for_that_request() {
-        let kept = CardSet::new(&crate::testing::shipped(), &[], crate::testing::ALL_CARDS);
-        let stated = CardSet::new(
-            &crate::testing::shipped(),
-            &lean_card(),
-            crate::testing::ALL_CARDS,
-        );
+    fn a_set_reads_the_build_card_of_its_own_documents() {
+        let kept = CardSet::new(crate::DOCUMENTS);
+        let text =
+            crate::testing::text("build.json").replace("\"lean_width\": 4", "\"lean_width\": 64");
+        let documents = [("build.json", text.as_str())];
+        let changed = CardSet::new(&documents);
         let host = |docs: &CardSet| host_build(&docs.text("build.json").unwrap()).unwrap();
         assert_eq!(host(&kept).lean_width, 4);
-        assert_eq!(host(&stated).lean_width, 64);
+        assert_eq!(host(&changed).lean_width, 64);
     }
 
     /// Oracle: the host's own card has no warp rows (they are the device card's, read at an architecture).

@@ -9,7 +9,6 @@ crate aerie/components/toolkit
 crate aether/rs/contract
 crate aether/rs/writers
 crate aether/rs/writer_c
-crate aether/rs/raise
 crate aether/rs/reader
 crate raptor/rs/core
 crate raptor/rs/door

@@ -355,7 +355,18 @@ pub fn device_machine(cards: &CardSet, compiler: &str, stated: &Stated) -> Resul
     closed(
         &card,
         file,
-        &["select_weight", "default_arch", "fusion", "fusion_rows"],
+        &[
+            "select_weight",
+            "default_arch",
+            "fusion",
+            "fusion_rows",
+            "wing",
+            "target",
+            "linalg",
+            "note",
+            "weights",
+            "gemm_routes",
+        ],
     )
     .map_err(|reason| cards.defect(file, reason))?;
     let arch = match &stated.device_arch {
@@ -397,15 +408,7 @@ mod tests {
         };
         let compiler =
             "/usr/local/cuda/bin/nvcc || Cuda compilation tools, release 12.6, V12.6.77 || 0";
-        let text = answer(
-            &crate::testing::shipped(),
-            &crate::Cuda,
-            compiler,
-            &[],
-            &(),
-            &stated,
-        )
-        .unwrap();
+        let text = answer(&crate::Cuda, compiler, &(), &stated).unwrap();
         let machine = aether_contract::json::Contract::parse(&text).unwrap().0;
         let argv: Vec<&str> = machine
             .get("device_build")

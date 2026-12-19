@@ -10,11 +10,11 @@
 
 mod merge_input;
 mod typed;
-use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{IndexSet, KernelAnswer};
 use aerie_lowering::lower::unit_meta::{
     DerivedRole, Dispatch, DispatchStrategy, LinkForm, SlotRole, UnitMeta, WireDtype,
 };
+use aerie_replay::Target;
 use aether_contract::json::Json;
 use aether_contract::types::MapBits;
 
@@ -24,7 +24,7 @@ fn answer(name: &str) -> KernelAnswer {
         .into_iter()
         .find(|call| call.name == name)
         .unwrap_or_else(|| panic!("{name} is not a line of the fixture"));
-    typed::lowered(&call, &[], true)
+    typed::lowered(&call, true)
 }
 
 /// The unit of `answer` named `name`.
@@ -190,11 +190,13 @@ fn the_classify_unit_of_a_static_segmented_group_holds_the_record_of_its_own() {
 /// The two answers of a build of the call for the host and the device, and the merge of them as the door joins them: the device
 /// library leads and states the record the host lowers to.
 fn lowered_for_both(call: &typed::Call) -> (KernelAnswer, KernelAnswer, KernelAnswer) {
-    let mut lead = typed::request_for(call, Target::Device, &[], false);
-    lead.companions = vec![Target::Host];
+    let mut lead = typed::request_for(call, Target::Device, false);
+    lead.companions = vec!["host".into()];
+    lead.writers = vec![("host".into(), typed::writer_of("host"))];
     let device = typed::run(call, &lead).unwrap_or_else(|why| panic!("device: {why}"));
-    let mut beside = typed::request_for(call, Target::Host, &[], false);
-    beside.peer = Some((Target::Device, device.peer.clone().expect("a record")));
+    let mut beside = typed::request_for(call, Target::Host, false);
+    beside.peer = Some(("cuda".into(), device.peer.clone().expect("a record")));
+    beside.writers = vec![("cuda".into(), typed::writer_of("cuda"))];
     let host = typed::run(call, &beside).unwrap_or_else(|why| panic!("host: {why}"));
     let answers = merge_input::input(&["cuda", "host"], &[&device.to_json(), &host.to_json()]);
     let merged = aerie_lowering::lower::merge(&answers)
@@ -248,7 +250,7 @@ fn answer_with_fast_entries(name: &str) -> KernelAnswer {
         .into_iter()
         .find(|call| call.name == name)
         .unwrap_or_else(|| panic!("{name} is not a line of the fixture"));
-    let mut request = typed::request_for(&call, Target::Device, &[], true);
+    let mut request = typed::request_for(&call, Target::Device, true);
     request.settings.fast_entries = true;
     typed::run(&call, &request).unwrap_or_else(|why| panic!("{name}: {why}"))
 }
@@ -267,7 +269,7 @@ fn a_device_unit_states_the_entry_names_its_image_holds_and_a_host_unit_states_n
     let text = &device.units[0]
         .texts
         .iter()
-        .find(|t| t.target == Target::Device)
+        .find(|t| t.key == "cuda")
         .expect("a device text")
         .text;
     assert!(text.contains("void walker_persist(") && text.contains("void walker_range("));
@@ -301,7 +303,7 @@ fn a_device_entry_is_exported_under_its_unit_name_and_a_suffix_so_no_unit_name_i
     let text = &answer.units[0]
         .texts
         .iter()
-        .find(|t| t.target == Target::Device)
+        .find(|t| t.key == "cuda")
         .expect("a device text")
         .text;
     assert!(text.contains("void double_device("), "{text}");
@@ -607,7 +609,7 @@ fn a_block_sums_factor_planes_over_a_callers_map_start_at_zero_and_without_one_p
         .find(|call| call.name == "grad_host")
         .expect("grad_host is a line of the fixture");
     for over_map in [false, true] {
-        let mut request = typed::request_for(&call, Target::Host, &[], true);
+        let mut request = typed::request_for(&call, Target::Host, true);
         request.kind.lanes = over_map.then_some(IndexSet {
             bits: MapBits::B32,
             prefix: false,

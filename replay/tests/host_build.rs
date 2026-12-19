@@ -73,15 +73,10 @@ fn stated(row: &Json) -> String {
 
 /// The commands a facts answer states for a recorded line, or why it refused.
 fn asked(row: &Json) -> Result<Json, String> {
-    let dir = aerie_replay::merged_facts();
     let state = aerie_replay::host_stated(&stated(row)).map_err(String::from)?;
-    let answer = aerie_replay::answer_host(
-        &dir,
-        &identity(row),
-        &aerie_cpu_lib::host_state::probe(),
-        &state,
-    )
-    .map_err(String::from)?;
+    let answer =
+        aerie_replay::answer_host(&identity(row), &aerie_cpu_lib::host_state::probe(), &state)
+            .map_err(String::from)?;
     let machine = Contract::parse(&answer).unwrap().0;
     Ok(machine
         .get("host_build")
@@ -183,11 +178,9 @@ fn the_commands_of_every_recorded_combination_are_the_old_ones() {
 
 #[test]
 fn a_stated_gcc_release_decides_the_masked_call_flag() {
-    let dir = aerie_replay::merged_facts();
     let flag = |release: &str, witness: &str| {
         let text = format!("{{\"headers\":\"roots\",\"isa\":\"x86_64\",\"vector_isa\":\"avx2\",\"host_profile\":\"native-vector-math\",\"gcc\":true,\"gcc_release\":\"{release}\",\"masked_call_witness\":\"{witness}\"}}");
         let answer = aerie_replay::answer_host(
-            &dir,
             "g++ || g++ || 0",
             &aerie_cpu_lib::host_state::probe(),
             &aerie_replay::host_stated(&text).unwrap(),
@@ -204,11 +197,9 @@ fn a_stated_gcc_release_decides_the_masked_call_flag() {
 
 #[test]
 fn headers_are_required_and_closed() {
-    let dir = aerie_replay::merged_facts();
     let refusal = |record: &str| -> String {
         let state = aerie_replay::host_stated(record).unwrap();
         aerie_replay::answer_host(
-            &dir,
             "c++ || clang version 17.0.1 || 0",
             &aerie_cpu_lib::host_state::probe(),
             &state,
@@ -224,9 +215,7 @@ fn headers_are_required_and_closed() {
 #[test]
 fn the_unit_and_the_set_compile_each_have_one_place_for_defines() {
     let state = aerie_replay::host_stated(r#"{"headers":"served","gcc":false}"#).unwrap();
-    let dir = aerie_replay::merged_facts();
     let answer = aerie_replay::answer_host(
-        &dir,
         "c++ || clang version 17.0.1 || 0",
         &aerie_cpu_lib::host_state::probe(),
         &state,

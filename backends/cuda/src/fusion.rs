@@ -32,19 +32,17 @@ mod tests {
     use super::*;
 
     /// The shipped document with the rows `rows` (JSON) stated in place of its empty list.
-    fn docs_with_rows(rows: &str) -> CardSet {
-        let dir = crate::testing::shipped();
-        let text = std::fs::read_to_string(dir.join("cuda.json")).unwrap();
+    fn docs_with_rows(rows: &str) -> CardSet<'static> {
+        let text = crate::testing::text("cuda.json");
         let stated = text.replacen(
             "\"fusion_rows\": []",
             &format!("\"fusion_rows\": {rows}"),
             1,
         );
-        CardSet::new(
-            &dir,
-            &[("cuda.json".to_string(), stated)],
-            crate::testing::ALL_CARDS,
-        )
+        CardSet::new(crate::testing::variant(&[(
+            "cuda.json".to_string(),
+            stated,
+        )]))
     }
 
     /// Oracle: the shipped default row holds 255 registers. A row stated for `sm_61` and `float32` holds 64 and leaves the other

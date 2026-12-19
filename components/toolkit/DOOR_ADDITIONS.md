@@ -118,10 +118,12 @@ toolkit = { path = "../toolkit" }          # components/toolkit
 
 ```rust
 fn main() {
-    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("trees.rs");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    // `stated` is the library's `inputs.txt`, read over the folder that holds the checkouts side by side (`root`)
+    let pruned = toolkit::prune::prune(&stated, root, &out.join("headers")).unwrap_or_else(|e| panic!("{e}"));
     toolkit::embed::write_table(
-        &[("aether", "AERIE_AETHER_HEADERS"), ("eagle", "AERIE_EAGLE_HEADERS"), ("facts", "AERIE_FACTS_HEADERS")],
-        &out,
+        &[("aether", pruned.aether), ("eagle", pruned.eagle)],
+        &out.join("trees.rs"),
     ).unwrap_or_else(|e| panic!("{e}"));
 }
 ```

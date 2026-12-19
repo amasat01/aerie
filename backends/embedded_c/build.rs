@@ -21,6 +21,8 @@ fn main() {
     let stated = toolkit::inputs::read_stated(&here.join("inputs.txt"), root)
         .unwrap_or_else(|why| panic!("{why}"));
     toolkit::inputs::write_build_facts(&stated, root, &out).unwrap_or_else(|why| panic!("{why}"));
+    toolkit::embed::write_documents(&here.join("facts"), &out.join("documents.rs"))
+        .unwrap_or_else(|why| panic!("{why}"));
     let manifest = aerie_manifest::manifest::read(&here).unwrap_or_else(|why| panic!("{why}"));
     let rows = manifest
         .get("targets")

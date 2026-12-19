@@ -64,23 +64,53 @@ fn main() {
             root.display()
         );
     }
-    // the folders of the staged header trees, named by the environment of this build, and raptor's integer header from the
-    // tree the statement names
-    let staged_folder = |name: &str, variable: &str| {
-        toolkit::embed::staged(name, variable).unwrap_or_else(|why| panic!("{why}"))
-    };
+    toolkit::embed::write_documents(&here.join("facts"), &out.join("documents.rs"))
+        .unwrap_or_else(|why| panic!("{why}"));
+    // the facts header the device units are compiled with, made from the library's own card
+    let generated = toolkit::facts_header::write_headers(
+        &checkouts.join("aerie/variants/host/host.json"),
+        Some(&here.join("facts/cuda.json")),
+        &out.join("generated"),
+    )
+    .unwrap_or_else(|why| panic!("{why}"));
+    // the header trees pruned to what the library's sources reach, and raptor's integer header from the tree the statement names
+    let pruned = toolkit::prune::prune(&stated, checkouts, &out.join("headers"))
+        .unwrap_or_else(|why| panic!("{why}"));
+    // The runtime compiler has no system C++ headers: the library serves it aether's shims of them under their bare standard
+    // names and eagle's layout header under the name the unit includes. The offline compiler never sees this tree (it would shadow
+    // the host's own standard headers), so it is no include root of any other tree. The integer header of raptor includes
+    // <stdint.h> too: the same shim serves that name.
+    let shims = [
+        "cstddef",
+        "cstdint",
+        "type_traits",
+        "utility",
+        "concepts",
+        "cmath",
+        "atomic",
+    ]
+    .map(|name| (format!("aether/rtc/{name}"), name.to_string()));
+    let mut files: Vec<(&str, &str)> = shims
+        .iter()
+        .map(|(from, to)| (from.as_str(), to.as_str()))
+        .collect();
+    files.push(("aether/rtc/cstdint", "stdint.h"));
+    files.push(("eagle/plugin/gref_layout.h", "plugin/gref_abi.h"));
+    let rtc = toolkit::prune::stage_files(checkouts, &files, &out.join("headers/rtc"))
+        .unwrap_or_else(|why| panic!("{why}"));
     let raptor = toolkit::inputs::tree_root(&stated, checkouts, "raptor")
         .unwrap_or_else(|why| panic!("{why}"));
     toolkit::embed::write_table(
         &[
+            ("aether", pruned.aether),
+            ("eagle", pruned.eagle),
             (
-                "aether",
-                staged_folder("aether", "AERIE_CUDA_AETHER_HEADERS"),
+                "facts",
+                generated
+                    .device
+                    .expect("the build writes the device header"),
             ),
-            ("eagle", staged_folder("eagle", "AERIE_CUDA_EAGLE_HEADERS")),
-            ("facts", staged_folder("facts", "AERIE_CUDA_FACTS_HEADERS")),
-            ("ir", staged_folder("ir", "AERIE_CUDA_IR_HEADERS")),
-            ("rtc", staged_folder("rtc", "AERIE_CUDA_RTC_HEADERS")),
+            ("rtc", rtc),
             ("raptor", raptor),
         ],
         &out.join("trees.rs"),

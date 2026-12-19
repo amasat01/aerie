@@ -597,6 +597,19 @@ static void check_targets(ob_backend* lib, const char* name, const char* own)
     }
 }
 
+/* The writer entry answers one part, asked of no machine, and it is exactly the `writer` member of
+   the facts answer `facts`. */
+static void check_writer(ob_backend* lib, const char* facts)
+{
+    static reading w;
+    static char member[(1 << 16) + 16];
+    int answered = ASK(&w, ob_writer, lib) == RX_OK && w.len > 0 && w.part_lens[1] == 0;
+    verdict(&w, answered, "the writer entry answers one part");
+    snprintf(member, sizeof member, "\"writer\":%s", w.text);
+    verdict(&w, answered && strstr(facts, member) != NULL,
+        "the writer entry answers the writer member of the facts answer");
+}
+
 /* The facts of the library's own target, on a machine stated whole, are answered as JSON from the
    documents beside the library. */
 static void check_own_facts(ob_backend* lib, const char* own)
@@ -614,6 +627,8 @@ static void check_own_facts(ob_backend* lib, const char* own)
     int ok
         = ASK(&r, ob_facts, lib, own, compiler, stated) == RX_OK && r.len > 0 && r.text[0] == '{';
     verdict(&r, ok, "the facts of its own target are answered as JSON");
+    if (ok)
+        check_writer(lib, r.text);
 }
 
 /* The documents the library ships: an unknown name is refused listing them, and each listed one

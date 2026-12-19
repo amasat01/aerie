@@ -114,10 +114,9 @@ pub struct BuildNumbers {
     pub group_local_scratch_bytes: Option<i64>,
     /// The lanes one thread serves in a thread box, by scalar type name; a type with no entry is built without a box.
     pub box_lanes: Vec<(String, i64)>,
-    /// The measured rows of the host's `steps_reverse` choice, when the build has a host target.
+    /// The measured rows of the `steps_reverse` choice of the target the library serves, which its own card states; none for a
+    /// library whose card states none.
     pub steps_reverse: Option<StepsTable>,
-    /// The measured rows of the device's, when the build has a device target.
-    pub device_steps_reverse: Option<StepsTable>,
     /// The thresholds the host's wide-value placement reads, by the scalar's width in bytes.
     pub wide: Vec<(i64, WideLimits)>,
     /// The build settings the target declares, by the names a request states them under; a setting no target of a build declares is

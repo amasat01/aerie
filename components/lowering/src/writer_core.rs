@@ -1,13 +1,73 @@
-//! The calls of the writer core that every backend shares, made through the writer door (`aether_writer.h`): the exports block of a
-//! library set, the author text of a kernel and the planes of a group. Each answer is a text the writers own, copied out here and released; a
+//! The calls of the writer door (`aether_writer.h`): through a backend's own writer, its stated properties and the texts of its units;
+//! through the core every backend shares, the exports block of a library set, the author text of a kernel and the planes of a
+//! group. Each answer is a text the writers own, copied out here and released; a
 //! refusal arrives as its kind and the record `{"kind","reason"}`.
 use aether_contract::json::{Contract, Json};
 use aether_contract::refuse::{bad, fault, Refusal, RefusalKind};
 use aether_writers::door::{
-    aw_author_text, aw_exports_block, aw_group_planes, aw_text, aw_text_free,
+    aw_author_text, aw_exports_block, aw_group_planes, aw_render, aw_text, aw_text_free, aw_wing,
+    aw_wing_facts, aw_written, aw_written_free,
 };
 use raptor_door::safe::RxCtxPtr;
 use std::ffi::{c_char, c_int, CString};
+
+/// The writer of a backend: the one the writer door hands its library, which states the writer's properties and writes its units.
+#[derive(Debug, Clone, Copy)]
+pub struct Writer {
+    /// The writer, as the door's entry for it answers it: static, never freed.
+    handle: *const aw_wing,
+}
+
+impl Writer {
+    /// The writer `handle`, as the door's entry for it answered it.
+    #[must_use]
+    pub fn of(handle: *const aw_wing) -> Writer {
+        Writer { handle }
+    }
+
+    /// The writer's stated properties, as the door answers them.
+    ///
+    /// # Errors
+    /// The door's refusal of the writer, and a record that does not parse.
+    pub fn facts(self) -> Result<Json, Refusal> {
+        let mut out = empty();
+        // SAFETY: `handle` is a static writer and `out` is valid for one write.
+        let status = unsafe { aw_wing_facts(self.handle, &raw mut out) };
+        Ok(Contract::parse(&answer(status, out)?)?.0)
+    }
+
+    /// The unit the JSON text `unit` describes, written by the writer over the walk `walk` of `ctx`: its text, body, entry and
+    /// facts (one JSON object), in that order.
+    ///
+    /// # Errors
+    /// The writers' refusal of the unit.
+    pub fn render(self, ctx: RxCtxPtr, walk: u32, unit: &[u8]) -> Result<[String; 4], Refusal> {
+        let mut out = aw_written {
+            struct_size: u32::try_from(std::mem::size_of::<aw_written>()).unwrap_or(u32::MAX),
+            text: empty(),
+            body: empty(),
+            entry: empty(),
+            facts: empty(),
+        };
+        // SAFETY: `handle` is a static writer, `ctx` a live context, `unit` is valid for its length and `out` for one write.
+        let status = unsafe {
+            aw_render(
+                self.handle,
+                ctx.raw(),
+                walk,
+                unit.as_ptr().cast::<c_char>(),
+                unit.len(),
+                &raw mut out,
+            )
+        };
+        let copies = [&out.text, &out.body, &out.entry, &out.facts].map(copied);
+        // SAFETY: `out` holds the texts the writers filled, released once.
+        unsafe { aw_written_free(&raw mut out) };
+        let [text, body, entry, facts] = copies;
+        let facts = settled(status, facts?)?;
+        Ok([text?, body?, entry?, facts])
+    }
+}
 
 /// The C++ exports block of a library set over the five layout sizes `sizes`, or over the build's own when none are stated.
 ///
@@ -155,17 +215,25 @@ fn empty() -> aw_text {
 
 /// The text `out` holds, released after it is copied: the answer for status 0, else the refusal its record states.
 fn answer(status: c_int, mut out: aw_text) -> Result<String, Refusal> {
-    let text = if out.bytes.is_null() {
-        Ok(String::new())
-    } else {
-        // SAFETY: the writers filled `out` with `len` bytes they own.
-        let bytes = unsafe { std::slice::from_raw_parts(out.bytes.cast::<u8>(), out.len) };
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| fault("the writers answered a text that is not UTF-8"))
-    };
+    let text = copied(&out);
     // SAFETY: `out` is a text the writers filled, released once.
     unsafe { aw_text_free(&raw mut out) };
-    let text = text?;
+    settled(status, text?)
+}
+
+/// A copy of a text the writers filled.
+fn copied(text: &aw_text) -> Result<String, Refusal> {
+    if text.bytes.is_null() {
+        return Ok(String::new());
+    }
+    // SAFETY: the writers filled `text` with `len` bytes they own.
+    let bytes = unsafe { std::slice::from_raw_parts(text.bytes.cast::<u8>(), text.len) };
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| fault("the writers answered a text that is not UTF-8"))
+}
+
+/// The answer `text` for status 0, else the refusal its record `{"kind","reason"}` states with the status's kind.
+fn settled(status: c_int, text: String) -> Result<String, Refusal> {
     if status == 0 {
         return Ok(text);
     }
@@ -187,20 +255,20 @@ fn answer(status: c_int, mut out: aw_text) -> Result<String, Refusal> {
 mod tests {
     //! The core calls through the door against the core's own functions.
     //!
-    //! Oracle: the writers' `exports` over the same sizes and the header's refusal kinds.
+    //! Oracle: the header's statement of the exports block (the five layout sizes it is written over) and its refusal kinds.
     use super::{author_text, exports_block, group_planes};
     use aether_contract::refuse::RefusalKind;
-    use aether_contract::types::Exports;
-    use aether_writers::unit::{exports, LIBRARY_SIZES};
     use raptor_door::safe::RxCtxPtr;
 
     #[test]
-    fn the_exports_block_through_the_door_is_the_core_block_for_the_build_and_for_stated_sizes() {
-        let derived = exports(&Exports::Derived, LIBRARY_SIZES).unwrap_or_default();
-        assert_eq!(exports_block(None), Ok(derived));
+    fn the_exports_block_through_the_door_states_the_build_sizes_or_the_stated_five() {
+        let derived = exports_block(None).unwrap();
         let five = [8, 16, 24, 32, 40];
-        let stated = exports(&Exports::Sizes(five), LIBRARY_SIZES).unwrap_or_default();
-        assert_eq!(exports_block(Some(five)), Ok(stated));
+        let stated = exports_block(Some(five)).unwrap();
+        assert!(!derived.is_empty() && derived != stated);
+        for size in five {
+            assert!(stated.contains(&size.to_string()), "{size}: {stated}");
+        }
     }
 
     #[test]

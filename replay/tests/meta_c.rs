@@ -685,7 +685,7 @@ fn lowered_kernels_of_every_shape_write_sources_that_compile() {
     let dir = scratch("typed_kernels");
     let mut metas = vec![];
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], true);
+        let answer = typed::lowered(&call, true);
         std::fs::write(dir.join(format!("{}.c", call.name)), &answer.meta_source)
             .expect("the source");
         metas.extend(answer.units.into_iter().map(|unit| unit.meta));

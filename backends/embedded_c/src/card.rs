@@ -163,7 +163,6 @@ pub fn host_build(text: &str) -> Result<BuildNumbers, Refusal> {
         group_local_scratch_bytes: Some(group_local_scratch_bytes(&mut top)?),
         box_lanes: box_lanes(&section(&mut top, "thread_box")?, "build.json")?,
         steps_reverse: Some(steps_reverse(top.req("steps_reverse")?, "build.json")?),
-        device_steps_reverse: None,
         wide: wide_thresholds(&section(&mut top, "host_wide")?)?,
         settings: setting_names(
             top.req("settings")

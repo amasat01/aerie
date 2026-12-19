@@ -18,6 +18,7 @@ raptor_wings = { path = "../../../raptor/rs/wings" }
 aether_contract = { path = "../../../aether/rs/contract" }
 aether_writers = { path = "../../../aether/rs/writers" }
 writer_host = { path = "../../../aether/rs/writer_host" }
+aether_raise = { path = "../../../aether/rs/raise" }
 codec = { path = "../../../raptor/rs/codec" }
 
 [build-dependencies]

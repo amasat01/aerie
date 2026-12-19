@@ -5,25 +5,24 @@
 use super::card::BuildNumbers;
 use super::real_bytes;
 use super::request::{KernelRequest, Member, WideForm};
-use super::{canonical, door_ctx, leaf_slots, Pending};
+use super::{canonical, leaf_slots, Pending};
+use crate::backend::InterchangedLoops;
 use aether_contract::refuse::{bad, fault, Refusal};
-use aether_writers::ir::analysis::interchanged_loops;
-use aether_writers::ir::refused;
-use raptor_door::safe::failed;
 use raptor_ir::door::RX_OK;
 use raptor_ir::record::Ctx;
 use raptor_wings::place::rw_wide_place;
 use rcore::integers::IndexWidth;
 use std::ffi::{c_int, CString};
 
-/// Whether the host runs the member's loops interchanged, which is when its wide values are placed in scratch planes.
+/// Whether the target runs the member's loops interchanged, as its backend answers, which is when its wide values are placed in
+/// scratch planes.
 pub(super) fn interchanged(
     ctx: *mut Ctx,
     member: &Member,
-    width: IndexWidth,
+    (width, interchanged_loops): (IndexWidth, InterchangedLoops),
 ) -> Result<bool, Refusal> {
     let (walk, _) = canonical(ctx, member, width)?;
-    Ok(!interchanged_loops(door_ctx(ctx), walk)?.is_empty())
+    Ok(!interchanged_loops(ctx, walk)?.is_empty())
 }
 
 /// The unit's body placed, and a two-path unit's single step placed beside it in planes of its own; whether anything changed.
@@ -119,7 +118,7 @@ pub(super) fn place_sinks(
         )
     };
     if status != RX_OK {
-        return Err(refused(failed(door_ctx(ctx), status)));
+        return Err(super::door_refusal(ctx, "place", status));
     }
     made.truncate(count);
     Ok((changed != 0).then_some(made))

@@ -16,11 +16,9 @@ use std::path::{Path, PathBuf};
 use toolkit::door_sources::{self, Compile, Group};
 use toolkit::inputs::{self, Input, Stated};
 
-/// The facts header every runtime source is compiled with, and the row tables the context source reads, from the folder that
-/// holds the checkouts: both are files of the stated crate `raptor/rs/wings`.
-const FACTS: &str = "raptor/rs/wings/cards/cpu/raptor_facts.h";
-/// The row tables of a runtime without a device group.
-const ROWS: &str = "raptor/rs/wings/cards/door/host/eagle_door_rows.h";
+/// The host variant, from the folder that holds the checkouts: the one file of host numbers; the facts header every runtime
+/// source is compiled with and the row tables the context source reads are made from it into this build's output folder.
+const HOST_CARD: &str = "aerie/variants/host/host.json";
 /// The one source that reads the row tables.
 const ROWS_SOURCE: &str = "Context.cpp";
 
@@ -49,17 +47,9 @@ fn stated_groups(stated: &Stated) -> Vec<Group> {
 /// The include flag of every stated header root the runtime's sources include by their checkout's name (`aether`, `eagle`), and
 /// the root of raptor's integer header (`raptor_integers.h`), which both include.
 fn include_roots(stated: &Stated, root: &Path) -> Vec<String> {
-    stated
-        .lines
+    inputs::include_roots(stated, root)
         .iter()
-        .filter_map(|input| match input {
-            Input::Tree { name, path }
-                if ["aether", "eagle", "raptor"].contains(&name.as_str()) =>
-            {
-                Some(format!("-I{}", root.join(path).display()))
-            }
-            _ => None,
-        })
+        .map(|folder| format!("-I{}", folder.display()))
         .collect()
 }
 
@@ -74,8 +64,12 @@ fn main() {
     let list_file = here.parent().unwrap().join("inputs.txt");
     let stated = inputs::read_stated(&list_file, &root).unwrap_or_else(|why| panic!("{why}"));
     let cxx = std::env::var("CXX").expect("CXX names the C++23 compiler the runtime is built with");
-    let (facts, rows) = (root.join(FACTS), root.join(ROWS));
-    for watched in [&list_file, &root.join(inputs::RUNTIME_LIST), &facts, &rows] {
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let headers =
+        toolkit::facts_header::write_headers(&root.join(HOST_CARD), None, &out.join("generated"))
+            .unwrap_or_else(|why| panic!("{why}"));
+    let (facts, rows) = (headers.host.join("raptor_facts.h"), headers.rows);
+    for watched in [&list_file, &root.join(inputs::RUNTIME_LIST)] {
         println!("cargo::rerun-if-changed={}", watched.display());
     }
     println!("cargo::rerun-if-env-changed=CXX");
@@ -92,7 +86,6 @@ fn main() {
         .chain(["-include".to_string(), facts.display().to_string()])
         .chain(include_roots(&stated, &root))
         .collect();
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let compiles: Vec<Compile> = door_sources::sources_of(&list, &stated_groups(&stated))
         .into_iter()
         .map(|source| {

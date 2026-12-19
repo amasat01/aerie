@@ -7,7 +7,6 @@ use super::request::{Body, KernelRequest, Member, WideForm};
 use super::stage_block::{StageSpace, TeamRecord};
 use super::stages::{stage_facts_of, Note};
 use super::{canonical, leaf_slots, real_bytes, wing, Cards, Pending};
-use crate::lower::request::Target;
 use aether_contract::refuse::{bad, nib, Refusal};
 use aether_contract::types::{Form, Scalar, TeamShape, Unit};
 use raptor_ir::record::Ctx;
@@ -49,8 +48,9 @@ impl Warp {
 
 /// Whether the request asks for the warp form, or leaves it to the automatic choice: a bundle for the device alone.
 fn asked(request: &KernelRequest) -> Result<Option<bool>, Refusal> {
-    let device = request.targets.contains(&Target::Device);
-    let host = request.build_has(Target::Host);
+    let writers = request.build_writers()?;
+    let device = writers.own_warp_form;
+    let host = !writers.all_warp_form;
     Ok(match (request.settings.wide_form, device) {
         (WideForm::Team, true) if host => {
             return Err(nib("a warp per lane in a bundle with a host target"))

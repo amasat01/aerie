@@ -7,7 +7,7 @@
 )]
 
 use aerie_lowering::aerie_h::{ObReply, ObTable};
-use aerie_lowering::lower::request::Target;
+use aerie_replay::Target;
 use aerie_replay::{ask, Answered};
 use std::ffi::CStr;
 

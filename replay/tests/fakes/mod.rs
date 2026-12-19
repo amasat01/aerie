@@ -1,27 +1,11 @@
-//! The fakes the tool-side tests share: a store root of their own, the shipped documents beside the running program and an
+//! The fakes the tool-side tests share: a store root of their own and an
 //! executable script standing for a tool.
 
 use std::path::PathBuf;
 
-/// Puts the shipped documents of both libraries in the folder `facts` beside the running program, where the tool side reads them
-/// (it has no argument for the folder), once per process.
-pub fn shipped_beside_the_program() {
-    /// Makes the folder once.
-    static MADE: std::sync::Once = std::sync::Once::new();
-    MADE.call_once(|| {
-        let beside = std::env::current_exe().unwrap().with_file_name("facts");
-        std::fs::create_dir_all(&beside).unwrap();
-        for file in std::fs::read_dir(aerie_replay::merged_facts()).unwrap() {
-            let file = file.unwrap().path();
-            std::fs::copy(&file, beside.join(file.file_name().unwrap())).unwrap();
-        }
-    });
-}
-
 /// A fresh store root for one test.
 pub fn store(test: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("aerie_tool_side_{}_{test}", std::process::id()));
-    shipped_beside_the_program();
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root

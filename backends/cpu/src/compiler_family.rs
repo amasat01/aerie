@@ -105,11 +105,7 @@ mod tests {
         identity: &str,
         stated: &crate::host_state::Stated,
     ) -> Result<String, String> {
-        let cards = aerie_lowering::facts::CardSet::new(
-            &crate::testing::shipped(),
-            &[],
-            crate::testing::ALL_CARDS,
-        );
+        let cards = aerie_lowering::facts::CardSet::new(crate::DOCUMENTS);
         let probe = crate::host_state::Probe {
             isa: "x86_64".into(),
             vector_isa: "sse2".into(),

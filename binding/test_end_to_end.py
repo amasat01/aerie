@@ -26,7 +26,7 @@ ASSIGN = "(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'))"
 REQUEST = {
     "name": "axpb",
     "scalar": "Float64",
-    "targets": ["Host"],
+    "target": "host",
     "kind": {"guard": "Default", "active_set": False, "sink": "Plain"},
     "body": {"Plain": {"name": "axpb", "sinks": [3], "declared": [], "exempt": []}},
 }
@@ -148,7 +148,7 @@ def run_over_caller_map(o, c, lib, machine, make_nodes, folder, done):
     request = {
         **REQUEST,
         "kind": {**kind, "sink": "Plain"},
-        "machine": {"Host": machine},
+        "machine": machine,
         "exports_block": False,
     }
     request["body"] = {"Plain": {**REQUEST["body"]["Plain"], "sinks": sinks}}
@@ -244,8 +244,8 @@ def run_over_caller_map_on_card(o, c, cuda, answered, make_nodes, folder, done):
         cx, nodes, sinks = make_nodes()
         request = {
             **REQUEST,
-            "targets": ["Device"],
-            "machine": {"Device": answered},
+            "target": "cuda",
+            "machine": answered,
             "exports_block": False,
             "kind": {
                 "guard": "Default",
@@ -380,7 +380,10 @@ def raise_through_the_binding(o, c, lib, root, done, raises):
     done.append("end to end: raise gives the recorded digest of a C++ kernel")
     named = json.dumps({**asked, "cxx": "/usr/bin/c++"})
     e = raises(o.NotWritten, lambda: c.backend_raise(lib, named), "raise: a named compiler")
-    assert "names cxx" in str(e) and getattr(e, "code", None) == "bad_request", (e, e.code)
+    assert '"cxx" is not one of' in str(e) and getattr(e, "code", None) == "bad_request", (
+        e,
+        e.code,
+    )
     done.append("end to end: raise refuses a request that names a compiler, by name")
 
 
@@ -398,7 +401,7 @@ def published_corpus_kernel(c, lib, folder_of_lib, machine, work, root, name):
     """
     with open(CORPUS) as lines:
         call = next(row for row in map(json.loads, lines) if row["name"] == name)
-    request = {**call["request"], "targets": ["Host"], "machine": {"Host": machine}}
+    request = {**call["request"], "target": "host", "machine": machine}
     answer = c.backend_lower(lib, call["dump"], call["dialects"], json.dumps(request))
     roster = c.backend_roster(json.dumps([folder_of_lib]))
     plan = c.backend_plan(roster, json.dumps(["host"]))
@@ -493,7 +496,7 @@ def run(done, not_run, o, raises, folders, make_nodes):
     # the kernel: y = a + b
     c3, dump_nodes, sinks = make_nodes()
     # a set carries the self-check exports block once, in its own text: the unit is asked without it
-    request = {**REQUEST, "machine": {"Host": machine}, "exports_block": False}
+    request = {**REQUEST, "machine": machine, "exports_block": False}
     request["body"]["Plain"]["sinks"] = sinks
     answer = json.loads(c3.backend_lower(lib, c3.dump(dump_nodes), "", json.dumps(request)))
     units = answer["units"]
@@ -501,7 +504,7 @@ def run(done, not_run, o, raises, folders, make_nodes):
     done.append(f"end to end: lower answers {len(units)} unit(s) for the host from the machine")
     parts, metas, keys = [], [], set()
     for unit in units:
-        host = next(t for t in unit["texts"] if t["target"] == "Host")
+        host = next(t for t in unit["texts"] if t["key"] == "host")
         name = unit["meta"]["name"]
         asked = json.dumps({"name": name, "text": host["text"], "machine": json.dumps(machine)})
         built = json.loads(c.backend_build(lib, asked, root))
@@ -579,10 +582,10 @@ def run(done, not_run, o, raises, folders, make_nodes):
     e = raises(
         o.BadRequest,
         lambda: c3.backend_lower(lib, c3.dump(dump_nodes), "", json.dumps(neither)),
-        "lower: neither machine nor facts",
+        "lower: no machine",
     )
-    assert "neither `machine`" in str(e) and "nor `facts`" in str(e), str(e)
-    done.append("end to end: lower refuses a request with neither machine nor facts by name")
+    assert "states no `machine`" in str(e), str(e)
+    done.append("end to end: lower refuses a request without a machine by name")
     # the exporter class of run_through_runtime holds its door in a cycle (a class refers to
     # itself); a door alive keeps its backend from closing, so the cycle is collected first
     gc.collect()
@@ -654,8 +657,8 @@ def run(done, not_run, o, raises, folders, make_nodes):
         # a device unit's text needs no tool: without a device compiler it takes the card's release
     device = {
         **REQUEST,
-        "targets": ["Device"],
-        "machine": {"Device": answered},
+        "target": "cuda",
+        "machine": answered,
     }
     if not tooled:
         # a tooled machine takes the format its answer states: a newer compiler refuses "Ptx"
@@ -663,9 +666,31 @@ def run(done, not_run, o, raises, folders, make_nodes):
     device["body"] = {"Plain": {**REQUEST["body"]["Plain"], "sinks": sinks}}
     written = json.loads(c3.backend_lower(cuda, c3.dump(dump_nodes), "", json.dumps(device)))
     unit = written["units"][0]
-    assert [t["target"] for t in unit["texts"]] == ["Device"], unit["texts"]
+    assert [t["key"] for t in unit["texts"]] == ["cuda"], unit["texts"]
     if not tooled:
         facts = {f["name"]: f["value"] for f in unit["meta"]["targets"][0]["facts"]}
         assert facts["compiler"] == "nvcc 12.6", facts
     done.append("end to end: cuda lower writes the device text")
+    # a build of both libraries: the cpu request names the cuda library as its companion, with the
+    # writer record asked of that library through the binding and handed on unread
+    cpu = c.backend_open(os.path.dirname(path))
+    beside = {
+        **REQUEST,
+        "machine": machine,
+        "exports_block": False,
+        "companions": ["cuda"],
+        "writers": {"cuda": c.backend_writer(cuda)},
+        "body": {"Plain": {**REQUEST["body"]["Plain"], "sinks": sinks}},
+    }
+    lowered = json.loads(c3.backend_lower(cpu, c3.dump(dump_nodes), "", json.dumps(beside)))
+    assert [t["key"] for t in lowered["units"][0]["texts"]] == ["host"], lowered["units"][0]
+    unread = {**beside, "writers": {}}
+    e = raises(
+        o.BadRequest,
+        lambda: c3.backend_lower(cpu, c3.dump(dump_nodes), "", json.dumps(unread)),
+        "cpu lower: a companion without its writer record",
+    )
+    assert "the companion cuda states no writer record" in str(e), str(e)
+    c.backend_close(cpu)
+    done.append("end to end: a cpu request with the cuda companion lowers with its writer record")
     c.backend_close(cuda)

@@ -11,7 +11,7 @@ mod common;
 mod fakes;
 use aerie_lowering::tool;
 use codec::json::{self, J};
-use fakes::{script, shipped_beside_the_program, store};
+use fakes::{script, store};
 
 /// The host library's machine answer for this machine, none when it has no compiler.
 fn host_machine(root: &std::path::Path) -> Option<String> {
@@ -139,7 +139,6 @@ fn builds_that_differ_only_in_their_defines_have_two_keys() {
 /// release its card names, with that release's PTX version; a build on that machine is refused as a missing tool.
 #[test]
 fn a_device_text_is_written_under_the_cards_release_on_a_machine_with_no_device_compiler() {
-    shipped_beside_the_program();
     let machine = r#"{"key": "k", "stated": {"asked": {"opt_level": "", "options": {}}}, "tools_absent": "no device compiler found"}"#;
     let parsed = aether_contract::json::Contract::parse(machine).unwrap().0;
     let facts = tool::facts_for(&aerie_cuda_lib::Cuda, &parsed).unwrap();
@@ -177,7 +176,7 @@ fn stated_device(compiler: Option<&str>, driver: &str) -> String {
 /// The lowering request `with_facts` gets for a stated device machine, naming `format` when given.
 fn lower_request(machine: &str, format: Option<&str>) -> String {
     let named = format.map_or(String::new(), |f| format!(r#""image_format": "{f}", "#));
-    format!(r#"{{{named}"machine": {{"Device": {machine}}}}}"#)
+    format!(r#"{{{named}"machine": {machine}}}"#)
 }
 
 /// The text of the member `key` of the JSON record `text`.
@@ -193,9 +192,9 @@ fn member_text(text: &str, key: &str) -> Option<String> {
 /// on it is refused by name; a driver as new as the compiler takes Ptx either way.
 #[test]
 fn a_ptx_the_driver_cannot_load_is_refused_and_an_unnamed_format_is_the_one_that_loads() {
-    shipped_beside_the_program();
     let newer = stated_device(Some("12.9"), "12.6");
-    let unnamed = tool::with_facts(&aerie_cuda_lib::Cuda, &lower_request(&newer, None)).unwrap();
+    let (unnamed, _) =
+        tool::with_facts(&aerie_cuda_lib::Cuda, &lower_request(&newer, None)).unwrap();
     assert_eq!(
         member_text(&unnamed, "image_format").as_deref(),
         Some("Cubin")
@@ -207,7 +206,7 @@ fn a_ptx_the_driver_cannot_load_is_refused_and_an_unnamed_format_is_the_one_that
         "{}",
         why.reason
     );
-    let named =
+    let (named, _) =
         tool::with_facts(&aerie_cuda_lib::Cuda, &lower_request(&newer, Some("Cubin"))).unwrap();
     assert_eq!(
         member_text(&named, "image_format").as_deref(),
@@ -215,7 +214,8 @@ fn a_ptx_the_driver_cannot_load_is_refused_and_an_unnamed_format_is_the_one_that
     );
     let level = stated_device(Some("12.6"), "12.6");
     for format in [None, Some("Ptx")] {
-        let text = tool::with_facts(&aerie_cuda_lib::Cuda, &lower_request(&level, format)).unwrap();
+        let (text, _) =
+            tool::with_facts(&aerie_cuda_lib::Cuda, &lower_request(&level, format)).unwrap();
         assert_eq!(member_text(&text, "image_format").as_deref(), Some("Ptx"));
     }
 }
@@ -224,7 +224,6 @@ fn a_ptx_the_driver_cannot_load_is_refused_and_an_unnamed_format_is_the_one_that
 /// list: virtual arch for PTX, the physical one for a CUBIN, no optimisation level and no assembler flags.
 #[test]
 fn the_runtime_compiler_states_its_own_label_and_options() {
-    shipped_beside_the_program();
     let machine = aether_contract::json::Contract::parse(&stated_device(None, "12.6"))
         .unwrap()
         .0;

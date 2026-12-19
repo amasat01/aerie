@@ -351,7 +351,7 @@ mod tests {
     //! The device unit the toolkit is sent, and the options of the machine answer that are settings of the lowering.
     use super::*;
     use crate::device_state::Stated;
-    use aerie_lowering::facts::answer;
+    use aerie_lowering::facts::answer_over;
 
     /// The device unit a build of `defines` makes, as the text the toolkit is sent, for an image made by the offline compiler (`runtime`
     /// false) or by the runtime compile library.
@@ -417,7 +417,7 @@ mod tests {
     /// does not accept.
     #[test]
     fn a_stated_document_the_facts_call_refuses_has_no_answer_to_lower_under() {
-        let text = std::fs::read_to_string(crate::testing::shipped().join("cuda.json")).unwrap();
+        let text = crate::testing::text("cuda.json");
         let broken = [(
             "cuda.json".to_string(),
             format!("{{\"nonsense\": 1,{}", &text[1..]),
@@ -425,11 +425,10 @@ mod tests {
         let machine = Stated::default();
         let compiler =
             "/usr/local/cuda/bin/nvcc || Cuda compilation tools, release 12.6, V12.6.77 || 0";
-        assert!(answer(
-            &crate::testing::shipped(),
+        assert!(answer_over(
+            &CardSet::new(crate::testing::variant(&broken)),
             &crate::Cuda,
             compiler,
-            &broken,
             &(),
             &machine
         )

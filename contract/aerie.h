@@ -64,7 +64,7 @@ extern "C" {
    or of a key, member or meaning of a text that crosses it moves this number. ob_open refuses a
    library of another number with code door_number: "open: the library speaks backend door N, this
    binding speaks M". */
-#define OB_ABI 15
+#define OB_ABI 16
 
 typedef struct ob_backend ob_backend;
 
@@ -157,6 +157,7 @@ typedef struct {
     int32_t (*raise)(const char*, size_t, ob_reply*);
     int32_t (*author)(rx_ctx*, const rx_node*, size_t, const char*, const char*, size_t, ob_reply*);
     int32_t (*publish)(const char*, size_t, const char*, ob_reply*);
+    int32_t (*writer)(ob_reply*);
 } ob_table;
 
 /* The one exported symbol of a library; the loader finds it by name. */
@@ -224,6 +225,11 @@ int32_t ob_lower(ob_backend* lib, const char* dump, size_t dump_len, const char*
 /* The text of a data document the library holds, by name; a name it does not hold is refused by
    name. */
 int32_t ob_card(ob_backend* lib, const char* name, ob_answer** out);
+
+/* The library's writer record: exactly the `writer` member of its facts answer, compiled constants,
+   asked of no machine. One part, a JSON object the caller hands on unread (a request's `writers`).
+   A library built before this entry speaks door 15 and is refused at ob_open by its door number. */
+int32_t ob_writer(ob_backend* lib, ob_answer** out);
 
 /* The machine the library's tools run on, for the build a caller makes: ask in, the backend's
    machine record out. A caller hands the answer, as given, to ob_lower and to ob_build. */

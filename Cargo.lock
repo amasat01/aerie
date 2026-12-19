@@ -8,6 +8,7 @@ version = "0.0.1"
 dependencies = [
  "aerie_lowering",
  "aether_contract",
+ "aether_raise",
  "aether_writers",
  "codec",
  "raptor_ir",
@@ -80,7 +81,6 @@ version = "0.0.1"
 dependencies = [
  "aerie_record",
  "aether_contract",
- "aether_raise",
  "aether_writers",
  "codec",
  "raptor_door",

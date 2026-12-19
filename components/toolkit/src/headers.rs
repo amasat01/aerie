@@ -7,10 +7,17 @@ use codec::sha256;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Numbers the scratch folders of this copy of the crate. Every backend library carries its own copy and several are loaded into
 /// one process, each counting from 0, so a scratch name also holds the address of this counter, which differs per copy.
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
+/// The digests of the trees this process has asked for, by the address and length of each tree's file table: a tree is embedded
+/// once and its table lives for the whole process, so its digest is computed on the first ask only.
+static DIGESTS: Mutex<Vec<(usize, usize, String)>> = Mutex::new(Vec::new());
+/// How many digests this process has computed, for the test that holds it to once per tree.
+#[cfg(test)]
+static DIGEST_RUNS: AtomicU64 = AtomicU64::new(0);
 /// The file that marks a served folder as whole.
 const WHOLE: &str = ".whole";
 
@@ -61,9 +68,25 @@ pub struct HeaderTree {
 }
 
 impl HeaderTree {
-    /// The digest of the tree: its file names and bytes in name order.
+    /// The digest of the tree: its file names and bytes in name order, computed on the first ask in this process.
     #[must_use]
     pub fn digest(&self) -> String {
+        let key = (self.files.as_ptr() as usize, self.files.len());
+        let mut known = DIGESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, _, held)) = known.iter().find(|(at, len, _)| (*at, *len) == key) {
+            return held.clone();
+        }
+        let digest = self.compute_digest();
+        known.push((key.0, key.1, digest.clone()));
+        digest
+    }
+
+    /// The digest of the tree's files, walked.
+    fn compute_digest(&self) -> String {
+        #[cfg(test)]
+        DIGEST_RUNS.fetch_add(1, Ordering::Relaxed);
         let mut order: Vec<&(&str, &[u8])> = self.files.iter().collect();
         order.sort_by_key(|f| f.0);
         let mut data = Vec::new();
@@ -276,5 +299,17 @@ mod tests {
             fs::read(folder.join("plugin/b.h")).unwrap(),
             b"#define B 2\n"
         );
+    }
+    #[test]
+    fn the_digest_of_a_tree_is_computed_once_for_the_life_of_the_process() {
+        static ONCE: HeaderTree = HeaderTree {
+            name: "once",
+            files: &[("once/a.h", b"a" as &[u8]), ("once/b.h", b"b" as &[u8])],
+        };
+        let before = DIGEST_RUNS.load(Ordering::Relaxed);
+        let first = ONCE.digest();
+        assert_eq!(ONCE.digest(), first);
+        assert_eq!(ONCE.digest(), first);
+        assert_eq!(DIGEST_RUNS.load(Ordering::Relaxed) - before, 1);
     }
 }

@@ -8,8 +8,8 @@
 )]
 
 mod typed;
-use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{KernelAnswer, WideForm};
+use aerie_replay::Target;
 
 /// What the device library answers to the fixture's plain wide kernel with launch bounds `(128, 4)` under `wide_form`.
 fn lowered_with_bounds(wide_form: WideForm) -> Result<KernelAnswer, String> {
@@ -17,7 +17,7 @@ fn lowered_with_bounds(wide_form: WideForm) -> Result<KernelAnswer, String> {
         .into_iter()
         .find(|call| call.name == "fill_mask_device")
         .expect("the plain wide kernel is a line of the fixture");
-    let mut request = typed::request_for(&call, Target::Device, &[], true);
+    let mut request = typed::request_for(&call, Target::Device, true);
     request.settings.wide_form = wide_form;
     request.settings.launch_bounds = Some((128, 4));
     typed::run(&call, &request)

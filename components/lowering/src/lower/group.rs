@@ -509,9 +509,9 @@ mod tests {
     use super::*;
     use crate::facts::CardSet;
     use crate::lower::card::TargetCards;
-    use crate::lower::request::Target;
     use crate::lower::request::{LaneAxis, Member};
-    use crate::testing::{load_cards, shipped, TestDevice, TestHost, ALL_CARDS};
+    use crate::testing::Kind as Target;
+    use crate::testing::{load_cards, TestDevice, TestHost, DOCUMENTS};
     use aether_contract::refuse::RefusalKind;
     use aether_contract::types::Scalar;
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
@@ -562,11 +562,11 @@ mod tests {
         (ctx, roots[0])
     }
 
-    /// The facts answer of a backend under the shipped cards.
+    /// The facts answer of a test backend under the shipped cards.
     fn facts_of(target: Target) -> String {
         match target {
-            Target::Host => crate::testing::host_facts(&[]),
-            Target::Device => crate::testing::device_facts(None, &[]),
+            Target::Host => crate::testing::host_facts(),
+            Target::Device => crate::testing::device_facts(None),
         }
     }
 
@@ -578,12 +578,14 @@ mod tests {
         target: Target,
     ) -> KernelRequest {
         let mut request = KernelRequest::from_json(&format!(
-            r#"{{"name": "{name}", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "{name}", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+            r#"{{"name": "{name}", "scalar": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "{name}", "sinks": [0], "declared": [], "exempt": []}}}}}}"#
         ))
         .unwrap();
-        request.targets = vec![target];
-        request.image_format = (target == Target::Device).then(|| "Blob".to_string());
-        request.facts = vec![(target, facts_of(target))];
+        if target == Target::Device {
+            request.target = "accel".into();
+            request.image_format = Some("Blob".to_string());
+        }
+        request.facts = facts_of(target);
         request.lane_space = lanes
             .iter()
             .map(|(label, extent)| LaneAxis {
@@ -616,7 +618,7 @@ mod tests {
         request: &KernelRequest,
         limit: Option<Option<i64>>,
     ) -> Result<Described, Refusal> {
-        let docs = CardSet::new(&shipped(), &request.cards, ALL_CARDS);
+        let docs = CardSet::new(DOCUMENTS);
         let mut cards: Cards = load_cards(request, &docs)?;
         if let Some(limit) = limit {
             cards.deciding.group_local_scratch_bytes = limit;
@@ -640,7 +642,6 @@ mod tests {
         let found = record(&Parts {
             ctx,
             request,
-            served: cards.served,
             card: &cards.deciding,
             image: cards.target.image(),
             artifact: cards.artifact.as_deref(),
@@ -914,7 +915,7 @@ mod tests {
     fn a_key_group_is_written_over_the_runs_of_the_order_of_its_lanes_on_the_host_and_the_device() {
         let (ctx, group) = loaded(&keyed(TILE));
         let request = request_for("keyed", group, &[], Target::Host);
-        let answer = lower(&TestHost, ctx, &request.to_json(), &shipped());
+        let answer = lower(&TestHost, ctx, &request.to_json(), &request.facts);
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
         let answer = answer.expect("the host text of a key group");
@@ -932,7 +933,7 @@ mod tests {
 
         let (ctx, group) = loaded(&keyed(TILE));
         let request = request_for("keyed", group, &[], Target::Device);
-        let answer = lower(&TestDevice, ctx, &request.to_json(), &shipped());
+        let answer = lower(&TestDevice, ctx, &request.to_json(), &request.facts);
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
         let answer = answer.expect("the device text of a key group");
@@ -981,9 +982,9 @@ mod tests {
             let (ctx, group) = loaded(TILE);
             let request = request_for("tile", group, &[], target);
             let answer = if host {
-                lower(&TestHost, ctx, &request.to_json(), &shipped())
+                lower(&TestHost, ctx, &request.to_json(), &request.facts)
             } else {
-                lower(&TestDevice, ctx, &request.to_json(), &shipped())
+                lower(&TestDevice, ctx, &request.to_json(), &request.facts)
             };
             // SAFETY: `ctx` is the live context made above and is not used after.
             unsafe { rx_ctx_free(ctx) };
@@ -1007,7 +1008,7 @@ mod tests {
     fn the_device_text_of_a_group_is_a_block_per_group_with_strided_phases() {
         let (ctx, group) = loaded(RING);
         let request = request_for("ring", group, &[], Target::Device);
-        let answer = lower(&TestDevice, ctx, &request.to_json(), &shipped());
+        let answer = lower(&TestDevice, ctx, &request.to_json(), &request.facts);
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
         let answer = answer.expect("the device text of ring");
@@ -1028,7 +1029,7 @@ mod tests {
     fn the_host_text_of_a_group_without_a_reduce_is_written_with_its_record() {
         let (ctx, group) = loaded(RING);
         let request = request_for("ring", group, &[], Target::Host);
-        let answer = lower(&TestHost, ctx, &request.to_json(), &shipped());
+        let answer = lower(&TestHost, ctx, &request.to_json(), &request.facts);
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
         let answer = answer.expect("the host text of ring");
@@ -1061,7 +1062,7 @@ mod tests {
         for (name, dump) in [("lane_out", LANE_OUT), ("lane_vector_out", LANE_VECTOR_OUT)] {
             let (ctx, group) = loaded(dump);
             let request = request_for(name, group, &[], Target::Host);
-            let answer = lower(&TestHost, ctx, &request.to_json(), &shipped());
+            let answer = lower(&TestHost, ctx, &request.to_json(), &request.facts);
             // SAFETY: `ctx` is the live context made above and is not used after.
             unsafe { rx_ctx_free(ctx) };
             let answer = answer.unwrap_or_else(|why| panic!("{name}: {}", why.reason));

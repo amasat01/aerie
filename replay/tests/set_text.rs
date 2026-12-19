@@ -35,7 +35,7 @@ fn answer(kernel: &str, set: bool) -> KernelAnswer {
         .into_iter()
         .find(|call| call.name == kernel)
         .expect("a kernel of the fixture");
-    typed::lowered(&call, &[], !set)
+    typed::lowered(&call, !set)
 }
 
 /// The input of the set text over the units of the answers, in order.
@@ -191,7 +191,6 @@ impl Tools {
         };
         let line = String::from_utf8_lossy(&version.stdout);
         let identity = format!("c++ || {} || 0", line.lines().next().unwrap_or(""));
-        let facts_dir = aerie_replay::merged_facts();
         // the family is what this compiler's predefined macros state, as the library's own probe reads them
         let macros = Command::new("c++")
             .args(["-dM", "-E", "-x", "c++", "/dev/null"])
@@ -215,13 +214,9 @@ impl Tools {
             r#"{"headers":"roots","gcc":false}"#.to_string()
         };
         let stated = aerie_replay::host_stated(&stated).unwrap();
-        let answer = aerie_replay::answer_host(
-            &facts_dir,
-            &identity,
-            &aerie_cpu_lib::host_state::probe(),
-            &stated,
-        )
-        .expect("the facts of this machine");
+        let answer =
+            aerie_replay::answer_host(&identity, &aerie_cpu_lib::host_state::probe(), &stated)
+                .expect("the facts of this machine");
         let machine = aether_contract::json::Contract::parse(&answer).unwrap().0;
         let build = machine.get("host_build").expect("host_build").clone();
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -412,11 +407,7 @@ fn the_units_of_three_kernels_and_the_set_text_link_into_one_library_that_resolv
     let mut objects = vec![];
     for (kernel, answer) in KERNELS.iter().zip(&answers) {
         for unit in &answer.units {
-            for text in unit
-                .texts
-                .iter()
-                .filter(|t| t.target == aerie_lowering::lower::request::Target::Host)
-            {
+            for text in unit.texts.iter().filter(|t| t.key == "host") {
                 let name = format!("{kernel}_{}", unit.meta.name);
                 std::fs::write(dir.join(format!("{name}.cpp")), &text.text).unwrap();
                 tools.object(
@@ -477,20 +468,21 @@ fn the_units_of_three_kernels_and_the_set_text_link_into_one_library_that_resolv
     );
 }
 
-/// The device facts answer's `embed` recipe for the nvcc of the stand-in identity, with the data directory `facts_dir`.
-fn embed_of(facts_dir: &Path) -> Result<Json, String> {
+/// The device facts answer's `embed` recipe for the nvcc of the stand-in identity, over the documents `documents`.
+fn embed_of(documents: &[(&str, &str)]) -> Result<Json, String> {
     let identity =
         "/usr/local/cuda/bin/nvcc || Cuda compilation tools, release 12.6, V12.6.77 || 0";
     let stated = aerie_replay::device_stated(r#"{"device_release":"12.6"}"#).unwrap();
-    let answer = aerie_replay::answer_device(facts_dir, identity, &stated).map_err(String::from)?;
+    let answer =
+        aerie_replay::answer_device_over(documents, identity, &stated).map_err(String::from)?;
     let machine = aether_contract::json::Contract::parse(&answer).unwrap().0;
     let build = machine.get("device_build").expect("device_build");
     Ok(build.get("embed").expect("embed").clone())
 }
 
-/// The shipped data directory.
-fn shipped() -> PathBuf {
-    aerie_replay::merged_facts()
+/// The documents of the libraries.
+fn shipped() -> &'static [(&'static str, &'static str)] {
+    aerie_replay::all_documents()
 }
 
 /// The assembler source of an embed recipe for an operating system, with its places filled.
@@ -506,7 +498,7 @@ fn embed_source(embed: &Json, system: &str, symbol: &str, path: &Path) -> String
 
 #[test]
 fn the_linux_recipe_is_what_the_data_states_it_cannot_be_assembled_here() {
-    let embed = embed_of(&shipped()).unwrap();
+    let embed = embed_of(shipped()).unwrap();
     let text = embed_source(&embed, "linux", "u__image", Path::new("/i.bin"));
     let body = "\t.section .rodata\n\t.balign 16\n\t.globl u__image\n\t.type u__image, %object\nu__image:\n\t.incbin \"/i.bin\"\nu__image__end:\n";
     let rest = "\t.size u__image, .-u__image\n\t.globl u__image_size\n\t.type u__image_size, %object\n\t.balign 8\nu__image_size:\n\t.quad u__image__end - u__image\n\t.size u__image_size, 8\n\t.section .note.GNU-stack,\"\",%progbits\n";
@@ -532,23 +524,16 @@ fn the_linux_recipe_is_what_the_data_states_it_cannot_be_assembled_here() {
     );
 }
 
-/// A copy of the data directory with one text of `cuda_image.json` replaced.
-fn edited_facts(name: &str, from: &str, to: &str) -> PathBuf {
-    let dir = scratch(name);
-    for entry in std::fs::read_dir(shipped()).unwrap() {
-        let path = entry.unwrap().path();
-        std::fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
-    }
-    let file = dir.join("cuda_image.json");
-    let text = std::fs::read_to_string(&file).unwrap();
+/// The documents with one text of `cuda_image.json` replaced.
+fn edited_facts(from: &str, to: &str) -> &'static [(&'static str, &'static str)] {
+    let text = aerie_replay::text_of(shipped(), "cuda_image.json");
     assert!(text.contains(from), "{from}");
-    std::fs::write(file, text.replacen(from, to, 1)).unwrap();
-    dir
+    aerie_replay::with_document(shipped(), "cuda_image.json", text.replacen(from, to, 1))
 }
 
 #[test]
 fn each_system_embeds_one_incbin_between_the_symbol_and_its_end_with_no_byte_after_it() {
-    let embed = embed_of(&shipped()).unwrap();
+    let embed = embed_of(shipped()).unwrap();
     // what a line may be between the end label and the size word: names, types, sizes and alignment, never data
     let layout_only = [".size", ".globl", ".type", ".balign", ".p2align"];
     for (system, prefix) in [("linux", ""), ("macos", "_")] {
@@ -567,24 +552,20 @@ fn each_system_embeds_one_incbin_between_the_symbol_and_its_end_with_no_byte_aft
 
 #[test]
 fn an_operating_system_without_a_recipe_and_a_key_the_data_does_not_know_are_refused_by_name() {
-    let tail = edited_facts(
-        "embed_tail",
-        "\"compile\":",
-        "\"image_tail\": {}, \"compile\":",
-    );
-    let said = embed_of(&tail).unwrap_err();
+    let tail = edited_facts("\"compile\":", "\"image_tail\": {}, \"compile\":");
+    let said = embed_of(tail).unwrap_err();
     assert!(
         said.contains("cuda_image.json has the unknown key image_tail"),
         "{said}"
     );
-    let no_object = edited_facts("embed_object", "\"macos\": [", "\"other\": [");
-    let said = embed_of(&no_object).unwrap_err();
+    let no_object = edited_facts("\"macos\": [", "\"other\": [");
+    let said = embed_of(no_object).unwrap_err();
     assert!(
         said.contains("cuda_image.json has the unknown key other"),
         "{said}"
     );
-    let missing = edited_facts("embed_missing", "\"linux\": [", "\"other\": [");
-    assert!(embed_of(&missing).is_err());
+    let missing = edited_facts("\"linux\": [", "\"other\": [");
+    assert!(embed_of(missing).is_err());
 }
 
 /// A program that opens the library at its first argument and, for every unit that names a device image, compares the bytes and
@@ -635,7 +616,7 @@ int main(int, char** argv) {
 fn images_embedded_by_the_recipe_are_read_back_byte_for_byte_through_the_symbols_the_record_names()
 {
     let Some(tools) = Tools::found() else { return };
-    let embed = embed_of(&shipped()).unwrap();
+    let embed = embed_of(shipped()).unwrap();
     let system = if cfg!(target_os = "macos") {
         "macos"
     } else {

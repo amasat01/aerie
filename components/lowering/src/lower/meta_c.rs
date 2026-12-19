@@ -153,7 +153,7 @@ impl Out {
             ("name", lit(name)),
             ("digest", digest_bytes(digest)?),
         ];
-        Ok(self.record("eg_unit_ref", what, &members).to_string())
+        Ok(self.record("eg_unit_ref", what, &members).clone())
     }
     /// A thread box object, or NULL.
     fn thread_box(&mut self, what: &str, held: &Option<ThreadBox>) -> String {

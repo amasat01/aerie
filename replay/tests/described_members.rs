@@ -3,9 +3,9 @@
 //! planes carry, and the refusal by name of a request whose plane facts are malformed.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod typed;
-use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{Body, KernelRequest, PlaneGroup};
 use aerie_lowering::lower::unit_meta::SlotRole;
+use aerie_replay::Target;
 use aether_contract::json::Json;
 use codec::json::{parse, J};
 
@@ -42,7 +42,7 @@ fn keys(object: &J) -> Vec<&str> {
 #[test]
 fn every_unit_of_the_fixture_states_its_slot_tables_for_every_slot_its_rule_covers() {
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], false);
+        let answer = typed::lowered(&call, false);
         for unit in &answer.units {
             let description = description_of(unit);
             let at = |m: &str| {
@@ -88,7 +88,7 @@ fn every_unit_of_the_fixture_states_its_slot_tables_for_every_slot_its_rule_cove
 /// The call `name` of the fixture as the host library is asked for it.
 fn host_request(name: &str) -> (typed::Call, KernelRequest) {
     let call = typed::calls().into_iter().find(|c| c.name == name).unwrap();
-    let request = typed::request_for(&call, Target::Host, &[], false);
+    let request = typed::request_for(&call, Target::Host, false);
     (call, request)
 }
 
@@ -153,7 +153,7 @@ fn the_plane_facts_and_run_stores_the_request_states_are_the_descriptions() {
 fn a_shared_parameter_states_its_natural_shape_from_the_planes_axes() {
     let mut shared = 0;
     for call in typed::calls() {
-        let request = typed::request_for(&call, Target::Host, &[], false);
+        let request = typed::request_for(&call, Target::Host, false);
         let Ok(answer) = typed::run(&call, &request) else {
             continue;
         };
@@ -271,7 +271,7 @@ fn an_auto_group_states_every_count_of_each_branch_it_costs() {
     };
     let mut arithmetic = 0.0;
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], false);
+        let answer = typed::lowered(&call, false);
         for unit in &answer.units {
             let description = description_of(unit);
             for group in description.get("dispatch").unwrap().arr() {
@@ -315,7 +315,7 @@ fn an_auto_group_states_every_count_of_each_branch_it_costs() {
 fn every_stage_of_a_cut_kernel_carries_its_units_own_description_and_cells() {
     let mut cut = 0;
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], false);
+        let answer = typed::lowered(&call, false);
         for unit in &answer.units {
             let description = description_of(unit);
             let Some(stages) = description.get("stages") else {
@@ -349,7 +349,7 @@ fn every_stage_of_a_cut_kernel_carries_its_units_own_description_and_cells() {
 fn the_description_a_stage_nests_states_every_member_of_a_built_one_but_stages() {
     let mut cut = 0;
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], false);
+        let answer = typed::lowered(&call, false);
         for unit in &answer.units {
             let description = description_of(unit);
             let Some(stages) = description.get("stages") else {
@@ -673,7 +673,7 @@ fn a_run_store_the_kernel_binds_without_listing_or_declaring_it_is_kept() {
     let (call, request, unlisted) = typed::calls()
         .into_iter()
         .find_map(|call| {
-            let request = typed::request_for(&call, Target::Host, &[], false);
+            let request = typed::request_for(&call, Target::Host, false);
             let Body::Plain(member) = &request.body else {
                 return None;
             };

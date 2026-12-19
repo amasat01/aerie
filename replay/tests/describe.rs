@@ -5,9 +5,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod merge_input;
 mod typed;
-use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{DerivativeTag, KernelAnswer, RelationKind, Steps};
 use aerie_lowering::lower::unit_meta::DerivedRole;
+use aerie_replay::Target;
 use aether_contract::json::{Contract, Json};
 use codec::json::{parse, J};
 
@@ -27,8 +27,8 @@ fn keys(object: &J) -> Vec<&str> {
 fn the_description_of_every_unit_of_the_fixture_states_its_meta() {
     let mut related = 0;
     for call in typed::calls() {
-        let request = typed::request_for(&call, Target::Host, &[], false);
-        let answer = typed::lowered(&call, &[], false);
+        let request = typed::request_for(&call, Target::Host, false);
+        let answer = typed::lowered(&call, false);
         // every description reads back under the record's own rules (no member twice, none unknown)
         let reread = KernelAnswer::from_json(&answer.to_json())
             .unwrap_or_else(|why| panic!("{}: {}", call.name, why.reason));
@@ -99,8 +99,8 @@ fn the_description_of_every_unit_of_the_fixture_states_its_meta() {
 fn the_finish_record_states_the_step_count_the_request_declares() {
     let mut fixed = 0;
     for call in typed::calls() {
-        let request = typed::request_for(&call, Target::Host, &[], false);
-        let answer = typed::lowered(&call, &[], false);
+        let request = typed::request_for(&call, Target::Host, false);
+        let answer = typed::lowered(&call, false);
         for unit in answer.units.iter().filter(|u| u.meta.finish.is_some()) {
             let description = description_of(unit);
             // the finish record follows the flag that says the unit writes its mask, as a binder reads the two together
@@ -137,7 +137,7 @@ fn an_adjoint_like_gradient_is_stated_among_every_gradient() {
     let (call, mut request, plane, of) = typed::calls()
         .into_iter()
         .find_map(|call| {
-            let request = typed::request_for(&call, Target::Host, &[], false);
+            let request = typed::request_for(&call, Target::Host, false);
             let row = request
                 .relations
                 .iter()
@@ -170,7 +170,7 @@ fn a_segmented_branch_states_the_planes_of_its_group() {
         .iter()
         .flat_map(|call| [Target::Host, Target::Device].map(|t| (call, t)));
     for (call, target) in both {
-        let Ok(answer) = typed::run(call, &typed::request_for(call, target, &[], false)) else {
+        let Ok(answer) = typed::run(call, &typed::request_for(call, target, false)) else {
             continue;
         };
         let bound: Vec<&str> = answer
@@ -209,7 +209,7 @@ fn a_segmented_branch_states_the_planes_of_its_group() {
 fn every_dispatch_entry_states_its_selector() {
     let mut entries = 0;
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], false);
+        let answer = typed::lowered(&call, false);
         let bound: Vec<&str> = answer
             .units
             .iter()
@@ -249,7 +249,7 @@ fn every_dispatch_entry_states_its_selector() {
 fn the_classify_unit_of_a_segmented_group_states_the_planes_its_selector_reads_as_index_planes() {
     let mut classifiers = 0;
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], false);
+        let answer = typed::lowered(&call, false);
         for unit in &answer.units {
             let Some(own) = unit.meta.body.dispatches.iter().find(|d| {
                 d.strategy == aerie_lowering::lower::unit_meta::DispatchStrategy::Segmented
@@ -303,7 +303,7 @@ fn the_kernel_unit_lists_each_derived_unit_by_role_name_and_digest_and_a_twin_wi
     ];
     for (line, units) in expected {
         let call = typed::calls().into_iter().find(|c| c.name == line).unwrap();
-        let answer = typed::lowered(&call, &[], false);
+        let answer = typed::lowered(&call, false);
         let digest_of = |name: &str| {
             let unit = answer.units.iter().find(|u| u.meta.name == name).unwrap();
             unit.meta.digest.clone()
@@ -341,7 +341,7 @@ fn the_kernel_unit_lists_each_derived_unit_by_role_name_and_digest_and_a_twin_wi
 #[test]
 fn the_jump_record_of_a_derivative_tag_reaches_the_description_as_stated() {
     let call = typed::calls().into_iter().next().unwrap();
-    let mut request = typed::request_for(&call, Target::Host, &[], false);
+    let mut request = typed::request_for(&call, Target::Host, false);
     let record = r#"{"rule":"spread","cells":["jump_near0","jump_sd0_2"],"h":null}"#;
     let mut text = request.to_json();
     let tag = format!(r#""derivative":{{"kind":"Vjp","wrt":["t"],"primal":"p","jump":{record}}},"#);
@@ -369,7 +369,7 @@ fn the_jump_record_of_a_derivative_tag_reaches_the_description_as_stated() {
 #[test]
 fn the_reverse_choice_of_a_derivative_tag_reaches_the_description_as_stated() {
     let call = typed::calls().into_iter().next().unwrap();
-    let text = typed::request_for(&call, Target::Host, &[], false).to_json();
+    let text = typed::request_for(&call, Target::Host, false).to_json();
     let tagged = |choice: &str| {
         let tag = format!(
             r#""derivative":{{"kind":"Vjp","wrt":["t"],"primal":"p","steps_reverse":{choice}}},"#
@@ -402,7 +402,7 @@ fn a_derived_unit_states_the_derivative_tag_of_its_own_entry_and_never_the_kerne
         .into_iter()
         .find(|c| c.name == "pend_recorded_host")
         .unwrap();
-    let mut request = typed::request_for(&call, Target::Host, &[], false);
+    let mut request = typed::request_for(&call, Target::Host, false);
     let tag = |primal: &str| DerivativeTag {
         kind: "Vjp".into(),
         wrt: vec!["theta".into()],
@@ -438,11 +438,13 @@ fn a_derived_unit_states_the_derivative_tag_of_its_own_entry_and_never_the_kerne
 /// The answers of the two libraries to the first call that has a unit with a text, and the merge input over them.
 fn both_answers() -> (KernelAnswer, KernelAnswer) {
     let call = typed::calls().into_iter().next().unwrap();
-    let mut lead = typed::request_for(&call, Target::Device, &[], false);
-    lead.companions = vec![Target::Host];
+    let mut lead = typed::request_for(&call, Target::Device, false);
+    lead.companions = vec!["host".into()];
+    lead.writers = vec![("host".into(), typed::writer_of("host"))];
     let device = typed::run(&call, &lead).unwrap();
-    let mut beside = typed::request_for(&call, Target::Host, &[], false);
-    beside.peer = Some((Target::Device, device.peer.clone().unwrap()));
+    let mut beside = typed::request_for(&call, Target::Host, false);
+    beside.peer = Some(("cuda".into(), device.peer.clone().unwrap()));
+    beside.writers = vec![("cuda".into(), typed::writer_of("cuda"))];
     let host = typed::run(&call, &beside).unwrap();
     (device, host)
 }

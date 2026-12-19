@@ -3,12 +3,11 @@
 #![warn(missing_docs)]
 #![warn(clippy::missing_docs_in_private_items)]
 use aerie_lowering::aerie_h::ObTable;
-use aerie_lowering::backend::{Backend, Renderer};
+use aerie_lowering::backend::{not_raising, Backend, Writer};
 use aerie_lowering::door::table as door_table;
 use aerie_lowering::facts::{CardSet, Failed};
 use aerie_lowering::lower::card::TargetCards;
 use aerie_lowering::lower::request::KernelRequest;
-use aerie_lowering::lower::request::Target;
 use aether_contract::json::Json;
 use aether_contract::refuse::Refusal;
 use std::ffi::CStr;
@@ -30,8 +29,8 @@ mod unit_build;
 const ABI: u32 = include!(concat!(env!("OUT_DIR"), "/abi.rs"));
 /// The library's identity: 64 hex digits, fixed at build time.
 const IDENTITY: &str = include_str!(concat!(env!("OUT_DIR"), "/identity.txt"));
-/// The data documents a caller may replace for one call: the device build card and the device document.
-const CARDS: [&str; 2] = ["cuda_build.json", "cuda.json"];
+// The data documents the library holds, compiled in from its `facts` folder at its build (`DOCUMENTS`).
+include!(concat!(env!("OUT_DIR"), "/documents.rs"));
 
 /// The header trees the library embeds, from the folders its build names.
 mod trees {
@@ -64,7 +63,7 @@ impl Backend for Cuda {
     fn name(&self) -> &'static CStr {
         c"cuda"
     }
-    fn target_name(&self) -> &'static str {
+    fn target_id(&self) -> &'static str {
         "cuda"
     }
     fn probe(&self) {}
@@ -77,23 +76,19 @@ impl Backend for Cuda {
     fn identity(&self) -> &'static str {
         IDENTITY
     }
-    fn target(&self) -> Target {
-        Target::Device
-    }
     fn format(&self) -> &'static str {
         "ptx"
     }
     fn artifact_form(&self, request: &KernelRequest) -> Result<Option<String>, Refusal> {
         match image::form_of(request)? {
             Some(form) => Ok(Some(form.word().to_string())),
-            None if request.targets.contains(&Target::Device) => Err(aether_contract::refuse::bad(
+            None => Err(aether_contract::refuse::bad(
                 "request key image_format: a device target needs one",
             )),
-            None => Ok(None),
         }
     }
-    fn card_names(&self) -> &'static [&'static str] {
-        &CARDS
+    fn documents(&self) -> &'static [(&'static str, &'static str)] {
+        DOCUMENTS
     }
     fn option_names(&self) -> &'static [&'static str] {
         &["arch", "literal_table"]
@@ -155,6 +150,9 @@ impl Backend for Cuda {
     fn host_compiler(&self) -> Option<&'static str> {
         Some("host_compiler")
     }
+    fn raise(&self, _request: &str) -> Result<String, toolkit::Refusal> {
+        Err(not_raising(self.name(), "cpu"))
+    }
     fn toolkit(&self) -> Result<&'static Toolkit, toolkit::Refusal> {
         /// The tool side, made on first use from the table, the trees and the process environment.
         static TOOLKIT: OnceLock<Result<Toolkit, toolkit::Refusal>> = OnceLock::new();
@@ -173,31 +171,38 @@ impl Backend for Cuda {
             .as_ref()
             .map_err(Clone::clone)
     }
-    fn render(&self) -> Renderer {
-        aether_writers::unit::arm::render_with::<writer_device::Device>
+    fn writer(&self) -> Writer {
+        Writer::of(writer_device::door::aw_wing_device())
     }
 }
 
-/// The shipped documents of the library, for the tests that read what they state.
+/// The documents of the library, for the tests that read what they state.
 #[cfg(test)]
 mod testing {
-    use std::path::{Path, PathBuf};
-
-    /// Every document a caller may replace.
-    pub const ALL_CARDS: &[&str] = &super::CARDS;
-
-    /// The folder of the shipped documents.
-    pub fn shipped() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("facts")
+    /// The text of the document `name`.
+    pub fn text(name: &str) -> &'static str {
+        super::DOCUMENTS
+            .iter()
+            .find_map(|(held, text)| (*held == name).then_some(*text))
+            .unwrap_or_else(|| panic!("the library holds no document {name}"))
     }
 
-    /// The text of the shipped document `name`, kept for the life of the process.
-    pub fn text(name: &str) -> &'static str {
-        Box::leak(
-            std::fs::read_to_string(shipped().join(name))
-                .unwrap()
-                .into_boxed_str(),
-        )
+    /// The documents of the library with the texts of `replaced` (name, text) in place of its own: how a test gives the readers a
+    /// document of other content. Kept for the life of the process.
+    pub fn variant(replaced: &[(String, String)]) -> &'static [(&'static str, &'static str)] {
+        let documents: Vec<(&'static str, &'static str)> = super::DOCUMENTS
+            .iter()
+            .map(|(name, text)| {
+                let text = replaced
+                    .iter()
+                    .find(|(held, _)| held == name)
+                    .map_or(*text, |(_, other)| {
+                        Box::leak(other.clone().into_boxed_str())
+                    });
+                (*name, text)
+            })
+            .collect();
+        Box::leak(documents.into_boxed_slice())
     }
 }
 

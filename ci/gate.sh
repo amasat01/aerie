@@ -9,7 +9,7 @@
 # list sources.txt and its sources) and plugin/ (the DLPack header). The list names each source with its group and each group with its flags; the cpu library is built from the groups core, host and absent, the cuda library from core, host and device, the binding is compiled against its header,
 # and the libraries embed the headers it holds. The binding and tidy legs refuse by name a root that lacks one of eagle/door/eg_door.h, eagle/door/sources.txt
 # and plugin/dlpack.h. The build also needs CXX (a C++23 compiler; the cpu library links no threading runtime: the exports leg refuses one)
-# and the raptor sibling's cpu facts and host door rows (RAPTOR);
+# and the raptor sibling (RAPTOR);
 # no prebuilt door library is an input. The cuda library also embeds the door's device group when the machine has a CUDA toolkit (nvcc: HAWK_NVCC or PATH; see the header of
 # backends/cuda/build.rs); without one it is built without the door, and the exports leg prints which mode it checked.
 # AERIE_SANITIZE=thread builds the binding and the cpu library's C and C++ objects with ThreadSanitizer (the binding and wheels legs, run
@@ -22,30 +22,18 @@ out=$(mktemp "${TMPDIR:-/tmp}/gate.XXXXXX")
 trap 'rm -f "$out" "$out".*' EXIT
 CFILES=$(git ls-files loader contract binding/template | grep -E '\.(c|h)$')
 
-# A library that embeds headers (its folder holds headers.sh) embeds them from folders its build names (AERIE_<BACKEND>_<TREE>_HEADERS,
-# TREE being each folder prepare_headers.sh writes for it: aether, eagle, facts, ir and any the backend adds). This gate prunes them from the
-# checkouts named by AERIE_AETHER_SRC (the aether checkout) and AERIE_EAGLE_SRC (the eagle checkout that holds eagle/door and plugin/)
-# into target/headers, and exports those variables; a leg that builds is red without the two.
-# builds the contract's static libraries in the raptor sibling (a no-op when current): the header step copies them and the binding links them
+# A library that embeds headers prunes them itself, in its build script, from the checkouts that sit beside the repository
+# (toolkit::prune); the one thing it needs from outside is the raptor IR and wings archives, which `contract_libraries` builds.
+# builds the contract's static libraries in the raptor sibling (a no-op when current): the library builds stage them and the binding links them
 contract_libraries() {
   cargo build --release -j "$JOBS" --manifest-path "${RAPTOR:-../raptor}/Cargo.toml" -p raptor_ir -p raptor_wings -p raptor_support >"$out" 2>&1 \
     || { grep -E "^error" "$out" | head -3; echo "RED: build of the contract libraries in ${RAPTOR:-../raptor}"; return 1; }
 }
 
 build_env() {
-  [ -z "$AERIE_CPU_AETHER_HEADERS" ] || return 0
-  [ -n "$AERIE_AETHER_SRC" ] && [ -n "$AERIE_EAGLE_SRC" ] || { echo "RED: AERIE_AETHER_SRC and AERIE_EAGLE_SRC name the checkouts whose headers the libraries embed"; return 1; }
+  [ -z "$contract_libraries_built" ] || return 0
   contract_libraries || return 1
-  sh ci/prepare_headers.sh target/headers "$AERIE_AETHER_SRC" "$AERIE_EAGLE_SRC" >"$out.headers" 2>&1 || { tail -3 "$out.headers"; echo "RED: ci/prepare_headers.sh"; return 1; }
-  cat "$out.headers"
-  for id in $(backend_ids); do
-    [ -f "backends/$id/headers.sh" ] || continue
-    up=$(echo "$id" | tr a-z A-Z)
-    for dir in target/headers/$id/*/; do
-      tree=$(basename "$dir"); tu=$(echo "$tree" | tr a-z A-Z)
-      eval "export AERIE_${up}_${tu}_HEADERS=$PWD/target/headers/$id/$tree"
-    done
-  done
+  contract_libraries_built=1
 }
 
 leg_skips=0; test_skips=0
@@ -111,8 +99,6 @@ leg_test() {
 leg_exports() {
   build_env || return 1
   sh ci/export_rules_test.sh >"$out" 2>&1 || { cat "$out"; echo "RED: ci/export_rules_test.sh"; return 1; }
-  echo "examined: $(cat "$out")"
-  sh ci/headers_test.sh "$AERIE_AETHER_SRC" "$AERIE_EAGLE_SRC" >"$out" 2>&1 || { cat "$out"; echo "RED: ci/headers_test.sh"; return 1; }
   echo "examined: $(cat "$out")"
   sh check_exports.sh >"$out" 2>"$out.err" || { tail -3 "$out" "$out.err"; echo "RED: check_exports.sh"; return 1; }
   n=$(grep -c . "$out"); echo "examined: $n libraries: $(tr '\n' ';' < "$out")"

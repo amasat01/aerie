@@ -7,16 +7,18 @@
 mod merge_input;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
-use aerie_lowering::lower::request::Target;
+use aerie_replay::Target;
 
 /// The answers of the two libraries to the call, device first.
 fn both(call: &typed::Call) -> (KernelAnswer, KernelAnswer) {
-    let mut lead = typed::request_for(call, Target::Device, &[], false);
-    lead.companions = vec![Target::Host];
+    let mut lead = typed::request_for(call, Target::Device, false);
+    lead.companions = vec!["host".into()];
+    lead.writers = vec![("host".into(), typed::writer_of("host"))];
     let device =
         typed::run(call, &lead).unwrap_or_else(|why| panic!("{}: device: {why}", call.name));
-    let mut beside = typed::request_for(call, Target::Host, &[], false);
-    beside.peer = Some((Target::Device, device.peer.clone().expect("a record")));
+    let mut beside = typed::request_for(call, Target::Host, false);
+    beside.peer = Some(("cuda".into(), device.peer.clone().expect("a record")));
+    beside.writers = vec![("cuda".into(), typed::writer_of("cuda"))];
     let host = typed::run(call, &beside).unwrap_or_else(|why| panic!("{}: host: {why}", call.name));
     (device, host)
 }
@@ -45,7 +47,7 @@ fn every_call_of_the_fixture_merges_for_any_order_of_answers() {
             call.name
         );
         let merged = KernelAnswer::from_json(&merged).expect("the merged answer reads");
-        let alone = typed::lowered(call, &[], false);
+        let alone = typed::lowered(call, false);
         assert_eq!(merged.units.len(), alone.units.len(), "{}", call.name);
         for (unit, (d, h)) in merged
             .units
@@ -170,7 +172,7 @@ const TEXT_DIGESTS: &str = include_str!("data/unit_text_digests.txt");
 fn the_texts_of_every_call_of_the_fixture_are_the_ones_the_earlier_records_wrote() {
     let mut found = vec![];
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], false);
+        let answer = typed::lowered(&call, false);
         for (unit, held) in answer.units.iter().enumerate() {
             for (text, one) in held.texts.iter().enumerate() {
                 let digest = codec::sha256::hex(one.text.as_bytes());

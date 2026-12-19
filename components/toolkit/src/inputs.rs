@@ -324,6 +324,28 @@ pub fn files(stated: &Stated, root: &Path) -> Done<BTreeMap<String, PathBuf>> {
     Ok(found)
 }
 
+/// The include roots of the stated header trees a runtime's sources include by their checkout's name: for a tree of the `aether` or
+/// `eagle` checkout (the headers are named `aether/...` and `eagle/...`, so the root is the folder above them) that checkout, for
+/// the `raptor` tree the folder the line names (the integer header sits directly in it). Each root once, in the order stated.
+#[must_use]
+pub fn include_roots(stated: &Stated, root: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = vec![];
+    for input in &stated.lines {
+        let Input::Tree { name, path } = input else {
+            continue;
+        };
+        let folder = match name.as_str() {
+            "aether" | "eagle" => Path::new(path).components().next().map(|c| root.join(c)),
+            "raptor" => Some(root.join(path)),
+            _ => None,
+        };
+        if let Some(folder) = folder.filter(|folder| !roots.contains(folder)) {
+            roots.push(folder);
+        }
+    }
+    roots
+}
+
 /// The identity of the library: sha256, as 64 hex digits, over the form text, the backend id, every word `name=value` in sorted
 /// order (a `built` line is the word `built <path>=<command>`: its bytes depend on the folder it was built in, its sources are
 /// stated by their own lines), then every file of [`files`] as `path\0bytes\0`. Paths are relative to `root`, so two checkouts

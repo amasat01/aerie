@@ -400,8 +400,7 @@ mod tests {
     use super::super::lower;
     use super::super::unit_meta::{DerivedRole, LinkForm, LinkWhat};
     use super::*;
-    use crate::lower::request::Target;
-    use crate::testing::{host_facts, shipped, TestHost};
+    use crate::testing::{host_facts, TestHost};
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
     use raptor_ir::dump::rx_load;
 
@@ -452,7 +451,7 @@ mod tests {
         };
         assert_eq!(status, RX_OK, "{:?}", unsafe { (*ctx).err.clone() });
         let request = KernelRequest::from_json(
-            r#"{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}, "facts": {"Host": "{}"}}"#,
+            r#"{"name": "k", "scalar": "Float64", "target": "host", "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}}"#,
         )
         .unwrap();
         let member = Member {
@@ -521,7 +520,7 @@ mod tests {
                 reduced: false,
             };
             let own = KernelRequest {
-                facts: vec![(Target::Host, host_facts(&[]))],
+                facts: host_facts(),
                 body: Body::Plain(member.clone()),
                 ..request.clone()
             };
@@ -546,7 +545,7 @@ mod tests {
                 ..own
             };
             answer = Some(
-                lower(&TestHost, ctx, &request.to_json(), &shipped())
+                lower(&TestHost, ctx, &request.to_json(), &request.facts)
                     .unwrap()
                     .units,
             );
@@ -624,7 +623,7 @@ mod tests {
         let mut reason = String::new();
         with_kernel("SegmentedDispatch", moving, |ctx, request, member| {
             let own = KernelRequest {
-                facts: vec![(Target::Host, host_facts(&[]))],
+                facts: host_facts(),
                 body: Body::Plain(member.clone()),
                 ..request.clone()
             };
@@ -644,7 +643,7 @@ mod tests {
                 }],
                 ..own
             };
-            reason = lower(&TestHost, ctx, &stated.to_json(), &shipped())
+            reason = lower(&TestHost, ctx, &stated.to_json(), &stated.facts)
                 .unwrap_err()
                 .reason;
         });

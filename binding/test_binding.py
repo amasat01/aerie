@@ -950,11 +950,25 @@ shipped = c.backend_card(lib, "build.json")
 assert json.loads(shipped)["lanes"]["team_threads"] == 128, shipped
 e = raises(
     o.BadRequest,
-    lambda: c.backend_card(lib, "cpu.json"),
+    lambda: c.backend_card(lib, "nothing.json"),
     "backend_card: another name",
 )
-assert "cpu.json" in str(e), str(e)
+assert "nothing.json" in str(e), str(e)
 done.append("backend_card")
+# the writer record comes back as one text, exactly the writer member of the library's facts answer
+writer = c.backend_writer(lib)
+assert isinstance(writer, str), writer
+stated_host = {
+    "headers": "roots",
+    "gcc": False,
+    "isa": "arm64",
+    "l1d_bytes": 131072,
+    "l2_bytes": 16777216,
+    "cache_source": "stated",
+}
+facts = c.backend_facts(lib, "host", "c++ || clang version 21.0.0 || 0", json.dumps(stated_host))
+assert json.loads(facts)["writer"] == json.loads(writer), (facts, writer)
+done.append("backend_writer")
 cuda_folder = folder_of("CUDA_LIB")
 test_sideways.run(
     done,

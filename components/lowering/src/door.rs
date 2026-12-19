@@ -275,7 +275,7 @@ unsafe extern "C" fn declare(
     unsafe { rx_declare_dialect(ctx_of(ctx), manifest, manifest_len, key) }
 }
 
-/// Renders the unit whose walk the context holds: text, body, entry and meta, four parts.
+/// Renders the unit whose walk the context holds through the library's writer: text, body, entry and facts, four parts.
 ///
 /// # Safety
 /// `ctx` is a live context the loader made; `contract` holds `contract_len` bytes; `reply` as [`guarded`] takes it.
@@ -290,9 +290,12 @@ unsafe extern "C" fn render<B: Backend>(
     unsafe {
         guarded("render", reply, || {
             let contract = bytes(contract, contract_len, "contract")?;
-            let unit =
-                (B::default().render())(lower::door_ctx(ctx_of(ctx)), walk, contract.as_bytes())?;
-            Ok(vec![unit.text, unit.body, unit.entry, unit.meta.json()])
+            let unit = B::default().writer().render(
+                lower::door_ctx(ctx_of(ctx)),
+                walk,
+                contract.as_bytes(),
+            )?;
+            Ok(unit.into())
         })
     }
 }
@@ -313,17 +316,15 @@ unsafe extern "C" fn facts<B: Backend>(
             let (target, compiler) = (text(target, "target")?, text(compiler, "compiler")?);
             let backend = B::default();
             facts::serves(&backend, target).map_err(facts::Failed::refusal)?;
-            let (record, docs) = if stated.is_null() {
-                (Json::Obj(vec![]), vec![])
+            let record = if stated.is_null() {
+                Json::Obj(vec![])
             } else {
-                facts::split_stated(text(stated, "stated")?).map_err(facts::Failed::refusal)?
+                facts::stated_record(text(stated, "stated")?).map_err(facts::Failed::refusal)?
             };
             let stated = backend
                 .read_stated(&record)
                 .map_err(facts::Failed::refusal)?;
-            let dir =
-                facts::facts_dir(None).map_err(|reason| facts::Failed::Card(reason).refusal())?;
-            let answer = facts::answer(&dir, &backend, compiler, &docs, &backend.probe(), &stated)
+            let answer = facts::answer(&backend, compiler, &backend.probe(), &stated)
                 .map_err(facts::Failed::refusal)?;
             Ok(vec![answer])
         })
@@ -344,12 +345,8 @@ unsafe extern "C" fn lower<B: Backend>(
     unsafe {
         guarded("lower", reply, || {
             let request = bytes(request, request_len, "request")?;
-            let dir = facts::facts_dir(None).map_err(|reason| Refusal {
-                kind: RefusalKind::Fault,
-                reason,
-            })?;
-            let request = tool::with_facts(&B::default(), request)?;
-            let answer = lower::lower(&B::default(), ctx_of(ctx), &request, &dir)?;
+            let (request, own_facts) = tool::with_facts(&B::default(), request)?;
+            let answer = lower::lower(&B::default(), ctx_of(ctx), &request, &own_facts)?;
             Ok(vec![answer.to_json()])
         })
     }
@@ -364,11 +361,21 @@ unsafe extern "C" fn card<B: Backend>(name: *const c_char, reply: *mut ObReply) 
     unsafe {
         guarded("card", reply, || {
             let name = text(name, "name")?;
-            let dir =
-                facts::facts_dir(None).map_err(|reason| facts::Failed::Card(reason).refusal())?;
-            let card =
-                facts::shipped_card(&B::default(), &dir, name).map_err(facts::Failed::refusal)?;
+            let card = facts::shipped_card(&B::default(), name).map_err(facts::Failed::refusal)?;
             Ok(vec![card])
+        })
+    }
+}
+
+/// The library's writer record, as its wing states it: the text the facts answer holds as its member `writer`.
+///
+/// # Safety
+/// `reply` as [`guarded`] takes it.
+unsafe extern "C" fn writer<B: Backend>(reply: *mut ObReply) -> i32 {
+    // SAFETY: as the caller states.
+    unsafe {
+        guarded("writer", reply, || {
+            Ok(vec![B::default().writer().facts()?.to_text()])
         })
     }
 }
@@ -583,10 +590,11 @@ unsafe extern "C" fn raise<B: Backend>(
     // SAFETY: as the caller states.
     unsafe {
         guarded("raise", reply, || {
-            Ok(vec![crate::raise::raise(
-                &B::default(),
-                bytes(request, request_len, "request")?,
-            )?])
+            Ok(vec![B::default().raise(bytes(
+                request,
+                request_len,
+                "request",
+            )?)?])
         })
     }
 }
@@ -659,6 +667,7 @@ pub fn table<B: Backend>() -> ObTable {
         raise: raise::<B>,
         author,
         publish,
+        writer: writer::<B>,
     }
 }
 

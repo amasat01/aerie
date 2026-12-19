@@ -3,17 +3,28 @@
 use crate::facts::{CardSet, Failed};
 use crate::lower::card::TargetCards;
 use crate::lower::request::KernelRequest;
-use crate::lower::request::Target;
 use aether_contract::json::Json;
 use aether_contract::refuse::{Refusal, RefusalKind};
-use aether_writers::unit::entry::Written;
-use raptor_door::safe::RxCtxPtr;
+use raptor_ir::record::Ctx;
 use std::ffi::CStr;
 use std::path::Path;
 use toolkit::Toolkit;
 
-/// The writer a backend renders its unit with.
-pub type Renderer = fn(RxCtxPtr, u32, &[u8]) -> Result<Written, Refusal>;
+pub use crate::writer_core::Writer;
+
+/// The refusal of a raise by the library `library`, which does not raise: `raiser` is the library that raises, whose raised kernels
+/// every library builds.
+#[must_use]
+pub fn not_raising(library: &CStr, raiser: &str) -> toolkit::Refusal {
+    toolkit::Refusal::bad(format!(
+        "the library {} does not raise C++ kernels: the {raiser} library raises them, and every library builds a kernel it raised",
+        library.to_string_lossy()
+    ))
+}
+
+/// A backend's answer to which top-level loops of a walk of a context its target runs interchanged
+/// ([`Backend::interchanged_loops`]).
+pub type InterchangedLoops = fn(*mut Ctx, u32) -> Result<Vec<u32>, Refusal>;
 
 /// A backend library: the one target it serves, its data documents, its machine facts and its writer.
 pub trait Backend: Default + Sync + 'static {
@@ -28,20 +39,19 @@ pub trait Backend: Default + Sync + 'static {
     fn abi(&self) -> u32;
     /// The library's identity: 64 hex digits, fixed when the library is built.
     fn identity(&self) -> &'static str;
-    /// The one target the library serves; a request or a facts question for another is refused by name.
-    fn target(&self) -> Target;
-    /// The name a facts question, a machine ask and a refusal use for the target the library serves.
-    fn target_name(&self) -> &'static str;
+    /// The id of the target the library serves: the name a facts question, a machine ask and a refusal use for it, and the key
+    /// of its records.
+    fn target_id(&self) -> &'static str;
     /// Asks the running machine for what the backend's facts start from.
     fn probe(&self) -> Self::Probe;
-    /// The stated machine of the record a caller states (its `cards` member already taken off by the base): a member outside the
+    /// The stated machine of the record a caller states (a record that states `cards` is refused before this): a member outside the
     /// ones this backend reads and a value of the wrong kind are refused by name.
     ///
     /// # Errors
     /// Refuses a record this backend cannot read.
     fn read_stated(&self, record: &Json) -> Result<Self::Stated, Failed>;
-    /// The data documents the library ships and a caller may replace for one call.
-    fn card_names(&self) -> &'static [&'static str];
+    /// The data documents the library holds, compiled into it: each a file name and its text.
+    fn documents(&self) -> &'static [(&'static str, &'static str)];
     /// The keys of the options a caller may state for this target (`options` of a machine ask); any other key is refused by name.
     fn option_names(&self) -> &'static [&'static str] {
         &[]
@@ -151,18 +161,37 @@ pub trait Backend: Default + Sync + 'static {
     ) -> Result<String, toolkit::Refusal>;
     /// The word a build answer uses for the format of what the library builds.
     fn format(&self) -> &'static str;
-    /// The include block of a unit's text, which the preprocess for the names a unit must not take starts from; none for a library
-    /// that has no such names.
-    fn reserved_names_prelude(&self) -> Option<&'static str> {
-        None
+    /// Whether the include lines every unit of the library's writer starts with (`unit_includes` of its writer record) declare
+    /// names a unit must not take, which the preprocess for the reserved names then starts from; false for a library that has no
+    /// such names.
+    fn reserved_names_from_unit_includes(&self) -> bool {
+        false
     }
-    /// The name, in the tool table, of the host C++ compiler the library's facts state; none for a library whose facts state none, which
-    /// then refuses the raise of C++ kernels.
+    /// The name, in the tool table, of the host C++ compiler the library's facts state; none for a library whose facts state none.
     fn host_compiler(&self) -> Option<&'static str> {
         None
     }
-    /// The writer that renders a unit for the served target.
-    fn render(&self) -> Renderer;
+    /// Raises the C++ kernels of `request` (the raise request, JSON) into the IR and answers the raised documents. The IR names no
+    /// target, so one library raises for every backend and every other library refuses by naming it ([`not_raising`]).
+    ///
+    /// # Errors
+    /// The library's refusal of the request, or of the raise as a whole.
+    fn raise(&self, request: &str) -> Result<String, toolkit::Refusal>;
+    /// The writer of the library, as the writer door hands it out.
+    fn writer(&self) -> Writer;
+    /// The top-level loops of the walk `walk` of `ctx` that the target runs interchanged across lanes (the lane loop inside each
+    /// trip), in walk order. A kernel with such a loop has its wide values placed in scratch planes. The default is the empty
+    /// answer: a target whose writer interchanges no loop has none, and its wide values are never placed for the lanes' sake.
+    ///
+    /// # Errors
+    /// The IR door's refusal of the analysis.
+    fn interchanged_loops(ctx: *mut Ctx, walk: u32) -> Result<Vec<u32>, Refusal>
+    where
+        Self: Sized,
+    {
+        let _ = (ctx, walk);
+        Ok(vec![])
+    }
     /// The form of the artifact the library builds for the request, as its own word (the word the request's `image_format` and the
     /// answer's `device_image_format` carry); none when the request is for no target that builds one. The base carries the word and
     /// never reads it.
@@ -185,7 +214,7 @@ pub fn unserved<B: Backend>(backend: &B, asked: &str) -> Refusal {
         reason: format!(
             "the library {} serves the target {}, not {asked}",
             backend.name().to_string_lossy(),
-            backend.target_name()
+            backend.target_id()
         ),
     }
 }

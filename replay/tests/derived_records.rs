@@ -77,7 +77,7 @@ fn lowered(name: &str) -> Option<(String, PathBuf)> {
         return None;
     };
     let call = typed::calls().into_iter().find(|c| c.name == name).unwrap();
-    Some((typed::lowered(&call, &[], false).meta_source, door))
+    Some((typed::lowered(&call, false).meta_source, door))
 }
 
 /// The meta source `source` compiles as C and as C++17 against the headers under `door`.

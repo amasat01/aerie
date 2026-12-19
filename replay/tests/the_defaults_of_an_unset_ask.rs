@@ -10,7 +10,7 @@ use aerie_lowering::facts::CardSet;
 /// Oracle: the default level and the default profile the shipped documents state (`default_opt_level`, `default_profile`).
 #[test]
 fn the_defaults_of_an_unset_ask_are_the_ones_the_documents_state() {
-    let docs = CardSet::new(&aerie_replay::merged_facts(), &[], aerie_replay::ALL_CARDS);
+    let docs = CardSet::new(aerie_replay::all_documents());
     assert_eq!(
         aerie_cpu_lib::host_facts::default_opt_level(&docs).unwrap(),
         "O3"

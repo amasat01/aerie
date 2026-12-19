@@ -19,9 +19,11 @@ file aerie/Cargo.lock
 file aerie/.cargo/config.toml
 file aerie/tools/cc
 file aerie/contract/aerie.h
+file aerie/variants/host/host.json
 file eagle/eagle/door/device/Seam.h
-tree aether aether
-tree eagle eagle
+tree aether aether/aether
+tree eagle eagle/eagle
+tree eagle eagle/plugin
 tree raptor raptor/rs/core/include
 tree ir raptor/rs/ir/include
 tree ir raptor/rs/wings/include

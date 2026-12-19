@@ -315,7 +315,7 @@ mod tests {
     /// Oracle: the cpu card shipped in `backends/cpu/facts/cpu.json`, which lists `native` and `portable` as exact.
     #[test]
     fn a_profile_is_exact_when_the_cpu_card_lists_it() {
-        let docs = CardSet::new(&crate::testing::shipped(), &[], crate::testing::ALL_CARDS);
+        let docs = CardSet::new(crate::DOCUMENTS);
         assert!(profile_is_exact(&docs, "native").unwrap());
         assert!(profile_is_exact(&docs, "portable").unwrap());
         assert!(!profile_is_exact(&docs, "native-vector-math").unwrap());
@@ -338,15 +338,7 @@ mod tests {
             ..Stated::default()
         };
         let compiler = "/usr/bin/c++ || Apple clang version 21.0.0 || 0";
-        let text = answer(
-            &crate::testing::shipped(),
-            &crate::Cpu,
-            compiler,
-            &[],
-            &probe,
-            &stated,
-        )
-        .unwrap();
+        let text = answer(&crate::Cpu, compiler, &probe, &stated).unwrap();
         let machine = aether_contract::json::Contract::parse(&text).unwrap().0;
         let argv: Vec<&str> = machine
             .get("host_build")

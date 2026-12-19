@@ -8,7 +8,6 @@ use super::stage_block::{KeyedRecord, PlaneRecord, StageBlock, StageSpace, TeamR
 use super::stages::cell_records;
 use super::unit_meta as m;
 use super::{walk_of, wing, Pending, FINISHED_PLANE};
-use crate::lower::request::Target;
 use aether_contract::answer::Facts;
 use aether_contract::refuse::{bad, fault, not_written, Refusal};
 use aether_contract::types::{Access, Dtype, Role, Scalar, Walk};
@@ -26,7 +25,6 @@ pub(super) struct Parts<'a> {
     /// The request.
     pub request: &'a KernelRequest,
     /// The target the library serves: the group record states where this target's text holds each scratch entry.
-    pub served: Target,
     /// The numbers the lowering decided on.
     pub card: &'a BuildNumbers,
     /// The command that makes the device image, when the request names the device.
@@ -47,7 +45,7 @@ pub(super) struct Parts<'a> {
     pub route: ContractionRoute,
     /// The defines each target's text is compiled with (`NAME=value`): the image holds an entry the text gates behind a macro
     /// only when its target's defines name that macro.
-    pub defines: &'a [(Target, String)],
+    pub defines: &'a [String],
 }
 
 /// The header's value of a count the runner chooses.
@@ -699,7 +697,7 @@ fn image_facts(parts: &Parts, text: &TargetText) -> Vec<m::TargetFact> {
             facts.push(number_fact(fact, *value));
         }
     }
-    let entries = built_entries(&text.facts, text.target, parts.defines);
+    let entries = built_entries(&text.facts, parts.defines);
     for (fact, entry) in entries {
         facts.push(text_fact(fact, entry.clone()));
     }
@@ -707,13 +705,9 @@ fn image_facts(parts: &Parts, text: &TargetText) -> Vec<m::TargetFact> {
     facts
 }
 
-/// The fast entries the image of `target`'s text holds, as the fact naming each and its function: an entry the writer placed
-/// under a macro only when the build defines that macro for the target, an entry under none always.
-fn built_entries<'f>(
-    facts: &'f Facts,
-    target: Target,
-    defines: &[(Target, String)],
-) -> Vec<(&'static str, &'f String)> {
+/// The fast entries the image of the library's text holds, as the fact naming each and its function: an entry the writer placed
+/// under a macro only when the build defines that macro for the text, an entry under none always.
+fn built_entries<'f>(facts: &'f Facts, defines: &[String]) -> Vec<(&'static str, &'f String)> {
     [
         (
             "persist_function",
@@ -726,19 +720,19 @@ fn built_entries<'f>(
     .filter_map(|(fact, entry, gate)| {
         entry
             .as_ref()
-            .filter(|_| built_under(gate.as_deref(), target, defines))
+            .filter(|_| built_under(gate.as_deref(), defines))
             .map(|entry| (fact, entry))
     })
     .collect()
 }
 
-/// Whether the image of `target`'s text holds an entry the writer placed under the macro `gate`: always for an entry under no
-/// macro, else only when the defines of that target name the macro.
-fn built_under(gate: Option<&str>, target: Target, defines: &[(Target, String)]) -> bool {
+/// Whether the image of the library's text holds an entry the writer placed under the macro `gate`: always for an entry under no
+/// macro, else only when the text's defines name the macro.
+fn built_under(gate: Option<&str>, defines: &[String]) -> bool {
     gate.is_none_or(|gate| {
-        defines.iter().any(|(defined_for, define)| {
-            *defined_for == target && define.split('=').next() == Some(gate)
-        })
+        defines
+            .iter()
+            .any(|define| define.split('=').next() == Some(gate))
     })
 }
 
@@ -759,10 +753,7 @@ fn target_records(parts: &Parts, meta: &m::UnitMeta) -> Result<Vec<m::TargetReco
                     .find(|own| own.plane == c.plane)
                     .map(|own| own.fold_entry.clone())
             });
-            let steps_reverse = match parts.served {
-                Target::Host => parts.card.steps_reverse.clone(),
-                Target::Device => parts.card.device_steps_reverse.clone(),
-            };
+            let steps_reverse = parts.card.steps_reverse.clone();
             Ok(m::TargetRecord {
                 key: text.key.clone(),
                 entry: Some(text.facts.symbol.clone()),
@@ -884,11 +875,7 @@ pub(super) fn unit(parts: &Parts) -> Result<(m::UnitMeta, Option<m::Contraction>
         raptor_wings::cells::walk_companions(unsafe { &*parts.ctx }, parts.walk).map_err(wing)?;
     let cells = compensated(cells, &companions, &slots, &made)?;
     let mut meta = m::UnitMeta {
-        flags: if parts.request.cards.is_empty() {
-            0
-        } else {
-            m::UNIT_CALLER_CARDS
-        } | checked(parts.request, &slots),
+        flags: checked(parts.request, &slots),
         name: name.clone(),
         digest: parts.digest.to_string(),
         scalar_type: scalar(parts.request.scalar),
@@ -1465,7 +1452,7 @@ mod tests {
         let row = |plane: &&str| format!(r#"{{"plane": "{plane}", "axes": [true]}}"#);
         let rows: Vec<String> = rows.iter().map(row).collect();
         let text = format!(
-            r#"{{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}, "planes": ["x", "y"], "broadcast": [{}]}}"#,
+            r#"{{"name": "k", "scalar": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}, "planes": ["x", "y"], "broadcast": [{}]}}"#,
             rows.join(", ")
         );
         KernelRequest::from_json(&text).unwrap()
@@ -1695,15 +1682,14 @@ mod tests {
     #[test]
     fn an_entry_under_a_macro_is_built_only_when_its_own_targets_defines_name_that_macro() {
         let gate = Some("HAWK_FAST_ENTRIES");
-        let defined = [(Target::Device, "HAWK_FAST_ENTRIES=1".to_string())];
-        assert!(built_under(None, Target::Device, &[]));
-        assert!(built_under(gate, Target::Device, &defined));
-        assert!(!built_under(gate, Target::Device, &[]));
-        assert!(!built_under(gate, Target::Host, &defined));
-        let longer = [(Target::Device, "HAWK_FAST_ENTRIES_X=1".to_string())];
-        assert!(!built_under(gate, Target::Device, &longer));
-        let bare = [(Target::Device, "HAWK_FAST_ENTRIES".to_string())];
-        assert!(built_under(gate, Target::Device, &bare));
+        let defined = ["HAWK_FAST_ENTRIES=1".to_string()];
+        assert!(built_under(None, &[]));
+        assert!(built_under(gate, &defined));
+        assert!(!built_under(gate, &[]));
+        let longer = ["HAWK_FAST_ENTRIES_X=1".to_string()];
+        assert!(!built_under(gate, &longer));
+        let bare = ["HAWK_FAST_ENTRIES".to_string()];
+        assert!(built_under(gate, &bare));
     }
 
     /// The writer's facts of a device text with both fast entries, the persistent one under `persist_gate`.
@@ -1720,9 +1706,9 @@ mod tests {
     #[test]
     fn a_unit_over_an_active_map_names_its_persist_entry_only_with_the_define_and_a_map_free_unit_always(
     ) {
-        let defined = [(Target::Device, "HAWK_FAST_ENTRIES=1".to_string())];
-        let names = |facts: &Facts, defines: &[(Target, String)]| -> Vec<&'static str> {
-            built_entries(facts, Target::Device, defines)
+        let defined = ["HAWK_FAST_ENTRIES=1".to_string()];
+        let names = |facts: &Facts, defines: &[String]| -> Vec<&'static str> {
+            built_entries(facts, defines)
                 .into_iter()
                 .map(|(fact, _)| fact)
                 .collect()

@@ -581,6 +581,21 @@ int32_t ob_card(ob_backend* lib, const char* name, ob_answer** out)
     return answer_reply(lib, lib->table->release, "card", status, &reply, 1, out);
 }
 
+int32_t ob_writer(ob_backend* lib, ob_answer** out)
+{
+    if (!out)
+        return RX_BADARG;
+    int32_t entered = enter(lib, "writer", out);
+    if (entered != RX_OK)
+        return entered;
+    if (!lib->table->writer)
+        return refuse(
+            lib, out, RX_REFUSED, "", "writer", "the %s backend states no writer entry", lib->name);
+    ob_reply reply = fresh_reply();
+    int32_t status = lib->table->writer(&reply);
+    return answer_reply(lib, lib->table->release, "writer", status, &reply, 1, out);
+}
+
 int32_t ob_machine(ob_backend* lib, const char* ask, ob_answer** out)
 {
     if (!out)

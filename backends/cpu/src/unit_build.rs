@@ -168,8 +168,7 @@ pub(crate) fn stated_extras(asked: &Json) -> Result<Vec<(String, Json)>, toolkit
     let Some(profile) = asked.get("options").and_then(|o| text(o, "profile")) else {
         return Ok(vec![]);
     };
-    let dir = facts::facts_dir(None).map_err(refuse)?;
-    let cards = CardSet::new(&dir, &[], Cpu.card_names());
+    let cards = CardSet::new(Cpu.documents());
     let exact = host_facts::profile_is_exact(&cards, profile)
         .map_err(|why| refuse(why.refusal().reason))?;
     Ok(vec![("exact".into(), Json::Bool(exact))])
@@ -195,7 +194,7 @@ pub(crate) fn default_options(
         return Ok(vec![]);
     }
     let (_, stated) = stated_machine(&found).map_err(failed)?;
-    let (record, _) = facts::split_stated(&stated).map_err(failed)?;
+    let record = facts::stated_record(&stated).map_err(failed)?;
     let stated = host_state::read_stated(&record).map_err(failed)?;
     let gcc = host_facts::is_gcc(&stated).map_err(failed)?;
     let isa = stated.isa.unwrap_or_else(|| host_state::probe().isa);

@@ -4,12 +4,11 @@
 #![warn(missing_docs)]
 #![warn(clippy::missing_docs_in_private_items)]
 use aerie_lowering::aerie_h::ObTable;
-use aerie_lowering::backend::{Backend, Renderer};
+use aerie_lowering::backend::{not_raising, Backend, Writer};
 use aerie_lowering::door::table as door_table;
 use aerie_lowering::facts::{stated_closed, stated_text, CardSet, Failed};
 use aerie_lowering::lower::card::TargetCards;
 use aerie_lowering::lower::request::KernelRequest;
-use aerie_lowering::lower::request::Target;
 use aether_contract::json::Json;
 use aether_contract::refuse::Refusal;
 use std::ffi::CStr;
@@ -28,8 +27,8 @@ mod unit_build;
 const ABI: u32 = include!(concat!(env!("OUT_DIR"), "/abi.rs"));
 /// The library's identity: 64 hex digits, fixed at build time.
 const IDENTITY: &str = include_str!(concat!(env!("OUT_DIR"), "/identity.txt"));
-/// The data documents a caller may replace for one call.
-const CARDS: [&str; 2] = ["build.json", "c_build.json"];
+// The data documents the library holds, compiled in from its `facts` folder at its build (`DOCUMENTS`).
+include!(concat!(env!("OUT_DIR"), "/documents.rs"));
 /// The id of the one target this library serves: the canonical spelling of the request its manifest states.
 const TARGET: &str = include_str!(concat!(env!("OUT_DIR"), "/target.txt"));
 /// The library's own tool table: how its compiler is found, probed and limited.
@@ -55,7 +54,7 @@ impl Backend for CBackend {
     fn name(&self) -> &'static CStr {
         c"embedded_c"
     }
-    fn target_name(&self) -> &'static str {
+    fn target_id(&self) -> &'static str {
         TARGET
     }
     fn probe(&self) -> Probe {
@@ -76,14 +75,11 @@ impl Backend for CBackend {
     fn identity(&self) -> &'static str {
         IDENTITY
     }
-    fn target(&self) -> Target {
-        Target::Host
-    }
     fn format(&self) -> &'static str {
         "c"
     }
-    fn card_names(&self) -> &'static [&'static str] {
-        &CARDS
+    fn documents(&self) -> &'static [(&'static str, &'static str)] {
+        DOCUMENTS
     }
     fn machine(
         &self,
@@ -139,8 +135,11 @@ impl Backend for CBackend {
             .as_ref()
             .map_err(Clone::clone)
     }
-    fn render(&self) -> Renderer {
-        writer_c::render
+    fn writer(&self) -> Writer {
+        Writer::of(writer_c::door::aw_wing_c())
+    }
+    fn raise(&self, _request: &str) -> Result<String, toolkit::Refusal> {
+        Err(not_raising(self.name(), "cpu"))
     }
 }
 
@@ -161,6 +160,18 @@ mod tests {
     fn the_format_word_of_the_library_is_the_manifest_word() {
         assert_eq!(CBackend.format(), "c");
         assert!(include_str!("../aerie.json").contains("\"format\": \"c\""));
+    }
+
+    /// Oracle: the refusal names this library and the library that raises, before the request is read.
+    #[test]
+    fn a_raise_is_refused_naming_the_library_that_raises() {
+        let why = CBackend.raise("not even JSON").unwrap_err();
+        assert!(
+            why.message.starts_with(
+                "the library embedded_c does not raise C++ kernels: the cpu library raises them"
+            ),
+            "{why}"
+        );
     }
 
     /// The variables this library's tools are given, in the order of the key.

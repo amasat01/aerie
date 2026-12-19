@@ -9,13 +9,12 @@ use aerie_cpu_lib::host_state::{Probe, Stated};
 use aerie_cuda_lib::card::{device_build_of, DeviceCard};
 use aerie_cuda_lib::device_facts::device_fusion;
 use aerie_lowering::facts::CardSet;
-use aerie_replay::{answer_host, answer_named};
+use aerie_replay::{answer_host, answer_host_over, answer_named};
 use aether_contract::types::Caches;
-use std::path::{Path, PathBuf};
 
-/// The data files that ship with the library.
-fn shipped() -> PathBuf {
-    aerie_replay::merged_facts()
+/// The data documents compiled into the libraries.
+fn shipped() -> &'static [(&'static str, &'static str)] {
+    aerie_replay::all_documents()
 }
 
 /// A compiler identity whose version line is `line`.
@@ -45,25 +44,19 @@ fn machine(isa: &str) -> Probe {
 }
 
 /// The facts answer, a failure as its reason.
-fn answer(
-    dir: &Path,
-    target: &str,
-    compiler: &str,
-    probe: &Probe,
-    stated: &str,
-) -> Result<String, String> {
-    let text = answer_named(dir, target, compiler, probe, stated).map_err(String::from)?;
+fn answer(target: &str, compiler: &str, probe: &Probe, stated: &str) -> Result<String, String> {
+    let text = answer_named(target, compiler, probe, stated).map_err(String::from)?;
     Ok(without_commands(text))
 }
 
 /// The facts answer of the host library for a stated machine, a failure as its reason.
 fn host_answer(
-    dir: &Path,
+    documents: &[(&str, &str)],
     compiler: &str,
     probe: &Probe,
     stated: &Stated,
 ) -> Result<String, String> {
-    let text = answer_host(dir, compiler, probe, stated).map_err(String::from)?;
+    let text = answer_host_over(documents, compiler, probe, stated).map_err(String::from)?;
     Ok(without_commands(text))
 }
 
@@ -98,7 +91,7 @@ fn host(isa: &str, line: &str, gcc: bool) -> Result<String, String> {
         gcc: Some(gcc),
         ..roots()
     };
-    host_answer(&shipped(), &identity(line), &machine(isa), &stated)
+    host_answer(shipped(), &identity(line), &machine(isa), &stated)
 }
 
 #[test]
@@ -134,7 +127,7 @@ fn x86_answers_follow_the_compiler() {
 
 /// The vector instruction set the host answer states when `stated` names the instruction set and the probe is `probe`.
 fn vector_set(probe: &Probe, stated: Stated) -> String {
-    let text = host_answer(&shipped(), &identity("clang version 1"), probe, &stated).unwrap();
+    let text = host_answer(shipped(), &identity("clang version 1"), probe, &stated).unwrap();
     let after = text.split(r#""vector_isa":""#).nth(1).unwrap();
     after.split('"').next().unwrap().to_string()
 }
@@ -174,7 +167,7 @@ fn caches_are_the_probes() {
         vector_isa: "neon".into(),
         caches: Some(caches),
     };
-    let text = host_answer(&shipped(), &identity("clang version 1"), &probe, &roots()).unwrap();
+    let text = host_answer(shipped(), &identity("clang version 1"), &probe, &roots()).unwrap();
     let want = r#""caches":{"l1d_bytes":65536,"l2_bytes":4194304,"source":"probe"}"#;
     assert!(text.contains(want), "{text}");
 }
@@ -182,7 +175,6 @@ fn caches_are_the_probes() {
 #[test]
 fn a_device_has_no_instruction_set() {
     let text = answer(
-        &shipped(),
         "cuda",
         &nvcc("12.6"),
         &machine("arm64"),
@@ -202,16 +194,10 @@ fn refusals_name_their_cause() {
         refused(host("riscv64", "gcc", true)),
         "no card for the instruction set riscv64"
     );
-    let other = answer(
-        &shipped(),
-        "fast",
-        &identity("gcc"),
-        &machine("arm64"),
-        "{}",
-    );
+    let other = answer("fast", &identity("gcc"), &machine("arm64"), "{}");
     assert_eq!(refused(other), "no facts for the target fast");
     let bad = refused(host_answer(
-        &shipped(),
+        shipped(),
         "gcc",
         &machine("arm64"),
         &Stated::default(),
@@ -219,21 +205,14 @@ fn refusals_name_their_cause() {
     assert!(bad.contains("the compiler family is not stated"), "{bad}");
 }
 
-/// A copy of the data files in a folder of its own, with `file` replaced by `text`.
-fn changed(name: &str, file: &str, text: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("aerie_facts_{name}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    for entry in std::fs::read_dir(shipped()).unwrap() {
-        let path = entry.unwrap().path();
-        std::fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
-    }
-    std::fs::write(dir.join(file), text).unwrap();
-    dir
+/// The documents with `file` replaced by `text`.
+fn changed(file: &str, text: &str) -> &'static [(&'static str, &'static str)] {
+    aerie_replay::with_document(shipped(), file, text.to_string())
 }
 
-/// The shipped file `file` with `from` replaced by `to`.
+/// The compiled file `file` with `from` replaced by `to`.
 fn edited(file: &str, from: &str, to: &str) -> String {
-    let text = std::fs::read_to_string(shipped().join(file)).unwrap();
+    let text = aerie_replay::text_of(shipped(), file);
     assert!(text.contains(from), "{file} has no {from}");
     text.replace(from, to)
 }
@@ -241,19 +220,19 @@ fn edited(file: &str, from: &str, to: &str) -> String {
 #[test]
 fn a_card_that_breaks_its_schema_is_refused_by_name() {
     let probe = machine("arm64");
-    let ask =
-        |dir: &Path| host_answer(dir, &identity("clang"), &probe, &clang_stated()).unwrap_err();
+    let ask = |documents: &[(&str, &str)]| {
+        host_answer(documents, &identity("clang"), &probe, &clang_stated()).unwrap_err()
+    };
     let extra = changed(
-        "extra",
         "cpu.json",
         r#"{"profiles":[],"exact_profiles":[],"weird":1}"#,
     );
-    assert_eq!(ask(&extra), "cpu.json has the unknown key weird");
-    let missing = changed("missing", "arm.json", r#"{"isa":"arm64"}"#);
-    assert_eq!(ask(&missing), "arm.json lacks the key default_profile");
+    assert_eq!(ask(extra), "cpu.json has the unknown key weird");
+    let missing = changed("arm.json", r#"{"isa":"arm64"}"#);
+    assert_eq!(ask(missing), "arm.json lacks the key default_profile");
     let flag = edited("arm.json", "\"libm_exact\": true", "\"libm_exact\": 1");
     assert_eq!(
-        ask(&changed("flag", "arm.json", &flag)),
+        ask(changed("arm.json", &flag)),
         "arm.json: libm_exact is not a flag"
     );
     let name = edited(
@@ -261,28 +240,22 @@ fn a_card_that_breaks_its_schema_is_refused_by_name() {
         "\"gcc\": \"native-vector-math\"",
         "\"gcc\": \"fastest\"",
     );
-    let unknown = changed("name", "arm.json", &name);
+    let unknown = changed("arm.json", &name);
     assert_eq!(
-        ask(&unknown),
+        ask(unknown),
         "arm.json: default profile fastest is not a profile"
     );
     let zero = edited("cpu.json", "\"float64\": 1.0", "\"float64\": 0");
-    let weight = changed("weight", "cpu.json", &zero);
+    let weight = changed("cpu.json", &zero);
     assert_eq!(
-        ask(&weight),
+        ask(weight),
         "cpu.json: select_weight float64 is not positive"
     );
 }
 
 /// The answer for the stated machine `record`, probed as an Arm machine, for the target.
 fn stated(target: &str, line: &str, record: &str) -> Result<String, String> {
-    answer(
-        &shipped(),
-        target,
-        &identity(line),
-        &machine("arm64"),
-        record,
-    )
+    answer(target, &identity(line), &machine("arm64"), record)
 }
 
 #[test]
@@ -372,9 +345,7 @@ fn a_stated_machine_is_refused_by_name() {
 
 #[test]
 fn the_device_card_states_a_fusion_row() {
-    let row = device_fusion(&CardSet::new(&shipped(), &[], aerie_replay::ALL_CARDS))
-        .unwrap()
-        .defaults;
+    let row = device_fusion(&CardSet::new(shipped())).unwrap().defaults;
     assert_eq!((row.regs_base, row.regs_file), (20, 255));
     assert_eq!(row.launch_us, Some(2.7));
 }
@@ -382,7 +353,6 @@ fn the_device_card_states_a_fusion_row() {
 #[test]
 fn a_device_answer_states_the_compile_command_as_data() {
     let text = answer(
-        &shipped(),
         "cuda",
         &nvcc("12.9"),
         &machine("arm64"),
@@ -444,13 +414,13 @@ fn a_device_compiler_line_without_a_release_takes_the_stated_one() {
 }
 
 /// The refusal of a host answer for the profile `profile` with the compiler `line` over the data in `dir`.
-fn profile_refusal(dir: &Path, line: &str, profile: &str) -> String {
+fn profile_refusal(documents: &[(&str, &str)], line: &str, profile: &str) -> String {
     let stated = Stated {
         host_profile: Some(profile.into()),
         ..roots()
     };
     let probe = machine("arm64");
-    host_answer(dir, &identity(line), &probe, &stated).unwrap_err()
+    host_answer(documents, &identity(line), &probe, &stated).unwrap_err()
 }
 
 #[test]
@@ -459,7 +429,7 @@ fn a_profile_no_card_builds_for_this_instruction_set_says_where_it_is_built() {
         "host profile native-vector-math-nofma is not built on arm64; it is built only on x86_64";
     for line in ["g++ (GCC) 13.2.0", "Apple clang version 21.0.0"] {
         assert_eq!(
-            profile_refusal(&shipped(), line, "native-vector-math-nofma"),
+            profile_refusal(shipped(), line, "native-vector-math-nofma"),
             want
         );
     }
@@ -474,7 +444,7 @@ fn a_profile_the_other_compiler_family_builds_says_which_family() {
         "\n      }\n    },",
     )
     .replace("\"vector_math_needs_gcc\": true", "\"vector_math_needs_gcc\": false");
-    let dir = changed("only_gcc", "x86.json", &only_gcc);
+    let documents = changed("x86.json", &only_gcc);
     let stated = Stated {
         isa: Some("x86_64".into()),
         vector_isa: Some("avx2".into()),
@@ -482,7 +452,7 @@ fn a_profile_the_other_compiler_family_builds_says_which_family() {
         ..roots()
     };
     let got = host_answer(
-        &dir,
+        documents,
         &identity("Apple clang version 21.0.0"),
         &machine("x86_64"),
         &stated,
@@ -495,26 +465,31 @@ fn a_profile_the_other_compiler_family_builds_says_which_family() {
 }
 
 #[test]
-fn the_shipped_text_of_each_named_document_is_its_file_and_another_name_is_refused_by_name() {
-    for name in aerie_replay::ALL_CARDS {
-        let file = std::fs::read_to_string(shipped().join(name)).unwrap();
+fn the_text_of_each_named_document_is_the_compiled_one_and_another_name_is_refused_by_name() {
+    // a name both libraries hold (the tool table) is answered by the device library
+    for (name, text) in shipped() {
+        let own = aerie_cuda_lib::DOCUMENTS
+            .iter()
+            .find(|(held, _)| held == name)
+            .map_or(*text, |(_, device)| *device);
         assert_eq!(
-            aerie_replay::shipped_card_named(&shipped(), name).unwrap(),
-            file
+            aerie_replay::shipped_card_named(name).unwrap(),
+            own,
+            "{name}"
         );
     }
-    let why = String::from(aerie_replay::shipped_card_named(&shipped(), "cpu.json").unwrap_err());
-    assert!(why.contains("cpu.json"), "{why}");
+    let why = String::from(aerie_replay::shipped_card_named("nothing.json").unwrap_err());
+    assert!(why.contains("nothing.json"), "{why}");
 }
 
 /// The device build card the lowering reads from the shipped one with `old` replaced by `new` and stated by the caller, or the
 /// reason it is refused.
 fn device_card_stating(old: &str, new: &str) -> Result<DeviceCard, String> {
-    let text = std::fs::read_to_string(shipped().join("cuda_build.json")).unwrap();
+    let text = aerie_replay::text_of(shipped(), "cuda_build.json");
     assert!(text.contains(old), "the shipped card holds {old}");
-    let stated = [("cuda_build.json".to_string(), text.replacen(old, new, 1))];
-    device_build_of(&CardSet::new(&shipped(), &stated, aerie_replay::ALL_CARDS))
-        .map_err(|why| why.reason)
+    let documents =
+        aerie_replay::with_document(shipped(), "cuda_build.json", text.replacen(old, new, 1));
+    device_build_of(&CardSet::new(documents)).map_err(|why| why.reason)
 }
 
 /// Oracle: the shipped device build card states no wide row, and its default `slice_min` of 128 is four warps of 32.
@@ -612,7 +587,7 @@ fn contraction_flags(isa: &str, line: &str, gcc: bool, profile: Option<&str>) ->
         ..roots()
     };
     // the whole answer, build commands included: `answer` above cuts them off
-    let text = answer_host(&shipped(), &identity(line), &machine(isa), &stated).unwrap();
+    let text = answer_host(&identity(line), &machine(isa), &stated).unwrap();
     // the unit and the set commands state it once each: one value is what they agree on
     let mut flags: Vec<String> = text
         .split('"')
