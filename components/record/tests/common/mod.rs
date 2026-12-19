@@ -1,7 +1,7 @@
 //! What the record's tests share: a unit description of a two-stage kernel and fresh folders.
 #![allow(dead_code, reason = "each test file uses some of these")]
 use aerie_record::description::{Built, Description, TargetEntry};
-use rcore::json::{parse, J};
+use codec::json::{parse, J};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -64,31 +64,37 @@ pub fn description(
     stage: Option<Description>,
 ) -> Description {
     let mut kept = vec![
-        ("exec_access".to_string(), J::Str("map".into())),
-        ("scalar_type".to_string(), J::Str("float64".into())),
-        ("kernel".to_string(), J::Str(name.into())),
+        ("exec_access".into(), J::Str("map".into())),
+        ("scalar_type".into(), J::Str("float64".into())),
+        ("kernel".into(), J::Str(name.to_string().into())),
         (
-            "arg_dtypes".to_string(),
+            "arg_dtypes".into(),
             parse(r#"{"x":"float64","n":"int32"}"#).unwrap(),
         ),
-        ("terminated_readonly".to_string(), J::Bool(true)),
-        ("buffers".to_string(), J::Arr(vec![])),
+        ("terminated_readonly".into(), J::Bool(true)),
+        ("buffers".into(), J::Arr(vec![].into())),
         (
-            "launch".to_string(),
+            "launch".into(),
             parse(r#"{"group":1,"block":null}"#).unwrap(),
         ),
-        ("gradient_of".to_string(), parse(r#"{"gx":"x"}"#).unwrap()),
-        ("slots".to_string(), parse(r#"["x","gx","n"]"#).unwrap()),
-        ("digest".to_string(), J::Str("ab".repeat(32))),
+        ("gradient_of".into(), parse(r#"{"gx":"x"}"#).unwrap()),
+        ("slots".into(), parse(r#"["x","gx","n"]"#).unwrap()),
+        ("digest".into(), J::Str("ab".repeat(32).into())),
     ];
     if let Some(stage) = stage {
         let stage = parse(&stage.to_json()).unwrap();
         kept.push((
-            "stages".to_string(),
-            J::Arr(vec![J::Obj(vec![
-                ("kernel".into(), J::Str(format!("{name}_1"))),
-                ("description".into(), stage),
-            ])]),
+            "stages".into(),
+            J::Arr(
+                vec![J::Obj(
+                    vec![
+                        ("kernel".into(), J::Str(format!("{name}_1").into())),
+                        ("description".into(), stage),
+                    ]
+                    .into(),
+                )]
+                .into(),
+            ),
         ));
     }
     Description {

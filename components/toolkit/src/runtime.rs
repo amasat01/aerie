@@ -5,7 +5,7 @@
 use crate::dl::Library;
 use crate::refusal::{Done, Kind, Refusal};
 use crate::wire;
-use rcore::json::J;
+use codec::json::J;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::path::PathBuf;
 use std::ptr;

@@ -2,8 +2,8 @@
 //! hardware distance.
 use crate::device_facts::device_fusion;
 use aerie_lowering::facts::{CardSet, Failed, FusionRow};
-use aether_writers::contract::types::Scalar;
-use aether_writers::refuse::Refusal;
+use aether_contract::refuse::Refusal;
+use aether_contract::types::Scalar;
 
 /// The fusion row of a device build for the architecture and the scalar type: the stated row of that type whose architecture is
 /// nearest by hardware, else the device document's default row.

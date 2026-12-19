@@ -7,14 +7,14 @@ use aerie_lowering::lower::card::{
     wide_thresholds, BuildNumbers, ContractionRoute, TargetCards, WarpForm,
 };
 use aerie_lowering::lower::image::ImageCommand;
+use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{KernelRequest, Keys};
 use aerie_lowering::lower::unit_meta::{DispatchCosts, StepsPair};
-use aether_writers::contract::types::Target;
-use aether_writers::contract::types::{
+use aether_contract::json::Json;
+use aether_contract::refuse::{fault, Refusal};
+use aether_contract::types::{
     Build, FoldForm, FormSettings, LaneSettings, Scalar, DEFAULT_CELLS_ROW, DEFAULT_WARPS,
 };
-use aether_writers::contract::Json;
-use aether_writers::refuse::{fault, Refusal};
 
 /// The cards of the host target: the parsed card.
 pub struct HostCards {

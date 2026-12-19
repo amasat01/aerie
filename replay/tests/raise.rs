@@ -7,11 +7,11 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
-use aether_writers::contract::types::Target;
+use aerie_lowering::lower::request::Target;
+use codec::json::{self, J};
 use raptor_ir::canon::{rx_canonical, rx_digest};
 use raptor_ir::door::RX_OK;
 use raptor_ir::dump::rx_load;
-use rcore::json::{self, J};
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -81,7 +81,8 @@ fn digest(ir: &str) -> String {
             ctx.cast(),
             roots.as_ptr(),
             count,
-            c"()".as_ptr(),
+            // a declaration states the kernel's index width; these kernels state none, so it is 32 bits
+            c"(IndexWidth(bits=32),)".as_ptr(),
             std::ptr::null(),
             c"()".as_ptr(),
             &raw mut walk,
@@ -301,7 +302,7 @@ fn the_text_written_for_a_raised_kernel_raises_again_to_its_digest() {
 /// Oracle: the refusal names the kernel, and the call writes no text.
 #[test]
 fn a_barrier_outside_a_group_is_refused_by_name_with_no_text() {
-    let ir = "raptor.ir.dump/1\nn|Barrier|bool|()|None|()|()\nroot|#0\n";
+    let ir = "raptor.ir.dump/2\nn|Barrier|bool|()|None|()|()\nroot|#0\n";
     let why = author(ir, "stray").unwrap_err();
     assert!(why.starts_with("kernel stray"), "{why}");
 }

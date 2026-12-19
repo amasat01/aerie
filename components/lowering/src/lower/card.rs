@@ -6,9 +6,9 @@ use super::image::ImageCommand;
 use super::request::{KernelRequest, Keys};
 use super::unit_meta::{DispatchCosts, StepsPair, StepsRegime, StepsTable};
 use crate::facts::{CardSet, FusionRow};
-use aether_writers::contract::types::{Build, Scalar};
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{fault, Refusal};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{fault, Refusal};
+use aether_contract::types::{Build, Scalar};
 use raptor_wings::team::WarpEntry;
 
 /// The rows and lanes of the warp form a card states for a scalar type.

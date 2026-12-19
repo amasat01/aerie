@@ -5,9 +5,9 @@ use super::request::{texts, BuildCall, KernelAnswer, UnitAnswer};
 use super::unit_meta::{UnitMeta, Wire};
 use aerie_record::description::Description;
 use aerie_record::plan::Plan;
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, Refusal};
-use rcore::json::J;
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, Refusal};
+use codec::json::J;
 
 /// The one answer over the answers of a build's libraries. The input is `{"plan": <the plan>, "answers": [<answer>, ...]}`: the
 /// plan as `record::plan` states it, and the answers as the libraries returned them, in any order. Each library states the record
@@ -339,9 +339,11 @@ fn stage_descriptions(description: &mut Description) -> Vec<&mut J> {
         return vec![];
     };
     stages
+        .to_mut()
         .iter_mut()
         .filter_map(|stage| match stage {
             J::Obj(members) => members
+                .to_mut()
                 .iter_mut()
                 .find(|(name, _)| name == "description")
                 .map(|(_, own)| own),
@@ -353,7 +355,7 @@ fn stage_descriptions(description: &mut Description) -> Vec<&mut J> {
 /// States what the build is in a unit's description, and in that of each stage it lists: the backend that loads the unit and the
 /// costs its dispatches are priced with.
 fn state_build(text: &str, loads: Option<&str>, costs: &Json) -> Result<String, Refusal> {
-    let costs = rcore::json::parse(&costs.to_text())
+    let costs = codec::json::parse(&costs.to_text())
         .map_err(|why| bad(format!("merge: the dispatch costs: {why}")))?;
     let mut description = Description::from_json(text)
         .map_err(|why| bad(format!("merge: a description: {}", why.message)))?;

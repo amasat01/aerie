@@ -6,7 +6,7 @@ use aerie_lowering::facts::{
     closed, fusion_row, member, names_of, number, text_of, weights_json, weights_of, CardSet,
     Failed, FusionRow,
 };
-use aether_writers::contract::Json;
+use aether_contract::json::Json;
 
 /// The optimisation level a build gets when none is asked: the `default_opt_level` of the document that states the compile of the
 /// device (`cuda_image.json`).
@@ -406,7 +406,7 @@ mod tests {
             &stated,
         )
         .unwrap();
-        let machine = aether_writers::contract::Contract::parse(&text).unwrap().0;
+        let machine = aether_contract::json::Contract::parse(&text).unwrap().0;
         let argv: Vec<&str> = machine
             .get("device_build")
             .and_then(|b| b.get("compile"))
@@ -433,6 +433,8 @@ mod tests {
                 "{include:aether}",
                 "-I",
                 "{include:eagle}",
+                "-I",
+                "{include:raptor}",
                 "{defines}",
                 "-I{include:facts}",
                 "-MD",

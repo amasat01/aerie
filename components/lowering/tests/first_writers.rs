@@ -2,7 +2,7 @@
 //! and both results.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 use aerie_record::store::{publish, reset, Layout};
-use rcore::json::J;
+use codec::json::J;
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use toolkit::store::{Built, Store};

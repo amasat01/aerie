@@ -6,10 +6,13 @@
 //! The four door functions are methods of [`Toolkit`]: [`Toolkit::machine`], [`Toolkit::build`], [`Toolkit::link`] and
 //! [`Toolkit::state`]. Each takes and returns JSON text and paths; a refusal is a [`Refusal`] with a stable kind name.
 pub mod compile;
+pub mod depfile;
 pub mod discover;
 pub mod dl;
+pub mod door_sources;
 pub mod embed;
 pub mod headers;
+pub mod inputs;
 pub mod jobs;
 pub mod link;
 pub mod refusal;

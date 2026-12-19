@@ -12,7 +12,9 @@ fn toolkit_running(dir: &std::path::Path, body: &str) -> Toolkit {
         ("FAKE_CXX", dir.join("fakecc").to_str().unwrap()),
         ("PATH", "/bin:/usr/bin"),
     ]);
-    Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env).unwrap()
+    Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env)
+        .unwrap()
+        .with_library("the library under test")
 }
 
 /// Oracle: the shell's `kill -SEGV $$` ends the compiler with signal 11, as a crash of a real compiler does; the table's default

@@ -7,11 +7,13 @@ name = "aerie_cpu"
 version = "0.0.1"
 dependencies = [
  "aerie_lowering",
+ "aether_contract",
  "aether_writers",
+ "codec",
  "raptor_ir",
  "raptor_wings",
- "rcore",
  "toolkit",
+ "writer_host",
 ]
 
 [[package]]
@@ -20,6 +22,7 @@ version = "0.0.1"
 dependencies = [
  "aerie_cpu",
  "aerie_lowering",
+ "toolkit",
 ]
 
 [[package]]
@@ -27,11 +30,13 @@ name = "aerie_cuda"
 version = "0.0.1"
 dependencies = [
  "aerie_lowering",
+ "aether_contract",
  "aether_writers",
+ "codec",
  "raptor_ir",
  "raptor_wings",
- "rcore",
  "toolkit",
+ "writer_device",
 ]
 
 [[package]]
@@ -40,6 +45,7 @@ version = "0.0.1"
 dependencies = [
  "aerie_cuda",
  "aerie_lowering",
+ "toolkit",
 ]
 
 [[package]]
@@ -48,11 +54,12 @@ version = "0.0.1"
 dependencies = [
  "aerie_lowering",
  "aerie_manifest",
- "aether_writers",
+ "aether_contract",
+ "codec",
  "raptor_ir",
  "raptor_wings",
- "rcore",
  "toolkit",
+ "writer_c",
 ]
 
 [[package]]
@@ -72,12 +79,17 @@ name = "aerie_lowering"
 version = "0.0.1"
 dependencies = [
  "aerie_record",
+ "aether_contract",
  "aether_raise",
  "aether_writers",
+ "codec",
+ "raptor_door",
  "raptor_ir",
  "raptor_wings",
  "rcore",
  "toolkit",
+ "writer_device",
+ "writer_host",
 ]
 
 [[package]]
@@ -85,14 +97,14 @@ name = "aerie_manifest"
 version = "0.0.1"
 dependencies = [
  "aerie_record",
- "rcore",
+ "codec",
 ]
 
 [[package]]
 name = "aerie_record"
 version = "0.0.1"
 dependencies = [
- "rcore",
+ "codec",
 ]
 
 [[package]]
@@ -102,12 +114,17 @@ dependencies = [
  "aerie_cpu",
  "aerie_cuda",
  "aerie_lowering",
+ "aether_contract",
  "aether_writers",
+ "codec",
  "raptor_ir",
  "raptor_wings",
- "rcore",
  "toolkit",
 ]
+
+[[package]]
+name = "aether_contract"
+version = "0.0.1"
 
 [[package]]
 name = "aether_raise"
@@ -123,11 +140,27 @@ version = "0.1.0"
 [[package]]
 name = "aether_writers"
 version = "0.0.1"
+dependencies = [
+ "aether_contract",
+ "raptor_door",
+]
+
+[[package]]
+name = "codec"
+version = "0.0.1"
+
+[[package]]
+name = "raptor_door"
+version = "0.0.1"
+dependencies = [
+ "codec",
+]
 
 [[package]]
 name = "raptor_ir"
 version = "0.0.1"
 dependencies = [
+ "codec",
  "rcore",
 ]
 
@@ -135,6 +168,8 @@ dependencies = [
 name = "raptor_wings"
 version = "0.0.1"
 dependencies = [
+ "codec",
+ "raptor_door",
  "raptor_ir",
  "rcore",
 ]
@@ -142,11 +177,41 @@ dependencies = [
 [[package]]
 name = "rcore"
 version = "0.0.1"
+dependencies = [
+ "codec",
+]
 
 [[package]]
 name = "toolkit"
 version = "0.0.1"
 dependencies = [
  "aerie_record",
- "rcore",
+ "codec",
+]
+
+[[package]]
+name = "writer_c"
+version = "0.0.1"
+dependencies = [
+ "aether_contract",
+ "aether_writers",
+ "raptor_door",
+]
+
+[[package]]
+name = "writer_device"
+version = "0.0.1"
+dependencies = [
+ "aether_contract",
+ "aether_writers",
+ "raptor_door",
+]
+
+[[package]]
+name = "writer_host"
+version = "0.0.1"
+dependencies = [
+ "aether_contract",
+ "aether_writers",
+ "raptor_door",
 ]

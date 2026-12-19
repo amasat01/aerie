@@ -18,8 +18,21 @@
 #include "aerie.h"
 #include "raptor_ir.h"
 
+/* A critical section on one object: on a free-threaded interpreter the calls that touch the
+ * object's mutable state take turns on it (Py_BEGIN_CRITICAL_SECTION; it is suspended while the
+ * thread runs without the interpreter state, so a call that waits never holds it). With the
+ * interpreter lock that lock is the section, and these are a plain block. Each site states the
+ * state its section protects. */
+#ifdef Py_GIL_DISABLED
+#define SECTION_BEGIN(object) Py_BEGIN_CRITICAL_SECTION(object);
+#define SECTION_END Py_END_CRITICAL_SECTION();
+#else
+#define SECTION_BEGIN(object) {
+#define SECTION_END }
+#endif
+
 typedef struct {
-    PyObject_HEAD rx_ctx* c;
+    PyObject_HEAD rx_ctx* c; /* not thread safe: every call on it runs in the Ctx's section */
 } Ctx;
 typedef struct {
     PyObject_HEAD Ctx* ctx;
@@ -30,13 +43,16 @@ extern PyTypeObject* aerie_node_type;
 /* Makes the exception classes of the three kinds of refusal and adds them to the module (defined in
  * the generated code). */
 int aerie_add_errors(PyObject* module);
-/* Adds the door's types and constants (door.c); after aerie_add_errors. */
+/* Adds the door's types (door.c); after aerie_add_errors. */
 int aerie_add_door(PyObject* module);
+/* Adds the run door's integer constants, generated from its header (eg_door.h). */
+int aerie_add_door_constants(PyObject* module);
 /* The backend handles (door.c): the object backend_open answers for an opened library. new takes
- * the record ob_open made (NULL with the error raised when out of memory); lib gives the record of
- * an open backend and take also frees what was made from it and marks it closed, for backend_close;
- * both refuse, by name, an object that is no backend and a closed one. */
-PyObject* aerie_backend_new(ob_backend* lib);
+ * the record ob_open made and its name, ob_name (NULL with the error raised when out of memory);
+ * lib gives the record of an open backend and take, for backend_close, empties its door cache and
+ * marks it closed unless a Door, a DLPack export or a call holds it; both refuse, by name, an
+ * object that is no backend and a closed one. */
+PyObject* aerie_backend_new(ob_backend* lib, const char* name);
 int aerie_backend_lib(PyObject* o, ob_backend** lib);
 int aerie_backend_take(PyObject* o, ob_backend** lib);
 /* The library of an open backend for a call made with the interpreter lock released: the call is

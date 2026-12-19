@@ -7,7 +7,7 @@
 use crate::description::{Built, Description};
 use crate::json::{emit, quote};
 use crate::refusal::{not_json, Refusal};
-use rcore::json::{parse, J};
+use codec::json::{parse, J};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,30 +154,36 @@ impl BuildRecord {
     /// sha256}}`.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let text = |t: &str| J::Str(t.to_string());
+        let text = |t: &str| J::Str(t.to_string().into());
         let units = self
             .units
             .iter()
             .map(|u| {
-                J::Obj(vec![
-                    ("name".into(), text(&u.name)),
-                    ("digest".into(), text(&u.digest)),
-                    ("description".into(), u.description.to_value()),
-                ])
+                J::Obj(
+                    vec![
+                        ("name".into(), text(&u.name)),
+                        ("digest".into(), text(&u.digest)),
+                        ("description".into(), u.description.to_value()),
+                    ]
+                    .into(),
+                )
             })
             .collect();
         let files = self
             .files
             .iter()
-            .map(|(n, d)| (n.clone(), text(d)))
+            .map(|(n, d)| (n.clone().into(), text(d)))
             .collect();
-        emit(&J::Obj(vec![
-            ("key".into(), text(&self.key)),
-            ("library".into(), text(&self.library)),
-            ("loads".into(), text(&self.loads)),
-            ("units".into(), J::Arr(units)),
-            ("files".into(), J::Obj(files)),
-        ]))
+        emit(&J::Obj(
+            vec![
+                ("key".into(), text(&self.key)),
+                ("library".into(), text(&self.library)),
+                ("loads".into(), text(&self.loads)),
+                ("units".into(), J::Arr(units)),
+                ("files".into(), J::Obj(files)),
+            ]
+            .into(),
+        ))
     }
 
     /// The record `text` states.
@@ -221,7 +227,7 @@ impl BuildRecord {
             .iter()
             .map(|(name, digest)| {
                 Ok((
-                    name.clone(),
+                    name.to_string(),
                     digest.str().ok_or_else(|| bad("files"))?.to_string(),
                 ))
             })
@@ -354,7 +360,7 @@ pub fn published(folder: &Path) -> Result<String, Refusal> {
     let record = BuildRecord::from_json(&text)
         .map_err(|_| io(format!("{at}: {RECORD} is not a build record; build again")))?;
     for (name, digest) in &record.files {
-        let read = std::fs::read(folder.join(name)).map(|bytes| rcore::sha256::hex(&bytes));
+        let read = std::fs::read(folder.join(name)).map(|bytes| codec::sha256::hex(&bytes));
         if read.ok().as_ref() != Some(digest) {
             return Err(io(format!(
                 "{at}: {name} does not match its digest; build again"
@@ -405,10 +411,13 @@ pub fn reset(root: &Path) -> Result<String, Refusal> {
 
 /// The answer of a reset that removed the folders `removed`.
 fn removed_answer(removed: Vec<String>) -> String {
-    emit(&J::Obj(vec![(
-        "removed".into(),
-        J::Arr(removed.into_iter().map(J::Str).collect()),
-    )]))
+    emit(&J::Obj(
+        vec![(
+            "removed".into(),
+            J::Arr(removed.into_iter().map(|r| J::Str(r.into())).collect()),
+        )]
+        .into(),
+    ))
 }
 
 /// An `io` refusal of the store with the sentence `message`.
@@ -535,7 +544,7 @@ impl Draft {
             )));
         }
         let mut files = vec![(library.clone(), Origin::Copy(linked))];
-        for (call, build) in calls.iter().zip(builds) {
+        for (call, build) in calls.iter().zip(builds.iter()) {
             let unit = built_unit(&mut units, call, build)?;
             let link = format!("{unit}{suffix}");
             let source = build
@@ -563,7 +572,7 @@ impl Draft {
             )?;
         }
         for unit in &mut units {
-            unit.digest = rcore::sha256::hex(unit.description.to_json().as_bytes());
+            unit.digest = codec::sha256::hex(unit.description.to_json().as_bytes());
         }
         let key = text_at(&value, "key")?;
         Ok(Draft {
@@ -590,7 +599,7 @@ impl Draft {
                         .map_err(|e| Refusal::io(&from.display().to_string(), &e))?;
                     std::fs::write(folder.join(name), &bytes)
                         .map_err(|e| Refusal::io(&at(name), &e))?;
-                    rcore::sha256::hex(&bytes)
+                    codec::sha256::hex(&bytes)
                 }
                 Origin::Library => {
                     std::os::unix::fs::symlink(&self.record.library, folder.join(name))

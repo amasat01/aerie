@@ -2,10 +2,10 @@
 //! door does: the nodes of the call's dump loaded into a fresh context, the request's facts answered by the target's library for a
 //! machine of the test's own, and the lowering run on both.
 #![allow(dead_code, reason = "each test file uses some of these")]
+use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{KernelAnswer, KernelRequest};
 use aerie_lowering::Backend;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
+use aether_contract::json::{Contract, Json};
 use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
 use raptor_ir::dump::rx_load;
 use std::path::Path;
@@ -42,6 +42,35 @@ pub fn renamed(call: &Call, from: &str, to: &str) -> Call {
         dump: call
             .dump
             .replace(&format!("('name', '{from}')"), &format!("('name', '{to}')")),
+    }
+}
+
+/// The call with the integer dtype `from` stated as `to` in the request's slots and in the nodes (their dtype and the dtype a cast
+/// names), as a front end that types the same kernel so would state it.
+#[allow(
+    dead_code,
+    reason = "only the file that lowers a kernel at another index width uses it"
+)]
+pub fn retyped(call: &Call, from: &str, to: &str) -> Call {
+    let word = |name: &str| name[..1].to_ascii_uppercase() + &name[1..];
+    let request = Contract::parse(
+        &call
+            .request
+            .to_text()
+            .replace(&format!("\"{}\"", word(from)), &format!("\"{}\"", word(to))),
+    )
+    .expect("the retyped request reads")
+    .0;
+    Call {
+        name: call.name.clone(),
+        request,
+        dump: call
+            .dump
+            .replace(&format!("|{from}|"), &format!("|{to}|"))
+            .replace(
+                &format!("('literal', '{from}')"),
+                &format!("('literal', '{to}')"),
+            ),
     }
 }
 

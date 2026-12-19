@@ -10,11 +10,13 @@
 
 mod merge_input;
 mod typed;
-use aerie_lowering::lower::request::KernelAnswer;
+use aerie_lowering::lower::request::Target;
+use aerie_lowering::lower::request::{IndexSet, KernelAnswer};
 use aerie_lowering::lower::unit_meta::{
     DerivedRole, Dispatch, DispatchStrategy, LinkForm, SlotRole, UnitMeta, WireDtype,
 };
-use aether_writers::contract::types::Target;
+use aether_contract::json::Json;
+use aether_contract::types::MapBits;
 
 /// The answer of the library for the line `name` of the fixture.
 fn answer(name: &str) -> KernelAnswer {
@@ -136,6 +138,32 @@ fn a_block_sum_sink_states_its_payload_as_its_keyed_record_and_a_sorted_scatter_
 }
 
 #[test]
+fn every_unit_of_a_dispatch_group_states_one_class_width_the_kernels_index_width() {
+    // the reference: the class plane is a slot of each unit's walk, and every walk of a kernel is declared at the kernel's one
+    // index width (unstated in these lines: 32 bits)
+    for line in [
+        "mix_auto_set_host",
+        "mix_segmented_host",
+        "fill_mask_seg_device",
+    ] {
+        let lowered = answer(line);
+        let mut widths = vec![];
+        for meta in lowered.units.iter().map(|u| &u.meta) {
+            for record in &meta.body.dispatches {
+                if let Some(at) = record.class_slot {
+                    widths.push((meta.name.clone(), meta.body.slots[at].dtype));
+                }
+            }
+        }
+        assert!(!widths.is_empty(), "{line}: no unit states a class plane");
+        assert!(
+            widths.iter().all(|(_, dtype)| *dtype == WireDtype::Int32),
+            "{line}: {widths:?}"
+        );
+    }
+}
+
+#[test]
 fn the_classify_unit_of_a_static_segmented_group_holds_the_record_of_its_own() {
     let lowered = answer("mix_auto_set_host");
     let class = dispatch(unit(&lowered, "mix_auto__cls"));
@@ -214,15 +242,28 @@ fn each_branch_unit_of_a_segmented_kernel_lists_itself_alone_as_its_stage_with_s
     }
 }
 
+/// The answer of the device library for the line `name` with the fast entries asked.
+fn answer_with_fast_entries(name: &str) -> KernelAnswer {
+    let call = typed::calls()
+        .into_iter()
+        .find(|call| call.name == name)
+        .unwrap_or_else(|| panic!("{name} is not a line of the fixture"));
+    let mut request = typed::request_for(&call, Target::Device, &[], true);
+    request.settings.fast_entries = true;
+    typed::run(&call, &request).unwrap_or_else(|why| panic!("{name}: {why}"))
+}
+
 #[test]
-fn a_device_unit_states_the_two_entry_names_its_text_holds_and_a_host_unit_states_none() {
-    // the reference is the unit's own text: the symbols of its persistent and range entries
+fn a_device_unit_states_the_entry_names_its_image_holds_and_a_host_unit_states_none() {
+    // the reference is the image the unit's argv builds: the range entry sits under the fast-entries macro, so it is named
+    // only when the build defines the macro; the persistent entry of a unit with no active map sits outside it
     let device = answer("walker_device");
     let record = unit(&device, "walker")
         .record("cuda")
         .expect("a device record");
     assert_eq!(record.text("persist_function"), Some("walker_persist"));
-    assert_eq!(record.text("range_function"), Some("walker_range"));
+    assert_eq!(record.text("range_function"), None);
+    assert_eq!(device.units[0].defines, Vec::<(String, String)>::new());
     let text = &device.units[0]
         .texts
         .iter()
@@ -230,6 +271,16 @@ fn a_device_unit_states_the_two_entry_names_its_text_holds_and_a_host_unit_state
         .expect("a device text")
         .text;
     assert!(text.contains("void walker_persist(") && text.contains("void walker_range("));
+    let fast = answer_with_fast_entries("walker_device");
+    let record = unit(&fast, "walker")
+        .record("cuda")
+        .expect("a device record");
+    assert_eq!(record.text("persist_function"), Some("walker_persist"));
+    assert_eq!(record.text("range_function"), Some("walker_range"));
+    assert!(fast.units[0]
+        .defines
+        .iter()
+        .any(|(_, define)| define == "HAWK_FAST_ENTRIES=1"));
     let host = answer("walker_host");
     let record = unit(&host, "walker").record("host").expect("a host record");
     assert_eq!(record.text("persist_function"), None);
@@ -439,6 +490,55 @@ fn a_plane_of_winner_lanes_is_stated_once_beside_the_plane_it_ranks_in_each_unit
     }
 }
 
+/// Oracle: the fixture's request declares `bar_y_winner` a `Uint32` plane, the unsigned plane of the 32-bit index width its kernel
+/// has (it states none); all ones is 2^32 - 1, the lane number no lane has.
+#[test]
+fn a_winner_plane_is_stated_unsigned_in_the_slot_the_scratch_plane_and_the_description_with_an_all_ones_fill(
+) {
+    let answer = answer("keyed_store_reversed_host");
+    let (mut scratch, mut described) = (0, 0);
+    for unit in &answer.units {
+        let meta = &unit.meta;
+        for slot in meta.body.slots.iter().filter(|s| s.name == "bar_y_winner") {
+            assert_eq!(slot.dtype, WireDtype::Uint32, "{}", meta.name);
+        }
+        for plane in meta
+            .body
+            .team_planes
+            .iter()
+            .filter(|p| p.name == "bar_y_winner")
+        {
+            scratch += 1;
+            assert_eq!(plane.dtype, WireDtype::Uint32, "{}", meta.name);
+            assert!(
+                plane.fill_promised && plane.fill == i64::from(u32::MAX),
+                "{}",
+                meta.name
+            );
+        }
+        // the first stage's description carries the scratch planes of the unit that lists the stages
+        let description: codec::json::J =
+            codec::json::parse(unit.description.as_ref().expect("a description"))
+                .expect("it is JSON");
+        let stated = description
+            .get("team_planes")
+            .and_then(|planes| planes.get("bar_y_winner"));
+        if let Some(stated) = stated {
+            described += 1;
+            assert_eq!(
+                stated.get("dtype").and_then(codec::json::J::str),
+                Some("uint32"),
+                "{}",
+                meta.name
+            );
+        }
+    }
+    assert!(
+        scratch > 0 && described > 0,
+        "the reverse makes the winner plane as scratch"
+    );
+}
+
 /// Oracle: the kernel `whole_sum` of `regen_typed_calls.py` is cut at its whole-run sum into a lister and two stages, and its
 /// reverse is stated against the lister: every link of the reverse names a slot the lister holds, under the name the reverse's own
 /// slot has (or, for a cotangent and a gradient, that of the plane they belong to), and both targets build the same units.
@@ -495,5 +595,134 @@ fn the_reverse_of_a_kernel_cut_at_a_whole_run_sum_is_stated_against_the_unit_tha
     for unit in merged.units.iter().filter(|u| !u.texts.is_empty()) {
         let targets: Vec<&str> = unit.texts.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(targets, ["cuda", "host"], "{}", unit.meta.name);
+    }
+}
+
+#[test]
+fn a_block_sums_factor_planes_over_a_callers_map_start_at_zero_and_without_one_promise_nothing() {
+    // the block sum of `grad` copies its two factors into scratch; over a map a row no listed sample writes is read by the team, so
+    // its factors must be zero at the start of every run; over every sample each row is written before it is read
+    let call = typed::calls()
+        .into_iter()
+        .find(|call| call.name == "grad_host")
+        .expect("grad_host is a line of the fixture");
+    for over_map in [false, true] {
+        let mut request = typed::request_for(&call, Target::Host, &[], true);
+        request.kind.lanes = over_map.then_some(IndexSet {
+            bits: MapBits::B32,
+            prefix: false,
+        });
+        let lowered = typed::run(&call, &request).unwrap_or_else(|why| panic!("{why}"));
+        let planes: Vec<(&str, bool, i64)> = unit(&lowered, "grad_source")
+            .body
+            .team_planes
+            .iter()
+            .map(|plane| (plane.name.as_str(), plane.fill_promised, plane.fill))
+            .collect();
+        assert_eq!(
+            planes,
+            [("tmb0_u", over_map, 0), ("tmb0_v", over_map, 0)],
+            "over a map: {over_map}"
+        );
+    }
+}
+
+/// The line `name` of the fixture lowered for a kernel that states the index width `bits`: the request states `index_width`, and
+/// at 64 a line whose uint32 nodes and slots are all lane numbers (`lane_numbers`: its winner planes and the nodes that compute
+/// them) states them as the unsigned plane of 64 bits, as the front end types them for such a kernel.
+fn lowered_at_index_width(name: &str, lane_numbers: bool, bits: u32) -> KernelAnswer {
+    let call = typed::calls()
+        .into_iter()
+        .find(|call| call.name == name)
+        .unwrap_or_else(|| panic!("{name} is not a line of the fixture"));
+    let call = if bits == 64 && lane_numbers {
+        typed::retyped(&call, "uint32", "uint64")
+    } else {
+        call
+    };
+    typed::lowered_after(&call, &|members| {
+        members.push(("index_width".into(), Json::Num(bits.to_string())));
+    })
+    .unwrap_or_else(|why| panic!("{name} at index width {bits}: {why}"))
+}
+
+/// The defines of every build the merge of `answer` alone asks for.
+fn build_defines(answer: &KernelAnswer) -> Vec<Vec<String>> {
+    let input = merge_input::input(&["host"], &[&answer.to_json()]);
+    let merged = KernelAnswer::from_json(&aerie_lowering::lower::merge(&input).unwrap()).unwrap();
+    assert_ne!(merged.builds.len(), 0, "the merge asks for builds");
+    merged
+        .builds
+        .iter()
+        .map(|build| {
+            let defines = build.ask.get("defines").expect("the ask states defines");
+            defines
+                .arr()
+                .iter()
+                .filter_map(|d| d.str().map(String::from))
+                .collect()
+        })
+        .collect()
+}
+
+/// Oracle: the specification of the integer table and of the address width: a kernel of index width 64 holds lane numbers in uint64
+/// planes filled with all ones (64 one bits, which the wire's signed 64-bit fill reads as -1) and counts its finished samples in a
+/// uint64 cell; its units have 8-byte addresses, which the build states as `RAPTOR_ADDRESS_BITS=64` (the define the backend passes
+/// as `-D`), so no lane number past 2^32 wraps. At index width 32 the planes are uint32, the addresses 4 bytes, and no such define.
+#[test]
+fn a_kernel_of_index_width_64_lowers_to_uint64_winner_and_finish_planes_in_units_of_8_byte_addresses_built_with_the_wide_define(
+) {
+    for (bits, wire, fill, bytes) in [
+        (64, WireDtype::Uint64, -1, 8),
+        (32, WireDtype::Uint32, i64::from(u32::MAX), 4),
+    ] {
+        let (mut winners, mut planes, mut counters) = (0, 0, 0);
+        // the walker's uint32 slot counts the branch mix, which is no lane number
+        for (name, lane_numbers) in [("keyed_store_reversed_host", true), ("walker_host", false)] {
+            let answer = lowered_at_index_width(name, lane_numbers, bits);
+            for unit in &answer.units {
+                let meta = &unit.meta;
+                assert_eq!(meta.address_bytes, bytes, "{} at {bits}", meta.name);
+                let slots = &meta.body.slots;
+                for winner in &meta.body.winners {
+                    winners += 1;
+                    assert_eq!(slots[winner.slot].dtype, wire, "{} at {bits}", meta.name);
+                }
+                for plane in meta
+                    .body
+                    .team_planes
+                    .iter()
+                    .filter(|p| p.name.ends_with("_winner"))
+                {
+                    planes += 1;
+                    assert_eq!(plane.dtype, wire, "{} at {bits}", meta.name);
+                    assert!(
+                        plane.fill_promised && plane.fill == fill,
+                        "{} at {bits}",
+                        meta.name
+                    );
+                }
+                if let Some(finish) = &meta.finish {
+                    counters += 1;
+                    assert_eq!(
+                        slots[finish.counter_slot].dtype, wire,
+                        "{} at {bits}",
+                        meta.name
+                    );
+                }
+            }
+            let wide = "RAPTOR_ADDRESS_BITS=64".to_string();
+            for defines in build_defines(&answer) {
+                assert_eq!(
+                    defines.contains(&wide),
+                    bits == 64,
+                    "{name} at {bits}: {defines:?}"
+                );
+            }
+        }
+        assert!(
+            winners > 0 && planes > 0 && counters > 0,
+            "at {bits}: {winners} {planes} {counters}"
+        );
     }
 }

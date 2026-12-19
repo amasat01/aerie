@@ -4,8 +4,8 @@
 //! contract's `machine` record, which the caller hands back to a render without reading it. A file that does not match its
 //! schema is refused by name at load.
 use crate::backend::{unserved, Backend};
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, fault, Refusal};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, fault, Refusal};
 pub use raptor_wings::chain::FusionRow;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
@@ -159,7 +159,7 @@ impl CardSet {
             bytes.extend_from_slice(self.text(name)?.as_bytes());
             bytes.push(0);
         }
-        Ok(Some(rcore::sha256::hex(&bytes)))
+        Ok(Some(codec::sha256::hex(&bytes)))
     }
 
     /// The parsed document `file`.

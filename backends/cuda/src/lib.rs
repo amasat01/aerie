@@ -8,9 +8,9 @@ use aerie_lowering::door::table as door_table;
 use aerie_lowering::facts::{CardSet, Failed};
 use aerie_lowering::lower::card::TargetCards;
 use aerie_lowering::lower::request::KernelRequest;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::Json;
-use aether_writers::refuse::Refusal;
+use aerie_lowering::lower::request::Target;
+use aether_contract::json::Json;
+use aether_contract::refuse::Refusal;
 use std::ffi::CStr;
 use std::sync::OnceLock;
 use toolkit::{Env, Toolkit};
@@ -42,11 +42,13 @@ const TOOL_TABLE: &str = include_str!("../facts/tools.json");
 /// What the machine answer says first when the build had no CUDA toolkit and so left the device runtime out.
 const WITHOUT_RUNTIME: &str = "built without the device runtime";
 
-/// `toolkit` with what only this backend states: the device probe of the machine answer and the two grammars that read the
-/// figures of a compile (the assembler's report and the image's own resource records).
+/// `toolkit` with what only this backend states: the library identity every slot key begins with, the device probe of the
+/// machine answer and the two grammars that read the figures of a compile (the assembler's report and the image's own resource
+/// records).
 #[must_use]
 pub fn register(toolkit: Toolkit) -> Toolkit {
     toolkit
+        .with_library(IDENTITY)
         .with_probe(device::SECTION, device::probe)
         .with_grammar("ptxas_info", figures::ptxas_info_grammar)
         .with_grammar("image_resources", figures::image_resources_grammar)
@@ -84,7 +86,7 @@ impl Backend for Cuda {
     fn artifact_form(&self, request: &KernelRequest) -> Result<Option<String>, Refusal> {
         match image::form_of(request)? {
             Some(form) => Ok(Some(form.word().to_string())),
-            None if request.targets.contains(&Target::Device) => Err(aether_writers::refuse::bad(
+            None if request.targets.contains(&Target::Device) => Err(aether_contract::refuse::bad(
                 "request key image_format: a device target needs one",
             )),
             None => Ok(None),
@@ -172,7 +174,7 @@ impl Backend for Cuda {
             .map_err(Clone::clone)
     }
     fn render(&self) -> Renderer {
-        aether_writers::cuda_render
+        aether_writers::unit::arm::render_with::<writer_device::Device>
     }
 }
 

@@ -5,7 +5,7 @@ use super::card::BuildNumbers;
 use super::request::KernelRequest;
 use super::unit_meta::{PeerFusion, PeerNumbers, PeerRecord, UnitMeta};
 use crate::facts::FusionRow;
-use aether_writers::refuse::{bad, Refusal};
+use aether_contract::refuse::{bad, Refusal};
 
 /// The numbers the steps of a lowering decide on, as a card states them.
 fn numbers_of(card: &BuildNumbers) -> PeerNumbers {

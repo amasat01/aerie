@@ -1,6 +1,6 @@
 #!/bin/sh
 # The gate of the AERIE libraries (components/lowering and every folder of backends/) and the tools that prove them. Usage: sh ci/gate.sh [leg ...]   (no argument: every leg, in this order)
-#   fmt clippy test exports conformance binding floor abi wheels ruff cformat tidy words folders
+#   fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders
 # Environment: PYTHON (the interpreter the binding is built for; the binding leg is red without it), AERIE_EAGLE_SRC (the eagle source root; every leg that builds is red without it), CXX (the C++ compiler of the cpu library's runtime), CLANG_TIDY (the clang-tidy
 # program; the tidy leg is RED without it), the cformat leg skips, saying so, unless clang-format is major version 23, PYTHON_FLOOR and FLOOR_INCLUDE (a Python 3.12 interpreter with NumPy and its headers; the floor leg
 # skips, saying so, when the interpreter is absent; the default is the macOS command line tools' one). The siblings ../raptor and ../aether are inputs (RAPTOR names the first);
@@ -166,6 +166,25 @@ leg_binding() {
   [ "$binding_not_run" -eq 0 ] || leg_skips=$((leg_skips + 1))
 }
 
+# the binding built with ThreadSanitizer runs its threaded rows on the library of the host kind (ci/binding_tsan.sh); a report, a failed
+# row or a threaded row that did not run is RED. The group `counts` is proven on any interpreter; the group `sections` only on a
+# free-threaded one, and is a skip, NOT RUN by name, on an interpreter with the interpreter lock.
+leg_binding_tsan() {
+  build_env || return 1
+  [ -n "$PYTHON" ] || { echo "RED: PYTHON is not set"; return 1; }
+  door_root || return 1
+  contract_libraries || return 1
+  JOBS=$JOBS sh ci/dist.sh >"$out" 2>&1 || { grep -E "^error" "$out" | head -3; echo "RED: library build (ci/dist.sh)"; return 1; }
+  case $(uname -s) in Darwin) ext=dylib ;; *) ext=so ;; esac
+  host=$(backend_library "$(backend_with_entry host)")
+  HOST_LIB="$PWD/dist/$host/lib$host.$ext" sh ci/binding_tsan.sh >"$out" 2>&1; rc=$?
+  line=$(tail -1 "$out"); echo "examined: $line"
+  rows=$(echo "$line" | sed -n 's/^[A-Z]*  counts: \([0-9]*\) of .*/\1/p')
+  need binding_tsan "${rows:-0}" || return 1
+  [ $rc -eq 0 ] || { tail -12 "$out"; echo "RED: binding_tsan"; return 1; }
+  case $line in *"sections: NOT RUN"*) leg_skips=$((leg_skips + 1)) ;; esac
+}
+
 # the same for Python 3.12, the floor of the binding's stable ABI, with NumPy 2.2.5 or newer: older releases import every DLPack
 # array read-only, and the rows that write into an imported array need it writable;
 # skipped, with a line saying so, when no such interpreter exists
@@ -318,7 +337,7 @@ leg_folders() {
   [ ! -s "$out.hits" ] || { head -8 "$out.hits"; echo "RED: a backend names a path of another backend"; return 1; }
 }
 
-legs=${*:-fmt clippy test exports conformance binding floor abi wheels ruff cformat tidy words folders}
+legs=${*:-fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders}
 # a leg that skipped has proven nothing: it is listed as SKIPPED, never as green
 green=; red=; skipped=
 for l in $legs; do

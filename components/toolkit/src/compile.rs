@@ -5,7 +5,7 @@
 //! `{depfile}`, `{include:<tree>}` (the served folder of an embedded header tree) and any place the request's `places` states. A
 //! list place (`{defines}`, `{objects}`) is an element of its own and stands for one element per item. A request's `as` renames a
 //! tool place (`{"compiler": "host_compiler"}` makes `{compiler}` the tool the table calls `host_compiler`). A place nobody fills
-//! is refused by name. The key of a build covers the text, the template as given (not the paths it is filled with), the lists,
+//! is refused by name. The key of a build covers, first, the identity of the library the toolkit belongs to, then the text, the template as given (not the paths it is filled with), the lists,
 //! the extra flags, the request's own `key_terms`, the identity of every tool the template names, the digest of every tree it
 //! includes and the environment the tools run under (the variables the table's `passed_variables` states, and
 //! nothing else of the process's): the same request on the same machine is the same slot.
@@ -14,8 +14,8 @@ use crate::refusal::{Done, Kind, Refusal};
 use crate::store::{Built, Entry, Store};
 use crate::toolkit::Toolkit;
 use crate::wire;
-use rcore::json::J;
-use rcore::sha256;
+use codec::json::J;
+use codec::sha256;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -108,13 +108,13 @@ impl Job {
                 let v = v.str().ok_or_else(|| {
                     Refusal::bad(format!("request: {key} member {k} is not text"))
                 })?;
-                out.push((k.clone(), v.to_string()));
+                out.push((k.to_string(), v.to_string()));
             }
             Ok(out)
         };
         let mut lists = vec![];
         for (place, items) in req.get("lists").map_or(&[][..], J::obj) {
-            lists.push((place.clone(), items.strs()));
+            lists.push((place.to_string(), items.strs()));
         }
         let name = wire::text(req, "name", "request")?;
         let source_suffix = wire::text_or(req, "source_suffix", ".cpp");
@@ -358,7 +358,8 @@ impl Toolkit {
     /// The key of `job`: see the module text.
     pub(crate) fn job_key(&self, job: &Job, machine: &Machine) -> Done<String> {
         let mut parts: Vec<String> = vec![
-            "toolkit.build/3".into(),
+            self.library_identity()?.to_string(),
+            "toolkit.build/4".into(),
             machine.environment.clone(),
             job.text.clone(),
             job.source_suffix.clone(),
@@ -569,15 +570,15 @@ impl Toolkit {
 /// not the toolkit, knows which system headers a unit includes, so this is the list the key could not state beforehand.
 fn read_deps(job: &Job, root: &Path, scratch: &Path) -> Done<J> {
     if !job.template.iter().any(|e| e.contains("{depfile}")) {
-        return Ok(J::Arr(vec![]));
+        return Ok(J::Arr(vec![].into()));
     }
     let file = scratch.join(format!("{}.d", job.name));
     let Ok(text) = fs::read_to_string(&file) else {
-        return Ok(J::Arr(vec![]));
+        return Ok(J::Arr(vec![].into()));
     };
     let served = root.join("headers");
     let mut deps = vec![];
-    for path in depfile_paths(&text) {
+    for path in crate::depfile::paths(&text) {
         let path = PathBuf::from(path);
         if path.starts_with(scratch) || path.starts_with(&served) {
             continue;
@@ -588,36 +589,7 @@ fn read_deps(job: &Job, root: &Path, scratch: &Path) -> Done<J> {
             sha256::hex(&bytes),
         ]));
     }
-    Ok(J::Arr(deps))
-}
-
-/// The prerequisites a make-style dependency file lists after its target: words split at unescaped blanks, `\ ` a blank inside a
-/// word, a backslash before a line break a continuation.
-fn depfile_paths(text: &str) -> Vec<String> {
-    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
-    let mut words = vec![];
-    let mut word = String::new();
-    let mut chars = joined.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if chars.peek() == Some(&' ') => {
-                word.push(' ');
-                chars.next();
-            }
-            c if c.is_whitespace() => {
-                if !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
-                }
-            }
-            c => word.push(c),
-        }
-    }
-    words.extend((!word.is_empty()).then_some(word));
-    // the first word is the target, which ends in the colon
-    match words.iter().position(|w| w.ends_with(':')) {
-        Some(at) => words.split_off(at + 1),
-        None => vec![],
-    }
+    Ok(J::Arr(deps.into()))
 }
 
 /// Whether every file a slot's build read is still what it was: a header that changed under the same key (a system update, an edit

@@ -176,7 +176,7 @@ fn a_published_record_cut_at_every_byte_is_refused_by_name_never_a_panic() {
         loads: "base".into(),
         units: vec![aerie_record::store::UnitRecord {
             name: "k".into(),
-            digest: rcore::sha256::hex(unit.to_json().as_bytes()),
+            digest: codec::sha256::hex(unit.to_json().as_bytes()),
             description: unit,
         }],
         files: vec![],
@@ -250,10 +250,10 @@ fn a_published_file_that_changed_answers_the_digest_sentence_of_the_store() {
         loads: "base".into(),
         units: vec![aerie_record::store::UnitRecord {
             name: "k".into(),
-            digest: rcore::sha256::hex(unit.to_json().as_bytes()),
+            digest: codec::sha256::hex(unit.to_json().as_bytes()),
             description: unit,
         }],
-        files: vec![("lib.so".into(), rcore::sha256::hex(b"another library"))],
+        files: vec![("lib.so".into(), codec::sha256::hex(b"another library"))],
     };
     std::fs::write(folder.join("published.json"), record.to_json()).unwrap();
     let path = c(folder.to_str().unwrap());

@@ -182,9 +182,13 @@ struct null_entry {
     int has_lib;
 };
 
+/* The walk declaration of a unit with no declared slot: it states the kernel's index width once, and
+   these kernels state none, so it is 32 bits. */
+static const char NO_SLOTS[] = "(IndexWidth(bits=32),)";
+
 static int32_t call_render(ob_backend* lib, int missing, ob_answer** out)
 {
-    return ob_render(lib, "", 0, missing ? NULL : "", "[]", NULL, "[]", NULL, 0, "", 0, out);
+    return ob_render(lib, "", 0, missing ? NULL : "", NO_SLOTS, NULL, "[]", NULL, 0, "", 0, out);
 }
 
 static int32_t call_facts(ob_backend* lib, int missing, ob_answer** out)
@@ -773,7 +777,7 @@ static void check_concurrent_refusals(ob_backend* lib, const char* own)
    serves a device-free target (host, embedded C) runs it. A thread reads the four parts of its own
    answer: the entry part must be its own unit name and the text must name it. */
 static const char RENDER_DUMP[]
-    = "raptor.ir.dump/1\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), "
+    = "raptor.ir.dump/2\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), "
       "('name', 'a'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', "
       "()))\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'b'), "
       "('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', "
@@ -781,7 +785,7 @@ static const char RENDER_DUMP[]
       "None))\nn|Assign|f64|()|None|(#2,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'), "
       "('axes', ()))\nroot|#0\nroot|#1\nroot|#2\nroot|#3\n";
 static const char RENDER_CONTRACT[]
-    = "{\"v\":1,\"name\":\"%s\",\"target\":\"Host\",\"scalar\":\"Float64\",\"kind\":{\"guard\":"
+    = "{\"v\":2,\"name\":\"%s\",\"scalar\":\"Float64\",\"kind\":{\"guard\":"
       "\"Default\",\"lanes\":false,\"sink\":\"Plain\"},\"form\":\"Plain\",\"sinks\":[3],\"walk\":{"
       "\"access\":\"SampleLocal\",\"slots\":[{\"role\":\"PlaneIn\",\"name\":\"a\",\"dtype\":"
       "\"F64\",\"shape\":[],\"index\":0,\"zeroed\":false},{\"role\":\"PlaneIn\",\"name\":\"b\","
@@ -808,7 +812,7 @@ static void* render_in_rounds(void* arg)
     snprintf(name, sizeof name, "unit%dx", self->number);
     snprintf(contract, sizeof contract, RENDER_CONTRACT, name);
     for (int round = 0; r && round < ROUNDS; round++) {
-        int status = ASK(r, ob_render, self->lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", "[]",
+        int status = ASK(r, ob_render, self->lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", NO_SLOTS,
             NULL, "[]", sinks, 1, contract, strlen(contract));
         const char* entry = r->text + r->part_lens[0] + r->part_lens[1];
         if (status != RX_OK || r->part_lens[2] != strlen(name)
@@ -904,7 +908,7 @@ static void check_build(ob_backend* lib, const char* own, const char* units)
     const rx_node sinks[] = { 3 };
     snprintf(contract, sizeof contract, RENDER_CONTRACT, "conformance_unit");
     static char rendered[1 << 16], unit[1 << 21];
-    if (ASK(&r, ob_render, lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", "[]", NULL, "[]", sinks, 1,
+    if (ASK(&r, ob_render, lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", NO_SLOTS, NULL, "[]", sinks, 1,
             contract, strlen(contract))
         != RX_OK) {
         fail(check, r.text);
@@ -915,11 +919,14 @@ static void check_build(ob_backend* lib, const char* own, const char* units)
     char* end = unit + sizeof unit;
     char* at  = unit + snprintf(unit, sizeof unit, "{\"name\":\"conformance_unit\",\"text\":");
     at        = json_string(at, end, rendered, lens[0]);
-    if (!at || at + len + 16 > end) {
-        fail(check, "the rendered unit does not fit the build request");
+    /* the machine crosses as the text of its answer, as the merge's ask carries it */
+    if (at && at + 16 < end)
+        at = json_string(at + snprintf(at, (size_t)(end - at), ",\"machine\":"), end, machine, len);
+    if (!at || at + 2 > end) {
+        fail(check, "the rendered unit and the machine do not fit the build request");
         return;
     }
-    at += snprintf(at, (size_t)(end - at), ",\"machine\":%s}", machine);
+    *at++ = '}';
     if (ASK(&r, ob_build, lib, unit, (size_t)(at - unit), units) != RX_OK) {
         fail(check, r.text);
         return;
@@ -1057,18 +1064,27 @@ static void check_plan_and_key(const char* own, const char* name)
 
 /* A dump of another IR version is refused by name at the library's door, by the two entries that
    load a dump (lowering and rendering), before they read anything else of the request: the text
-   names the version asked, so a caller sees what to regenerate. */
+   names the contract asked and the one it reads, so a caller sees what to regenerate. The version
+   refused is the one after the version RENDER_DUMP states, which the library accepts. */
 static void check_dump_version_refusals(ob_backend* lib)
 {
-    static const char NEXT_VERSION[] = "raptor.ir.dump/2\nroot|#0\n";
+    static const char FORMAT[] = "raptor.ir.dump/";
     static reading r;
-    ASK(&r, ob_lower, lib, NEXT_VERSION, sizeof NEXT_VERSION - 1, "", "{}", 2);
-    check_refused(&r, "unknown version|raptor.ir.dump/2",
-        "lowering a dump of another IR version is refused naming the version");
-    ASK(&r, ob_render, lib, NEXT_VERSION, sizeof NEXT_VERSION - 1, "", "[]", NULL, "[]", NULL, 0,
-        "{}", 2);
-    check_refused(&r, "unknown version|raptor.ir.dump/2",
-        "rendering a dump of another IR version is refused naming the version");
+    char header[64], next_version[96], names[128];
+    if (strncmp(RENDER_DUMP, FORMAT, sizeof FORMAT - 1) != 0) {
+        fail("a dump of another IR version is refused naming the version",
+            "the accepted dump states no version");
+        return;
+    }
+    long accepted = strtol(RENDER_DUMP + sizeof FORMAT - 1, NULL, 10);
+    snprintf(header, sizeof header, "%s%ld", FORMAT, accepted + 1);
+    int len = snprintf(next_version, sizeof next_version, "%s\nroot|#0\n", header);
+    snprintf(names, sizeof names, "contract %ld|contract %ld", accepted + 1, accepted);
+    ASK(&r, ob_lower, lib, next_version, (size_t)len, "", "{}", 2);
+    check_refused(&r, names, "lowering a dump of another IR version is refused naming the version");
+    ASK(&r, ob_render, lib, next_version, (size_t)len, "", NO_SLOTS, NULL, "[]", NULL, 0, "{}", 2);
+    check_refused(
+        &r, names, "rendering a dump of another IR version is refused naming the version");
 }
 
 int main(int argc, char** argv)

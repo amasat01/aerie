@@ -13,8 +13,8 @@ mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
 use aerie_lowering::lower::unit_meta::{DerivedRole, Wire};
 use aerie_lowering::lower::{set_text, SET_HEADERS};
-use aether_writers::contract::types::Exports;
-use aether_writers::contract::Json;
+use aether_contract::json::Json;
+use aether_contract::types::Exports;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -49,10 +49,13 @@ fn input(answers: &[&KernelAnswer]) -> String {
     .to_text()
 }
 
+/// The array of the self-check exports a text holds once per library: the layout sizes the loader compares with its own.
+const LAYOUT_SIZES: &str = "eagle_layout_sizes[5] =";
+
 /// The texts of an answer that hold the self-check exports.
 fn with_block(answer: &KernelAnswer) -> usize {
     let texts = answer.units.iter().flat_map(|u| &u.texts);
-    texts.filter(|t| t.text.contains("eagle_abi_tag")).count()
+    texts.filter(|t| t.text.contains(LAYOUT_SIZES)).count()
 }
 
 #[test]
@@ -68,7 +71,9 @@ fn a_request_without_the_block_has_it_in_no_text_and_by_default_in_every_text_of
 
 #[test]
 fn a_set_request_takes_the_block_from_host_texts_only() {
-    let block = aether_writers::unit::exports(&Exports::Derived, false).unwrap();
+    let block =
+        aether_writers::unit::exports(&Exports::Derived, aether_writers::unit::LIBRARY_SIZES)
+            .unwrap();
     let texts = |answer: &KernelAnswer| -> Vec<String> {
         let all = answer.units.iter().flat_map(|u| &u.texts);
         all.map(|t| t.text.clone()).collect()
@@ -76,13 +81,13 @@ fn a_set_request_takes_the_block_from_host_texts_only() {
     // a host text loses exactly the block
     let (alone, set) = (answer(KERNELS[0], false), answer(KERNELS[0], true));
     for (with, without) in texts(&alone).iter().zip(texts(&set)) {
-        assert!(with.contains(&block) && !without.contains("eagle_abi_tag"));
+        assert!(with.contains(&block) && !without.contains(LAYOUT_SIZES));
         assert_eq!(with.replacen(&block, "", 1), without);
     }
     // a device text is the same text for both values of the member
     let (alone, set) = (answer(DEVICE_KERNEL, false), answer(DEVICE_KERNEL, true));
     let device = texts(&alone);
-    assert!(device.iter().all(|t| t.contains("eagle_abi_tag")));
+    assert!(device.iter().all(|t| t.contains(LAYOUT_SIZES)));
     assert_eq!(device, texts(&set));
 }
 
@@ -90,7 +95,9 @@ fn a_set_request_takes_the_block_from_host_texts_only() {
 fn the_text_of_one_answer_is_its_block_and_its_library_record_after_the_headers() {
     for kernel in KERNELS {
         let (single, set) = (answer(kernel, false), answer(kernel, true));
-        let block = aether_writers::unit::exports(&Exports::Derived, false).unwrap();
+        let block =
+            aether_writers::unit::exports(&Exports::Derived, aether_writers::unit::LIBRARY_SIZES)
+                .unwrap();
         let first = single
             .units
             .iter()
@@ -135,7 +142,7 @@ fn an_empty_list_two_units_of_one_name_and_a_record_that_does_not_read_are_refus
         let refusal = set_text(input).expect_err(why);
         assert_eq!(
             refusal.kind,
-            aether_writers::RefusalKind::BadRequest,
+            aether_contract::refuse::RefusalKind::BadRequest,
             "{why}"
         );
         refusal.reason
@@ -157,6 +164,8 @@ struct Tools {
     aether: PathBuf,
     /// The eagle tree.
     eagle: PathBuf,
+    /// The root of raptor's integer header, as the cpu library states it.
+    raptor: PathBuf,
     /// The root of the door headers.
     door: PathBuf,
     /// The `host_build` record of the facts answer for the system compiler on this machine.
@@ -213,14 +222,21 @@ impl Tools {
             &stated,
         )
         .expect("the facts of this machine");
-        let machine = aether_writers::contract::Contract::parse(&answer)
-            .unwrap()
-            .0;
+        let machine = aether_contract::json::Contract::parse(&answer).unwrap().0;
         let build = machine.get("host_build").expect("host_build").clone();
-        let aether = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../aether");
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let aether = here.join("../../aether");
+        let list = std::fs::read_to_string(here.join("../backends/cpu/inputs.txt")).unwrap();
+        let cpu = toolkit::inputs::Stated {
+            backend: "cpu".into(),
+            lines: toolkit::inputs::parse(&list).unwrap(),
+            words: vec![],
+        };
+        let raptor = toolkit::inputs::tree_root(&cpu, &here.join("../.."), "raptor").unwrap();
         Some(Tools {
             aether,
             eagle,
+            raptor,
             door,
             build,
         })
@@ -238,6 +254,7 @@ impl Tools {
                 }
                 "{include:aether}" => argv.push(self.aether.to_string_lossy().into_owned()),
                 "{include:eagle}" => argv.push(self.eagle.to_string_lossy().into_owned()),
+                "{include:raptor}" => argv.push(self.raptor.to_string_lossy().into_owned()),
                 "{include:door}" => argv.push(self.door.to_string_lossy().into_owned()),
                 // these builds state no defines
                 "{defines}" => {}
@@ -311,8 +328,7 @@ fn the_text_over_three_kernels_has_one_block_and_one_record_and_compiles() {
     let answers = three();
     let text = set_text(&input(&answers.iter().collect::<Vec<_>>())).expect("the set text");
     let count = |needle: &str| text.matches(needle).count();
-    assert_eq!(count("const char eagle_abi_tag[]"), 1);
-    assert_eq!(count("eagle_layout_sizes[5] ="), 1);
+    assert_eq!(count(LAYOUT_SIZES), 1);
     assert_eq!(count("eg_unit_library_meta(void)"), 1);
     let Some(tools) = Tools::found() else { return };
     let dir = scratch("compile");
@@ -353,7 +369,7 @@ fn a_recordable_kernels_primal_taping_twin_and_reverse_unit_are_one_table_with_o
     );
     let text = set_text(&input(&[&derived])).expect("the set text");
     let count = |needle: &str| text.matches(needle).count();
-    assert_eq!(count("const char eagle_abi_tag[]"), 1);
+    assert_eq!(count(LAYOUT_SIZES), 1);
     assert_eq!(count("eg_unit_library_meta(void)"), 1);
     let Some(tools) = Tools::found() else { return };
     let dir = scratch("derived");
@@ -399,7 +415,7 @@ fn the_units_of_three_kernels_and_the_set_text_link_into_one_library_that_resolv
             for text in unit
                 .texts
                 .iter()
-                .filter(|t| t.target == aether_writers::contract::types::Target::Host)
+                .filter(|t| t.target == aerie_lowering::lower::request::Target::Host)
             {
                 let name = format!("{kernel}_{}", unit.meta.name);
                 std::fs::write(dir.join(format!("{name}.cpp")), &text.text).unwrap();
@@ -467,9 +483,7 @@ fn embed_of(facts_dir: &Path) -> Result<Json, String> {
         "/usr/local/cuda/bin/nvcc || Cuda compilation tools, release 12.6, V12.6.77 || 0";
     let stated = aerie_replay::device_stated(r#"{"device_release":"12.6"}"#).unwrap();
     let answer = aerie_replay::answer_device(facts_dir, identity, &stated).map_err(String::from)?;
-    let machine = aether_writers::contract::Contract::parse(&answer)
-        .unwrap()
-        .0;
+    let machine = aether_contract::json::Contract::parse(&answer).unwrap().0;
     let build = machine.get("device_build").expect("device_build");
     Ok(build.get("embed").expect("embed").clone())
 }

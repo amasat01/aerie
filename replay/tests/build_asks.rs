@@ -4,9 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod merge_input;
 mod typed;
+use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{BuildAsk, DerivativeTag, FusedLane, KernelAnswer};
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
+use aether_contract::json::{Contract, Json};
 
 /// The answers of the two libraries to the first call, the build settings stated in the request.
 fn both_answers(build: &BuildAsk) -> (KernelAnswer, KernelAnswer) {
@@ -139,7 +139,7 @@ fn the_members_a_request_states_for_the_binder_and_the_build_read_back_and_hosti
             members.retain(|(n, _)| n != name);
             members.push((
                 name.to_string(),
-                aether_writers::contract::Contract::parse(value).unwrap().0,
+                aether_contract::json::Contract::parse(value).unwrap().0,
             ));
         })
         .unwrap_err()
@@ -198,8 +198,7 @@ fn a_define_that_sets_the_address_width_is_refused_by_name_and_a_near_miss_is_no
     for define in [
         "RAPTOR_ADDRESS_BITS=64",
         "RAPTOR_ADDRESS_BITS",
-        "-DAETHER_INDEX_T=int",
-        "EAGLE_ABI_INDEX_T=long",
+        "-DRAPTOR_ADDRESS_BITS=32",
     ] {
         let why = with(define).unwrap_err();
         assert!(

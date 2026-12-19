@@ -202,6 +202,13 @@ def check_state(door, done, raises):
         "launch_recipe: a cleared result that carries an alias",
     )
     assert "is not cleared" in str(e)
+    e = raises(
+        ValueError,
+        lambda: door.launch_recipe(kernel.plan, inputs, [slot["acc"]], aliases=[(3, 0), (3, 0)]),
+        "launch_recipe: an operand aliased twice",
+    )
+    assert "operand 3 is aliased twice" in str(e), str(e)
+    done.append("launch_recipe: an operand aliased twice is refused by name")
     for number in (carried, kept, cleared):
         door.launch_recipe_free(number)
     kernel.close()
@@ -334,13 +341,11 @@ def check_threads(door, done):
 def run(done, raises, backends):
     """Run every row on a host context of the cpu library; `raises` is the harness's check."""
     door = o.Door(backends["cpu"])
-    platform = o.launch_platform(door.ctx_info()["device_type"])
+    # the door states the framework's word for its context's arrays; the binding passes it on
+    platform = door.ctx_info()["platform"]
+    assert platform == "cpu", platform
     jax.ffi.register_ffi_target(TARGET, o.launch_target(), platform=platform)
-    refused = raises(ValueError, lambda: o.launch_platform(99), "launch_platform: an unserved type")
-    assert "DLPack device type 99" in str(refused)
-    done.append(
-        "launch_platform: the framework's platform name of a door's memory; another type is refused"
-    )
+    done.append("ctx_info: the platform word of a host context is the door's own")
     check_formula(door, done)
     check_plan_after_call(door, done, raises)
     check_sum(door, done)

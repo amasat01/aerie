@@ -37,28 +37,30 @@ mod warp;
 
 pub use merge::merge;
 
-use aether_writers::contract::types::{
+use crate::lower::request::Target;
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, fault, nib, not_written, Refusal};
+use aether_contract::types::{
     Access, Active, Axis, Build, Dtype, Exports, Form, FusedLane, Kind, Machine, OneStep, Role,
-    Scalar, Segment, SelectWeight, Slot, Target, Unit, Walk, DEFAULT_ROWS,
+    Scalar, Segment, SelectWeight, Slot, Unit, Walk, DEFAULT_ROWS,
 };
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, fault, nib, not_written, Refusal};
-use aether_writers::RxCtx;
 
 use crate::backend::{unserved, Backend, Renderer};
 use crate::facts::CardSet;
-use aether_writers::unit::extent_name;
+use aether_contract::names::extent_name;
+use raptor_door::safe::RxCtxPtr;
 use raptor_ir::canon::{Tt, WalkRes};
 use raptor_ir::record::{Ctx, Fault};
 use raptor_ir::value::{text_val, Val};
 use raptor_wings::team::TeamSpec;
 use raptor_wings::working_set::working_set_bytes;
+use rcore::integers::IndexWidth;
+use request::{dtype_named, ACCESSES, ROLES};
 use request::{
     Body, DeclaredSlot, KernelAnswer, KernelRequest, Member, PlaneFacts, RelationKind, Settings,
     TargetText,
 };
 use request::{Steps, UnitAnswer, UnitSet};
-use request::{ACCESSES, DTYPES, ROLES};
 use std::path::Path;
 
 /// A unit waiting to be written: the body its walk is taken over and what the steps before the write have decided for it.
@@ -98,11 +100,16 @@ pub(super) fn wing(why: Fault) -> Refusal {
     }
 }
 
-/// The plane a finishing kernel counts its finished samples in.
-pub(super) const FINISHED_PLANE: &str = raptor_wings::cells::FINISHED_PLANE;
+// The plane a finishing kernel counts its finished samples in: the writers own its name.
+pub(super) use aether_contract::names::FINISHED_PLANE;
 
-/// The finished-count plane a body declares when any of its sinks finishes samples and it does not declare the plane yet.
-pub(super) fn finished_slot(ctx: *mut Ctx, member: &Member) -> Option<DeclaredSlot> {
+/// The finished-count plane a body declares when any of its sinks finishes samples and it does not declare the plane yet: one
+/// cell of the plane dtype that holds a sample number at the kernel's index width `width`.
+pub(super) fn finished_slot(
+    ctx: *mut Ctx,
+    member: &Member,
+    width: IndexWidth,
+) -> Option<DeclaredSlot> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let context = unsafe { &*ctx };
     let finishing = member.sinks.iter().any(|&sink| {
@@ -114,7 +121,16 @@ pub(super) fn finished_slot(ctx: *mut Ctx, member: &Member) -> Option<DeclaredSl
         .declared
         .iter()
         .any(|slot| slot.name == FINISHED_PLANE);
-    (finishing && !declared).then(|| DeclaredSlot::lookup(FINISHED_PLANE, Dtype::Uint32))
+    if !finishing || declared {
+        return None;
+    }
+    Some(DeclaredSlot::lookup(FINISHED_PLANE, sample_plane(width)))
+}
+
+/// The element type of a plane that holds a sample number at the index width `width` (a winner plane, the finished count): the
+/// integer table's unsigned plane row of that width, which every stated width has.
+pub(super) fn sample_plane(width: IndexWidth) -> Dtype {
+    Dtype::integer(width.sample_plane_dtype())
 }
 
 /// The bytes of one real of a scalar mode, the one place that says it. A banded kernel is placed and tiled as double
@@ -314,7 +330,7 @@ fn facts_under_cards(answers: &[(Target, String)], docs: &CardSet) -> Result<(),
             parsed
                 .0
                 .get("cards")
-                .and_then(aether_writers::contract::Json::str)
+                .and_then(aether_contract::json::Json::str)
                 .map(String::from)
         });
         if stated != ours {
@@ -451,7 +467,7 @@ fn working_set(ctx: *mut Ctx, request: &KernelRequest, cards: &Cards) -> Result<
         force: None,
         exempt: vec![],
     };
-    let (walk, _) = canonical(ctx, &whole)?;
+    let (walk, _) = canonical(ctx, &whole, request.kernel_index_width()?)?;
     let order = walk_of(ctx, walk)?.order.clone();
     let form = format!("{:?}", request.settings.fold_form).to_lowercase();
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
@@ -481,8 +497,7 @@ pub fn set_text(input: &str) -> Result<String, Refusal> {
             )));
         }
     }
-    let sizes = set.exports.map_or(Exports::Derived, Exports::Sizes);
-    let block = aether_writers::unit::exports(&sizes, false)?;
+    let block = crate::writer_core::exports_block(set.exports)?;
     let units = in_table_numbers(&set);
     let meta = meta_c::source(&units.iter().collect::<Vec<_>>())?;
     Ok(format!("{SET_HEADERS}{block}{meta}"))
@@ -592,11 +607,17 @@ fn kernel_units(
         Body::Chain(members) => {
             chain::expand(ctx, request, members, (cards.target.as_ref(), docs))?
         }
-        Body::Fused(lanes) => vec![fused::expand(ctx, lanes, &request.name)?],
+        Body::Fused(lanes) => vec![fused::expand(
+            ctx,
+            lanes,
+            &request.name,
+            request.kernel_index_width()?,
+        )?],
     };
     for unit in &mut pending {
         for body in std::iter::once(&mut unit.member).chain(unit.one_step.as_mut()) {
-            body.declared.extend(finished_slot(ctx, body));
+            body.declared
+                .extend(finished_slot(ctx, body, request.kernel_index_width()?));
             body.declared
                 .extend(group::plane_slots(ctx, &body.sinks, request.scalar)?);
         }
@@ -643,8 +664,8 @@ impl Pending {
 }
 
 /// The single step of a two-path unit: its sinks and the walk its own arguments make.
-fn single_step(ctx: *mut Ctx, step: &Member) -> Result<OneStep, Refusal> {
-    let (walk, _) = canonical(ctx, step)?;
+fn single_step(ctx: *mut Ctx, step: &Member, width: IndexWidth) -> Result<OneStep, Refusal> {
+    let (walk, _) = canonical(ctx, step, width)?;
     Ok(OneStep {
         sinks: step.sinks.clone(),
         walk: Some(typed_walk(ctx, walk)?),
@@ -658,11 +679,15 @@ fn write(
     cards: &Cards,
     pending: Pending,
 ) -> Result<UnitAnswer, Refusal> {
-    let (walk, digest) = canonical(ctx, &pending.member)?;
+    let (walk, digest) = canonical(ctx, &pending.member, request.kernel_index_width()?)?;
     let mut texts = vec![];
     for &target in &request.targets {
         texts.push(write_target(ctx, request, cards, &pending, (walk, target))?);
     }
+    let defines = fast_entry_defines(
+        request.settings.fast_entries,
+        texts.iter().map(|t| (t.target, t.text.as_str())),
+    );
     let (meta, contraction) = meta_fill::unit(&meta_fill::Parts {
         ctx,
         request,
@@ -676,11 +701,8 @@ fn write(
         typed: &typed_walk(ctx, walk)?,
         texts: &texts,
         route: cards.contraction_route(request)?,
+        defines: &defines,
     })?;
-    let defines = fast_entry_defines(
-        request.settings.fast_entries,
-        texts.iter().map(|t| (t.target, t.text.as_str())),
-    );
     Ok(UnitAnswer {
         texts,
         meta,
@@ -737,7 +759,7 @@ fn write_target(
     unit.one_step = pending
         .one_step
         .as_ref()
-        .map(|step| single_step(ctx, step))
+        .map(|step| single_step(ctx, step, request.kernel_index_width()?))
         .transpose()?;
     unit.active = pending.active.clone();
     if let Some(spec) = &pending.team {
@@ -773,7 +795,7 @@ fn write_target(
     }
     survives_the_wire(&unit)?;
     let json = with_facts(&unit, request.facts_for(target)?)?;
-    let source = (cards.render)(ctx as *mut RxCtx, walk, &json)?;
+    let source = (cards.render)(door_ctx(ctx), walk, json.as_bytes())?;
     let meta = source.meta;
     Ok(TargetText {
         target,
@@ -883,10 +905,10 @@ fn address_bytes(request: &KernelRequest) -> Result<i32, Refusal> {
     ]);
     let (largest_of, largest) = counts.max_by_key(|(_, count)| *count).unwrap_or_default();
     let needed = rcore::integers::address_bits_for(largest) / 8;
-    match request.index_width {
+    match request.index_width.map(IndexWidth::bits) {
         Some(64) => Ok(8),
-        Some(_) if needed > 4 => Err(bad(format!(
-            "request key index_width: 32 is stated but the {largest_of} has {largest} elements, which needs a 64-bit index"
+        Some(bits) if needed > 4 => Err(bad(format!(
+            "request key index_width: {bits} is stated but the {largest_of} has {largest} elements, which needs a 64-bit index"
         ))),
         _ => Ok(i32::try_from(needed).unwrap_or(8)),
     }
@@ -1058,9 +1080,15 @@ fn stated_pairs(
     pairs
 }
 
+/// The context as the door's safe reads and the writers take it.
+pub(crate) fn door_ctx(ctx: *mut Ctx) -> RxCtxPtr {
+    // SAFETY: every context the lowering holds is a live one its caller made with `rx_ctx_new` and frees only after the call.
+    unsafe { RxCtxPtr::new(ctx.cast()) }
+}
+
 /// The kernel's canonical walk over the member's sinks and declared slots (the wing adds the companion, finished-count and
-/// branch-mix slots), and the walk's digest.
-fn canonical(ctx: *mut Ctx, member: &Member) -> Result<(u32, String), Refusal> {
+/// branch-mix slots) at the kernel's index width, and the walk's digest.
+fn canonical(ctx: *mut Ctx, member: &Member, width: IndexWidth) -> Result<(u32, String), Refusal> {
     let declared = raptor_ir::canon::Declared {
         slots: member.declared.iter().map(declared_leaf).collect(),
         zeroed: member
@@ -1077,6 +1105,7 @@ fn canonical(ctx: *mut Ctx, member: &Member) -> Result<(u32, String), Refusal> {
         winners: ranked_pairs(&member.declared),
         // the wing adds the companion planes of the sums over samples, each stated with the sum it belongs to
         companions: corrected_pairs(&member.declared),
+        index_width: Some(width),
     };
     let force = member.force.map(|a| a.name());
     // SAFETY: `ctx` is the live context the caller holds; nothing else reads it during the call.
@@ -1105,10 +1134,7 @@ fn leaf_slots(ctx: *mut Ctx, walk: u32) -> Result<Vec<DeclaredSlot>, Refusal> {
             Ok(DeclaredSlot {
                 role: *ROLES.iter().find(|r| r.name() == role).ok_or_else(shape)?,
                 name: name.clone(),
-                dtype: *DTYPES
-                    .iter()
-                    .find(|d| d.name() == ttype.dtype)
-                    .ok_or_else(shape)?,
+                dtype: dtype_named(&ttype.dtype).ok_or_else(shape)?,
                 shape: ttype.shape.clone(),
                 tag: ttype.tag.clone(),
                 axes: axes_of(&ttype.axes),
@@ -1149,7 +1175,7 @@ fn typed_walk(ctx: *mut Ctx, walk: u32) -> Result<Walk, Refusal> {
         .map(|(index, slot)| Slot {
             role: slot.role,
             name: slot.name.clone(),
-            dtype: slot.dtype,
+            dtype: slot.dtype.clone(),
             shape: slot.shape.clone(),
             index: index as i64,
             axes: (!slot.axes.is_empty()).then(|| slot.axes.iter().map(axis_of).collect()),
@@ -1163,7 +1189,7 @@ fn typed_walk(ctx: *mut Ctx, walk: u32) -> Result<Walk, Refusal> {
             slots.push(Slot {
                 role: Role::Extent,
                 name: extent_name(&plane.name, &label),
-                dtype: Dtype::I64,
+                dtype: Dtype::integer("i64"),
                 shape: vec![],
                 index: slots.len() as i64,
                 axes: None,
@@ -1194,7 +1220,6 @@ fn unit_of(
     let settings = &request.settings;
     Ok(Unit {
         name: member.name.clone(),
-        target,
         scalar: request.scalar,
         kind: Kind {
             guard: request.kind.guard.clone(),
@@ -1256,14 +1281,14 @@ fn survives_the_wire(unit: &Unit) -> Result<(), Refusal> {
 fn with_facts(unit: &Unit, facts: &str) -> Result<String, Refusal> {
     let mut top = Contract::parse(&unit.to_json())?.0;
     let mut machine = Contract::parse(facts)?.0;
-    if let aether_writers::contract::Json::Obj(stated) = &mut machine {
+    if let aether_contract::json::Json::Obj(stated) = &mut machine {
         // the architecture is the lowering's to read, and the digest of stated cards is no machine fact: the writers' machine
         // record is closed, so none of them may reach it
         stated.retain(|(key, _)| {
             !["device_arch", "device_build", "host_build", "cards"].contains(&key.as_str())
         });
     }
-    let aether_writers::contract::Json::Obj(members) = &mut top else {
+    let aether_contract::json::Json::Obj(members) = &mut top else {
         return Err(fault("a unit that is not an object"));
     };
     let slot = members
@@ -1379,8 +1404,8 @@ mod tests {
         );
     }
     use crate::lower::unit_meta::SlotRole;
-    use aether_writers::contract::types::Role;
-    use aether_writers::refuse::RefusalKind;
+    use aether_contract::refuse::RefusalKind;
+    use aether_contract::types::Role;
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
     use raptor_ir::dump::rx_load;
 
@@ -1390,15 +1415,15 @@ mod tests {
     fn the_answer_states_the_working_set_the_python_model_gives_for_the_kernel() {
         use raptor_ir::door::{rx_ctx_free, rx_ctx_new};
         use raptor_ir::dump::rx_load;
-        let oracle = rcore::json::parse(include_str!(
+        let oracle = codec::json::parse(include_str!(
             "../../../../../raptor/rs/wings/tests/data/working_set_oracle.json"
         ))
         .unwrap();
         let docs = CardSet::new(&shipped(), &[], crate::testing::ALL_CARDS);
         let mut checked = 0;
         for case in oracle.get("cases").unwrap().arr() {
-            let name = case.get("name").and_then(rcore::json::J::str).unwrap();
-            let text = case.get("dump").and_then(rcore::json::J::str).unwrap();
+            let name = case.get("name").and_then(codec::json::J::str).unwrap();
+            let text = case.get("dump").and_then(codec::json::J::str).unwrap();
             let ctx = rx_ctx_new();
             let (mut handles, mut n) = (vec![0u32; 4096], 0usize);
             // SAFETY: `ctx` is the live context made above; the buffer holds `cap` handles.
@@ -1470,6 +1495,7 @@ mod tests {
         )
         .unwrap();
         let rows = stages::stage_facts(&request, &cards.deciding)
+            .unwrap()
             .team
             .warp_eigh;
         rows.into_iter().map(|row| (row.n, row.scalar)).collect()
@@ -1726,11 +1752,29 @@ mod tests {
             let mut request = scalar_request(scalar, vec![Target::Device]);
             request.settings.route_to_ordered = route;
             assert_eq!(
-                stages::stage_facts(&request, &card).routed,
+                stages::stage_facts(&request, &card).unwrap().routed,
                 routed,
                 "{scalar:?} {route}"
             );
         }
+    }
+
+    /// Oracle: the specification's rule, a kernel that states no index width has 32 bits.
+    #[test]
+    fn the_stage_facts_state_the_index_width_the_request_states_and_32_bits_when_it_states_none() {
+        let card = card::TargetCards::deciding(&crate::testing::FixtureCards::host()).clone();
+        let mut request = scalar_request(Scalar::Float64, vec![Target::Host]);
+        let bits = |request: &KernelRequest| {
+            stages::stage_facts(request, &card)
+                .unwrap()
+                .index_width
+                .bits()
+        };
+        assert_eq!(bits(&request), 32);
+        request.index_width = Some(IndexWidth::of_bits(64).unwrap());
+        assert_eq!(bits(&request), 64);
+        request.index_width = Some(IndexWidth::of_bits(32).unwrap());
+        assert_eq!(bits(&request), 32);
     }
 
     /// Oracle: the kernel's own source, read by hand: `y` is the mutable output, `x`, `v` and `m` are only read. A slot's element count

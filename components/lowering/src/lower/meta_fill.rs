@@ -8,8 +8,10 @@ use super::stage_block::{KeyedRecord, PlaneRecord, StageBlock, StageSpace, TeamR
 use super::stages::cell_records;
 use super::unit_meta as m;
 use super::{walk_of, wing, Pending, FINISHED_PLANE};
-use aether_writers::contract::types::{Access, Dtype, Role, Scalar, Target, Walk};
-use aether_writers::refuse::{bad, fault, not_written, Refusal};
+use crate::lower::request::Target;
+use aether_contract::answer::Facts;
+use aether_contract::refuse::{bad, fault, not_written, Refusal};
+use aether_contract::types::{Access, Dtype, Role, Scalar, Walk};
 use raptor_ir::record::Ctx;
 use raptor_wings::contraction::recognize;
 use raptor_wings::cost::{dispatch_costs, BranchCost};
@@ -43,6 +45,9 @@ pub(super) struct Parts<'a> {
     pub texts: &'a [TargetText],
     /// How the card runs a dense contraction of the request's scalar type on the device; `Gemm` without a device card.
     pub route: ContractionRoute,
+    /// The defines each target's text is compiled with (`NAME=value`): the image holds an entry the text gates behind a macro
+    /// only when its target's defines name that macro.
+    pub defines: &'a [(Target, String)],
 }
 
 /// The header's value of a count the runner chooses.
@@ -64,18 +69,38 @@ fn role(role: Role) -> m::SlotRole {
     }
 }
 
-/// The type of a slot on the wire: the sample count is always the unsigned 32-bit the runtime passes, whatever the request states
-/// (the text reads it as the runtime's index type either way). An index leaf is bound as the 64-bit `Int` by the entry's writer, a float is `Real`. A
-/// by-value integer (a uniform) is bound as that `Int` whatever its width: no unit that has one narrows `Int`.
-fn dtype(role: Role, dtype: Dtype) -> m::WireDtype {
+/// The type of a slot on the wire: the sample count is the unsigned integer of the unit's address type (`address_bytes` wide),
+/// whatever the request states for it. A float is `Real`; an integer, a plane's element or a by-value uniform alike, is the wire
+/// of its row in the contract's integer table, as the entry's writer spells it from the same row.
+fn dtype(role: Role, dtype: &Dtype, address_bytes: i32) -> Result<m::WireDtype, Refusal> {
     match dtype {
-        _ if role == Role::Nsamples => m::WireDtype::Uint32,
-        Dtype::Int32 | Dtype::Uint32 if role == Role::Uniform => m::WireDtype::Int64,
-        Dtype::F64 | Dtype::F32 => m::WireDtype::Real,
-        Dtype::I32 | Dtype::I64 => m::WireDtype::Int64,
-        Dtype::Int32 => m::WireDtype::Int32,
-        Dtype::Uint32 => m::WireDtype::Uint32,
-        Dtype::Bool => m::WireDtype::Bool,
+        _ if role == Role::Nsamples => {
+            let row = match address_bytes {
+                4 => "uint32",
+                8 => "uint64",
+                other => {
+                    return Err(fault(format!(
+                        "the sample count has no wire type at an address width of {other} bytes"
+                    )))
+                }
+            };
+            m::WireDtype::of_integer(row)
+                .map(|(wire, _)| wire)
+                .ok_or_else(|| {
+                    fault(format!(
+                        "the integer dtype {row} has no wire type in the integer table"
+                    ))
+                })
+        }
+        Dtype::F64 | Dtype::F32 => Ok(m::WireDtype::Real),
+        Dtype::Bool => Ok(m::WireDtype::Bool),
+        Dtype::Integer(name) => m::WireDtype::of_integer(name)
+            .map(|(wire, _)| wire)
+            .ok_or_else(|| {
+                fault(format!(
+                    "the integer dtype {name} has no wire type in the integer table"
+                ))
+            }),
     }
 }
 
@@ -110,6 +135,7 @@ pub(super) fn slots(
     request: &KernelRequest,
 ) -> Result<Vec<m::Slot>, Refusal> {
     let shared = &request.shared;
+    let address_bytes = super::address_bytes(request)?;
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let gathered = raptor_wings::gather_mats(unsafe { &*ctx }, walk).map_err(wing)?;
     let patterns = patterns(request, typed)?;
@@ -153,8 +179,7 @@ pub(super) fn slots(
             );
             // the writers cross the boundary by the rank of the walk's slot; the record's shape is the caller's payload, which a
             // sink plane may state wider than the slot the entry binds
-            let mirror =
-                aether_writers::ir::runtime_names::mirror_of(s.role.name(), s.shape.len())?;
+            let mirror = aether_contract::names::mirror_of(s.role.name(), s.shape.len())?;
             Ok(m::Slot {
                 flags: if planar { m::SLOT_PARAM_PLANE } else { 0 }
                     | if s.zeroed { m::SLOT_ZEROED } else { 0 }
@@ -171,7 +196,7 @@ pub(super) fn slots(
                         0
                     },
                 role: role(s.role),
-                dtype: dtype(s.role, s.dtype),
+                dtype: dtype(s.role, &s.dtype, address_bytes)?,
                 like_slot: like_slot(request, typed, at),
                 gather,
                 written: is_written(s.role, &s.name, typed.finish.as_deref()),
@@ -315,7 +340,7 @@ pub(super) fn plane_axes(typed: &Walk, slots: &[m::Slot]) -> Vec<m::PlaneAxes> {
                     Some(_) => -1,
                     None => slot_at(
                         slots,
-                        &aether_writers::unit::extent_name(&plane.name, &a.label),
+                        &aether_contract::names::extent_name(&plane.name, &a.label),
                     )
                     .map_or(-1, |at| at as i64),
                 })
@@ -674,17 +699,47 @@ fn image_facts(parts: &Parts, text: &TargetText) -> Vec<m::TargetFact> {
             facts.push(number_fact(fact, *value));
         }
     }
-    let entries = [
-        ("persist_function", &text.facts.persist_function),
-        ("range_function", &text.facts.range_function),
-    ];
-    for (fact, value) in entries {
-        if let Some(entry) = value {
-            facts.push(text_fact(fact, entry.clone()));
-        }
+    let entries = built_entries(&text.facts, text.target, parts.defines);
+    for (fact, entry) in entries {
+        facts.push(text_fact(fact, entry.clone()));
     }
     facts.sort_by(|a, b| a.name.cmp(&b.name));
     facts
+}
+
+/// The fast entries the image of `target`'s text holds, as the fact naming each and its function: an entry the writer placed
+/// under a macro only when the build defines that macro for the target, an entry under none always.
+fn built_entries<'f>(
+    facts: &'f Facts,
+    target: Target,
+    defines: &[(Target, String)],
+) -> Vec<(&'static str, &'f String)> {
+    [
+        (
+            "persist_function",
+            &facts.persist_function,
+            &facts.persist_gate,
+        ),
+        ("range_function", &facts.range_function, &facts.range_gate),
+    ]
+    .into_iter()
+    .filter_map(|(fact, entry, gate)| {
+        entry
+            .as_ref()
+            .filter(|_| built_under(gate.as_deref(), target, defines))
+            .map(|entry| (fact, entry))
+    })
+    .collect()
+}
+
+/// Whether the image of `target`'s text holds an entry the writer placed under the macro `gate`: always for an entry under no
+/// macro, else only when the defines of that target name the macro.
+fn built_under(gate: Option<&str>, target: Target, defines: &[(Target, String)]) -> bool {
+    gate.is_none_or(|gate| {
+        defines.iter().any(|(defined_for, define)| {
+            *defined_for == target && define.split('=').next() == Some(gate)
+        })
+    })
 }
 
 /// What each target's text of the unit states: its entry, thread box, the entry that folds each companion plane, where it holds
@@ -931,14 +986,9 @@ fn reduce_op(op: &str) -> Result<m::ReduceOp, Refusal> {
     }
 }
 
-/// The element type of a team plane as the header's closed set.
+/// The element type of a team plane as the header's closed set, read from the word the plane states.
 fn plane_dtype(name: &str) -> Result<m::WireDtype, Refusal> {
-    match name {
-        "real" => Ok(m::WireDtype::Real),
-        "int32" => Ok(m::WireDtype::Int32),
-        "band_partial" => Ok(m::WireDtype::BandPartial),
-        other => Err(not_written(format!("a team plane of type {other}"))),
-    }
+    m::WireDtype::of_word(name).ok_or_else(|| not_written(format!("a team plane of type {name}")))
 }
 
 /// The slots a kernel's scratch planes and scatters name: those of the unit that lists the stages, then those of each stage unit.
@@ -1225,6 +1275,11 @@ mod tests {
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
     use raptor_ir::dump::rx_load;
 
+    /// The wire `dtype` states for a slot of `role` and `dtype`.
+    fn dtype_wire(role: Role, dtype: &Dtype) -> m::WireDtype {
+        super::dtype(role, dtype, 4).unwrap()
+    }
+
     /// A slot of the given name.
     fn slot(name: &str) -> m::Slot {
         m::Slot {
@@ -1348,6 +1403,53 @@ mod tests {
     }
 
     #[test]
+    fn every_integer_slot_states_the_wire_of_its_row_in_the_integer_table() {
+        // the rows of the contract's integer table: i32 and int32 are signed 32-bit, uint32 unsigned 32-bit, i64 signed 64-bit
+        let wire = |role, dtype| dtype_wire(role, &dtype);
+        assert_eq!(
+            wire(Role::PlaneIn, Dtype::integer("i32")),
+            m::WireDtype::Int32
+        );
+        assert_eq!(
+            wire(Role::Uniform, Dtype::integer("i32")),
+            m::WireDtype::Int32
+        );
+        assert_eq!(
+            wire(Role::Uniform, Dtype::integer("int32")),
+            m::WireDtype::Int32
+        );
+        assert_eq!(
+            wire(Role::Uniform, Dtype::integer("uint32")),
+            m::WireDtype::Uint32
+        );
+        assert_eq!(
+            wire(Role::PlaneIn, Dtype::integer("i64")),
+            m::WireDtype::Int64
+        );
+        assert_eq!(
+            wire(Role::Uniform, Dtype::integer("i64")),
+            m::WireDtype::Int64
+        );
+        assert_eq!(
+            wire(Role::Lookup, Dtype::integer("int32")),
+            m::WireDtype::Int32
+        );
+        assert_eq!(
+            wire(Role::Lookup, Dtype::integer("uint32")),
+            m::WireDtype::Uint32
+        );
+    }
+
+    #[test]
+    fn the_sample_count_is_the_unsigned_integer_of_the_address_width_and_no_other_width_has_one() {
+        let count = |bytes| super::dtype(Role::Nsamples, &Dtype::integer("uint32"), bytes);
+        assert_eq!(count(4).unwrap(), m::WireDtype::Uint32);
+        assert_eq!(count(8).unwrap(), m::WireDtype::Uint64);
+        let why = count(2).unwrap_err().reason;
+        assert!(why.contains("address width of 2 bytes"), "{why}");
+    }
+
+    #[test]
     fn a_user_slot_named_like_a_compensation_plane_is_not_taken() {
         // the argument list holds a user plane `mu_comp` and the plane the walk made, `mu_low`
         let slots = [slot("mu"), slot("mu_comp"), slot("mu_low")];
@@ -1375,7 +1477,7 @@ mod tests {
         let typed = Walk {
             access: Access::SampleLocal,
             finish: None,
-            slots: vec![aether_writers::contract::types::Slot {
+            slots: vec![aether_contract::types::Slot {
                 role: Role::PlaneIn,
                 name: "x".into(),
                 dtype: Dtype::F64,
@@ -1497,12 +1599,12 @@ mod tests {
 
     /// The matrix products of the recorded kernel `name`, from the recogniser over its dump.
     fn plan_of(name: &str) -> GemmPlan {
-        let kernels = rcore::json::parse(KERNELS).unwrap();
+        let kernels = codec::json::parse(KERNELS).unwrap();
         let case = kernels
             .get("cases")
             .and_then(|c| c.get(name))
             .expect("a recorded kernel");
-        let dump = case.get("dump").and_then(rcore::json::J::str).unwrap();
+        let dump = case.get("dump").and_then(codec::json::J::str).unwrap();
         let c = rx_ctx_new();
         let mut roots = vec![0u32; 4096];
         let mut n = 0;
@@ -1524,7 +1626,7 @@ mod tests {
             .arr()
             .iter()
             .map(|p| match p {
-                rcore::json::J::Num(at) => roots[*at as usize],
+                codec::json::J::Num(at) => roots[*at as usize],
                 _ => panic!("a sink position"),
             })
             .collect();
@@ -1588,5 +1690,55 @@ mod tests {
     #[test]
     fn a_unit_without_a_slot_of_an_operands_name_states_no_product() {
         assert!(gemm_member(&plan_of("contract"), &[slot("w"), slot("y")]).is_none());
+    }
+
+    #[test]
+    fn an_entry_under_a_macro_is_built_only_when_its_own_targets_defines_name_that_macro() {
+        let gate = Some("HAWK_FAST_ENTRIES");
+        let defined = [(Target::Device, "HAWK_FAST_ENTRIES=1".to_string())];
+        assert!(built_under(None, Target::Device, &[]));
+        assert!(built_under(gate, Target::Device, &defined));
+        assert!(!built_under(gate, Target::Device, &[]));
+        assert!(!built_under(gate, Target::Host, &defined));
+        let longer = [(Target::Device, "HAWK_FAST_ENTRIES_X=1".to_string())];
+        assert!(!built_under(gate, Target::Device, &longer));
+        let bare = [(Target::Device, "HAWK_FAST_ENTRIES".to_string())];
+        assert!(built_under(gate, Target::Device, &bare));
+    }
+
+    /// The writer's facts of a device text with both fast entries, the persistent one under `persist_gate`.
+    fn fast_facts(persist_gate: Option<&str>) -> Facts {
+        Facts {
+            persist_function: Some("k_persist".into()),
+            persist_gate: persist_gate.map(str::to_string),
+            range_function: Some("k_range".into()),
+            range_gate: Some("HAWK_FAST_ENTRIES".into()),
+            ..Facts::default()
+        }
+    }
+
+    #[test]
+    fn a_unit_over_an_active_map_names_its_persist_entry_only_with_the_define_and_a_map_free_unit_always(
+    ) {
+        let defined = [(Target::Device, "HAWK_FAST_ENTRIES=1".to_string())];
+        let names = |facts: &Facts, defines: &[(Target, String)]| -> Vec<&'static str> {
+            built_entries(facts, Target::Device, defines)
+                .into_iter()
+                .map(|(fact, _)| fact)
+                .collect()
+        };
+        let over_map = fast_facts(Some("HAWK_FAST_ENTRIES"));
+        assert_eq!(names(&over_map, &[]), [] as [&str; 0]);
+        assert_eq!(
+            names(&over_map, &defined),
+            ["persist_function", "range_function"]
+        );
+        let map_free = fast_facts(None);
+        assert_eq!(names(&map_free, &[]), ["persist_function"]);
+        assert_eq!(
+            names(&map_free, &defined),
+            ["persist_function", "range_function"]
+        );
+        assert_eq!(names(&Facts::default(), &defined), [] as [&str; 0]);
     }
 }

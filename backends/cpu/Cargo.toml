@@ -15,12 +15,13 @@ aerie_lowering = { path = "../../components/lowering" }
 toolkit = { path = "../../components/toolkit" }
 raptor_ir = { path = "../../../raptor/rs/ir" }
 raptor_wings = { path = "../../../raptor/rs/wings" }
+aether_contract = { path = "../../../aether/rs/contract" }
 aether_writers = { path = "../../../aether/rs/writers" }
-rcore = { path = "../../../raptor/rs/core" }
+writer_host = { path = "../../../aether/rs/writer_host" }
+codec = { path = "../../../raptor/rs/codec" }
 
 [build-dependencies]
 toolkit = { path = "../../components/toolkit" }
-rcore = { path = "../../../raptor/rs/core" }
 
 [lints]
 workspace = true

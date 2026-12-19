@@ -9,6 +9,7 @@ needed: the run stops, naming the variable, without them.
 import gc
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -39,9 +40,8 @@ not_run = []
 
 # a typed host unit of the probe expression: well formed, so its refusals are the writers' own
 UNIT = {
-    "v": 1,
+    "v": 2,
     "name": "axpb",
-    "target": "Host",
     "scalar": "Float64",
     "kind": {"guard": "Default", "lanes": False, "sink": "Plain"},
     "form": "Plain",
@@ -106,15 +106,19 @@ def raises(exc, f, what):
     raise AssertionError(f"{what}: expected {exc.__name__}")
 
 
+# a walk declaration states the kernel's index width once; these kernels state none: 32 bits
+WIDTH = "IndexWidth(bits=32)"
+NO_SLOTS = "(" + WIDTH + ",)"
+
 c = o.Ctx()
 y = expr(c)
-w = c.canonical([y], "[]", None, "[]")
+w = c.canonical([y], NO_SLOTS, None, "[]")
 assert c.digest(w) == WANT, c.digest(w)
 done.append("probe digest")
 text = c.dump([y])
 c2 = o.Ctx()
 (r,) = c2.load(text)
-assert c2.digest(c2.canonical([r], "[]", None, "[]")) == WANT
+assert c2.digest(c2.canonical([r], NO_SLOTS, None, "[]")) == WANT
 done.append("dump/load roundtrip into a second Ctx")
 e = raises(
     ValueError,
@@ -130,7 +134,9 @@ raises(TypeError, lambda: o.Node(), "Node()")
 if sys.version_info >= (3, 10):
     raises(TypeError, lambda: setattr(o.Ctx, "new_method", 1), "Ctx.new_method = ...")
     raises(TypeError, lambda: setattr(o.Node, "new_method", 1), "Node.new_method = ...")
-foreign = raises(o.NotWritten, lambda: c2.canonical([y], "[]", None, "[]"), "Node of another Ctx")
+foreign = raises(
+    o.NotWritten, lambda: c2.canonical([y], NO_SLOTS, None, "[]"), "Node of another Ctx"
+)
 assert foreign.code == "foreign_node", foreign.code
 pub = sorted(
     n
@@ -147,7 +153,6 @@ assert pub == [
     "door_at",
     "door_serving",
     "doors_made",
-    "launch_platform",
     "launch_target",
     "library_info",
 ], pub
@@ -174,6 +179,13 @@ done.append("node.ctx: the context of the node, read-only, kept alive by the nod
 tagged = c.make("Leaf", "f64", [3, 2], "t", [], LEAF % "tagged")
 assert tagged.ttype == ((3, 2), "f64", "t"), tagged.ttype
 done.append("node.ttype with a shape and a tag")
+# every dtype of the IR crosses both ways: a plane node made by its name reads back by the
+# same name; the reference is the list of the header's dtype codes (raptor_ir_front.h), which
+# holds the integer table's planes of both widths
+for plane in ("uint32", "uint64"):
+    made = c.make("Leaf", plane, [4], None, [], LEAF % f"plane_{plane}")
+    assert made.ttype == ((4,), plane, None), made.ttype
+done.append("node.ttype of a uint32 and a uint64 plane")
 
 
 def literal_node(text):
@@ -593,8 +605,8 @@ done.append("cells_stored: a scalar sum, one sink per component, a refusal")
 # ---- the kernel's walk: companion, finished-count and branch-mix slots ----
 plain = c.new("Assign", "(('name', 'o'), ('value', #0))", [x])
 finish = c.new("Finish", "(('name', 'done'), ('value', #0))", [c.make_op("gt", [x, x], "")])
-assert not c.walk_binds(c.cells_walk([plain], "()", None), "lookup", "finished_count")
-assert c.walk_binds(c.cells_walk([plain, finish], "()", None), "lookup", "finished_count")
+assert not c.walk_binds(c.cells_walk([plain], NO_SLOTS, None), "lookup", "finished_count")
+assert c.walk_binds(c.cells_walk([plain, finish], NO_SLOTS, None), "lookup", "finished_count")
 # the reduction query: a store does not reduce; a sample sum and a reduction read in the body do;
 # a keyed scatter-add does not, and a keyed update that holds a reduction does
 body_total = c.new("Assign", "(('name', 'o'), ('value', #0))", [total])
@@ -610,12 +622,14 @@ reduction_rows = [
     (keyed, True),
 ]
 for sink, reduces in reduction_rows:
-    walk = c.cells_walk([sink], "()", None)
+    walk = c.cells_walk([sink], NO_SLOTS, None)
     assert c.walk_reduces_over_samples(walk) is reduces, sink.cls
 done.append("walk_reduces_over_samples: store, sample sum, reduction in the body, two keyed forms")
 sum_a = c.new("SampleSum", "(('name', 's'), ('value', #0), ('op', 'sum'))", [x])
 sum_b = c.new("SampleSum", "(('name', 's_comp'), ('value', #0), ('op', 'sum'))", [x])
-e = raises(ValueError, lambda: c.cells_walk([sum_a, sum_b], "()", None), "cells_walk: a collision")
+e = raises(
+    ValueError, lambda: c.cells_walk([sum_a, sum_b], NO_SLOTS, None), "cells_walk: a collision"
+)
 assert str(e) == (
     "sample_sum 's': its compensation plane 's_comp' collides with a plane of the same name"
 ), str(e)
@@ -631,7 +645,7 @@ core = c.new(
     [selector, *cases_],
 )
 auto = c.make("AutoDispatch", "f64", [], None, core.operands, "()")
-walked = c.cells_walk([c.new("Assign", "(('name', 'o'), ('value', #0))", [auto])], "()", None)
+walked = c.cells_walk([c.new("Assign", "(('name', 'o'), ('value', #0))", [auto])], NO_SLOTS, None)
 assert c.walk_strategies(walked) == ("auto",) and c.walk_static_selector(walked, 0) is True
 assert c.walk_slot_type(walked, "lookup", "dispatch0_mix") == ((), "uint32", None)
 assert c.walk_prior(walked) == ()
@@ -659,7 +673,7 @@ def groups_of(*forms):
         c.new("Assign", f"(('name', 'o{i}'), ('value', #0))", [dispatch])
         for i, dispatch in enumerate(forms)
     ]
-    return c.walk_mix_slots(c.cells_walk(sinks, "()", None))
+    return c.walk_mix_slots(c.cells_walk(sinks, NO_SLOTS, None))
 
 
 def form(word):
@@ -672,7 +686,7 @@ def form(word):
 mixes = (("switch", None), ("predicated", None), ("segmented", None), ("auto", "dispatch0_mix"))
 for word, mix in mixes:
     assert groups_of(form(word)) == (("dispatch0", mix),), word
-assert c.walk_mix_slots(c.cells_walk([plain], "()", None)) == ()
+assert c.walk_mix_slots(c.cells_walk([plain], NO_SLOTS, None)) == ()
 done.append("walk_mix_slots: an automatic group names its mix slot, every other form is None")
 
 # the other reads of a walk, with the values the previous walk and wing gave for the same kernels
@@ -685,8 +699,8 @@ raises(
     "walk_selector_reads of a dispatch the walk lacks",
 )
 assert c.walk_access_class(walked) == "sample_local"
-assert c.walk_companions(c.cells_walk([sum_a], "()", None)) == (("s", "s_comp"),)
-assert c.walk_companions(c.cells_walk([plain], "()", None)) == ()
+assert c.walk_companions(c.cells_walk([sum_a], NO_SLOTS, None)) == (("s", "s_comp"),)
+assert c.walk_companions(c.cells_walk([plain], NO_SLOTS, None)) == ()
 # the companions of the compensated keyed accumulates: the correction planes the declaration
 # states, whatever they are called, once per plane
 ACCUM = (
@@ -701,16 +715,22 @@ CORRECTION = (
     "Slot(role='plane_out', name='%s', "
     "ttype=TensorType(shape=(), dtype='f64', tag=None), companion_of='%s')"
 )
-stated = "(" + ", ".join(CORRECTION % pair for pair in (("fix_a", "a"), ("fix_c", "c"))) + ",)"
+stated = (
+    "("
+    + ", ".join(CORRECTION % pair for pair in (("fix_a", "a"), ("fix_c", "c")))
+    + ", "
+    + WIDTH
+    + ")"
+)
 found = c.walk_accum_companions(c.cells_walk(accums, stated, None))
 assert found == (("fix_a", "a"), ("fix_c", "c"))
 e = raises(
     ValueError,
-    lambda: c.cells_walk(accums, "()", None),
+    lambda: c.cells_walk(accums, NO_SLOTS, None),
     "cells_walk: a compensated accumulate without a correction plane",
 )
 assert "companion_of" in str(e), e
-assert c.walk_accum_companions(c.cells_walk([plain], "()", None)) == ()
+assert c.walk_accum_companions(c.cells_walk([plain], NO_SLOTS, None)) == ()
 assert c.group_plane_names("dispatch3") == (
     "dispatch3_offsets",
     "dispatch3_class",
@@ -736,9 +756,11 @@ by_sink = c.new_loop(
     k, [carry_i], [zero_i], [carry_i], 0, 3, 1, [body_sink], None, [], None, 0, None
 )
 for looped in (by_next, by_sink):
-    walk = c.cells_walk([c.new("Assign", "(('name', 'o'), ('value', #0))", [looped])], "()", None)
+    walk = c.cells_walk(
+        [c.new("Assign", "(('name', 'o'), ('value', #0))", [looped])], NO_SLOTS, None
+    )
     assert [n.cls for n in c.walk_order(walk) if n.cls == "SamplePosition"] == ["SamplePosition"]
-unread = c.cells_walk([c.new("Assign", "(('name', 'o'), ('value', #0))", [zero_i])], "()", None)
+unread = c.cells_walk([c.new("Assign", "(('name', 'o'), ('value', #0))", [zero_i])], NO_SLOTS, None)
 assert not any(n.cls == "SamplePosition" for n in c.walk_order(unread))
 done.append("walk_order holds a sample_position read inside a loop body, as the old order did")
 
@@ -865,6 +887,18 @@ with tempfile.TemporaryDirectory() as empty:
     )
     ext = "dylib" if sys.platform == "darwin" else "so"
     assert str(e) == f"open: {empty} holds no libaerie_cpu.{ext}", str(e)
+with tempfile.TemporaryDirectory() as renamed:
+    # the cpu library under another manifest name: the name a backend goes by is one fact
+    with open(os.path.join(renamed, "aerie.json"), "w") as out:
+        out.write(json.dumps({"name": "renamed", "version": "0", "targets": []}))
+    library = os.path.join(renamed, f"libaerie_renamed.{ext}")
+    shutil.copyfile(os.environ["HOST_LIB"], library)
+    e = raises(
+        ValueError,
+        lambda: c.backend_open(renamed),
+        "backend_open: a library that states another name than its manifest",
+    )
+    assert str(e) == f"open: {library} states the name cpu, its manifest renamed", str(e)
 e = raises(
     o.NotWritten,
     lambda: c.backend_open(folder_of("ABI1_LIB")),
@@ -883,7 +917,7 @@ assert len(ident) == 64 and int(ident, 16) >= 0, ident
 done.append("backend_identity")
 e = raises(
     ValueError,
-    lambda: c.backend_render(lib, "not a dump", "", "()", None, "()", [], "{}"),
+    lambda: c.backend_render(lib, "not a dump", "", NO_SLOTS, None, "()", [], "{}"),
     "backend_render: a bad dump",
 )
 assert str(e).startswith("load: "), str(e)
@@ -892,10 +926,10 @@ a3, b3 = mk(c3, "Leaf", [], LEAF % "a"), mk(c3, "Leaf", [], LEAF % "b")
 s3 = mk(c3, "Op", [a3, b3], ADD)
 every = [a3, b3, s3, mk(c3, "Assign", [s3], "(('name', 'y'),)")]
 render_in = lambda cx, nodes, opened, contract: cx.backend_render(  # noqa: E731
-    opened, cx.dump(nodes), "", "[]", None, "[]", [3], contract
+    opened, cx.dump(nodes), "", NO_SLOTS, None, "[]", [3], contract
 )[0]
 render = lambda contract: c3.backend_render(  # noqa: E731
-    lib, c3.dump(every), "", "[]", None, "[]", [3], contract
+    lib, c3.dump(every), "", NO_SLOTS, None, "[]", [3], contract
 )
 e = raises(o.BadRequest, lambda: render("{}"), "backend_render: a bad request")
 assert str(e).startswith("render: not in this build"), str(e)
@@ -907,7 +941,9 @@ e = raises(o.Fault, lambda: render(lost), "backend_render: a fault of the compil
 assert str(e).startswith("render: least squares (panic: "), str(e)
 assert render(json.dumps(UNIT))[0].startswith("// HAWK-emitted host translation unit")
 # a dump whose only root is the sink names the same nodes by position: the same text comes back
-sink_only = c3.backend_render(lib, c3.dump(every[3:]), "", "[]", None, "[]", [3], json.dumps(UNIT))
+sink_only = c3.backend_render(
+    lib, c3.dump(every[3:]), "", NO_SLOTS, None, "[]", [3], json.dumps(UNIT)
+)
 assert sink_only[0] == render(json.dumps(UNIT))[0], "a sink-only dump renders the same unit"
 done.append("backend_render")
 shipped = c.backend_card(lib, "build.json")
@@ -1022,8 +1058,8 @@ done.append("loop_boundary: the invariant product is the boundary, nothing is ow
 matrix = c.make("Leaf", "f64", [2, 3], None, [], LEAF % "gm")
 row = c.make("At", "f64", [3], None, [matrix, ints(1)], "()")
 gather_sink = c.make("Assign", "f64", [3], None, [c.make_op("neg", [row], "")], "(('name', 'gy'),)")
-assert c.walk_gather_mats(c.cells_walk([gather_sink], "()", None)) == ("gm",)
-assert c.walk_gather_mats(c.cells_walk([plain], "()", None)) == ()
+assert c.walk_gather_mats(c.cells_walk([gather_sink], NO_SLOTS, None)) == ("gm",)
+assert c.walk_gather_mats(c.cells_walk([plain], NO_SLOTS, None)) == ()
 done.append("walk_gather_mats: a matrix read only through a gather is named")
 
 
@@ -1046,12 +1082,12 @@ quantity_sum = c.make_op("add", [c.make_op("add", [pos_x, pos_v], ""), acc_w], "
 quantity_sink = c.make(
     "Assign", "f64", [], None, [quantity_sum], "(('name', 'qy'), ('role', 'mutable'))"
 )
-quantity_walk = c.cells_walk([quantity_sink], "()", None)
+quantity_walk = c.cells_walk([quantity_sink], NO_SLOTS, None)
 # Slots are ordered by role (mutable first, then plane_in); inside a role the wires of the reached
 # quantities come first, in the order reached and then declared: qy 0, pos__x 1, pos__v 2, acc__w 3.
 assert c.walk_quantity_wires(quantity_walk) == (("pos", ("pos__x", "pos__v")), ("acc", ("acc__w",)))
 assert c.walk_quantity_slots(quantity_walk) == (("pos", (1, 2)), ("acc", (3,)))
-assert c.walk_quantity_wires(c.cells_walk([plain], "()", None)) == ()
+assert c.walk_quantity_wires(c.cells_walk([plain], NO_SLOTS, None)) == ()
 done.append("walk_quantity_wires, walk_quantity_slots: one row per reached quantity, in walk order")
 
 # ---- the target of a compensated sink: a name and whether it is the sink's own column ----

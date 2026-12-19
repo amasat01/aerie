@@ -7,7 +7,7 @@
 mod merge_input;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
-use aether_writers::contract::types::Target;
+use aerie_lowering::lower::request::Target;
 
 /// The answers of the two libraries to the call, device first.
 fn both(call: &typed::Call) -> (KernelAnswer, KernelAnswer) {
@@ -173,7 +173,7 @@ fn the_texts_of_every_call_of_the_fixture_are_the_ones_the_earlier_records_wrote
         let answer = typed::lowered(&call, &[], false);
         for (unit, held) in answer.units.iter().enumerate() {
             for (text, one) in held.texts.iter().enumerate() {
-                let digest = rcore::sha256::hex(one.text.as_bytes());
+                let digest = codec::sha256::hex(one.text.as_bytes());
                 found.push(format!("{}.{unit}.{text} {digest}", call.name));
             }
         }

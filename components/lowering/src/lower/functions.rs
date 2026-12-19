@@ -1,10 +1,8 @@
 //! The function table of a unit: the functions its walk calls, each after the functions its body calls, as the writers take them.
 use super::request::{DeclaredSlot, PlaneFacts};
-use super::{declared_leaf, fault, typed_walk, walk_of, walk_refusal, DTYPES};
-use aether_writers::contract::types::{
-    FunctionBody, FunctionParam, FunctionUnit, Role, TracedBody,
-};
-use aether_writers::refuse::{bad, nib, Refusal};
+use super::{declared_leaf, dtype_named, fault, typed_walk, walk_of, walk_refusal};
+use aether_contract::refuse::{bad, nib, Refusal};
+use aether_contract::types::{FunctionBody, FunctionParam, FunctionUnit, Role, TracedBody};
 use raptor_ir::canon::Declared;
 use raptor_ir::dump::refs;
 use raptor_ir::record::Ctx;
@@ -192,10 +190,7 @@ fn traced_body(
     let slot = DeclaredSlot {
         role: Role::Mutable,
         name: RESULT_PLANE.to_string(),
-        dtype: *DTYPES
-            .iter()
-            .find(|d| d.name() == dtype)
-            .ok_or_else(|| nib(format!("a function that returns {dtype}")))?,
+        dtype: dtype_named(dtype).ok_or_else(|| nib(format!("a function that returns {dtype}")))?,
         shape: shape.to_vec(),
         tag: None,
         axes: vec![],
@@ -206,6 +201,8 @@ fn traced_body(
         winner_of: None,
         companion_of: None,
     };
+    // a called function runs inside a sample of its caller and binds no plane of sample numbers: its walk states no index width,
+    // and the wing refuses by name a winner or finished-count plane in a walk that states none
     let declared = Declared {
         slots: vec![declared_leaf(&slot)],
         ..Declared::default()

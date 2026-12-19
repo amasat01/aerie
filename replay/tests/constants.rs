@@ -6,8 +6,8 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
+use codec::json::{self, J};
 use raptor_ir::consts::names;
-use rcore::json::{self, J};
 use std::fs;
 
 /// A recorded oracle file, parsed.
@@ -20,20 +20,28 @@ fn oracle(file: &str) -> J {
 /// correction plane of a keyed accumulate is declared, not named by a suffix.
 const REMOVED: [&str; 3] = ["COMPANION_SUFFIX", "KEYED_AUTO", "SCATTER_CONTRACTS"];
 
+/// The members a list of the core gained after the oracle was recorded, by constant, each at the end of its list: the unsigned
+/// 64-bit plane dtype of the integer table.
+const ADDED: [(&str, &str); 1] = [("INT_PLANE_DTYPES", "uint64")];
+
 #[test]
 fn every_constant_the_front_end_imports_equals_the_old_python_value() {
     let all = oracle("constants.json");
     let rows = all.obj();
     assert_eq!(rows.len(), 16);
-    for (name, want) in rows
-        .iter()
-        .filter(|(name, _)| !REMOVED.contains(&name.as_str()))
-    {
+    for (name, want) in rows.iter().filter(|(name, _)| !REMOVED.contains(&&**name)) {
         let want: Vec<String> = match want {
-            J::Str(text) => vec![text.clone()],
+            J::Str(text) => vec![text.to_string()],
             list => list.strs(),
         };
         let got = names(name).unwrap_or_else(|| panic!("the core owns no list {name}"));
+        let mut want = want;
+        want.extend(
+            ADDED
+                .iter()
+                .filter(|(of, _)| *of == &**name)
+                .map(|(_, member)| member.to_string()),
+        );
         assert_eq!(got, want, "{name}");
     }
 }

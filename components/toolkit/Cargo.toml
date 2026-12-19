@@ -7,7 +7,7 @@ description = "The tool side of an AERIE: tool discovery, a content-addressed st
 
 [dependencies]
 # the JSON reader and the sha256 the other crates of the tree already use; nothing is added to the tree
-rcore = { path = "../../../raptor/rs/core" }
+codec = { path = "../../../raptor/rs/codec" }
 # the layout of the root and the rule that marks it: the slots sit under the record crate's `units` and the store is marked by the one rule
 aerie_record = { path = "../record" }
 

@@ -1,6 +1,8 @@
-//! What the door's source list and the served architectures turn into for the device build: which sources are built, in which
-//! group, with which flags, and the code-generation flags of the CUDA compiler. Read by the build script; its tests run in the
-//! crate's test target.
+//! For a backend's build scripts: the runtime's source list (eagle's `eagle/door/sources.txt`) read into its groups and their
+//! flags, and the compiles of its sources. One reader serves every build that compiles the runtime, so the list is the one
+//! statement of which file belongs to which group.
+use crate::refusal::{Done, Kind, Refusal};
+use std::path::{Path, PathBuf};
 
 /// The group of the door a source belongs to, as the list names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,7 +11,7 @@ pub enum Group {
     Core,
     /// The host engine the core and the device group both drive.
     Host,
-    /// The device group: needs the CUDA runtime headers and links its runtime.
+    /// The device group: needs the device toolkit's headers and links its runtime.
     Device,
     /// The answers of a library without a device group.
     Absent,
@@ -17,7 +19,8 @@ pub enum Group {
 
 impl Group {
     /// The group the list's word `name` stands for.
-    fn named(name: &str) -> Option<Self> {
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
         match name {
             "core" => Some(Self::Core),
             "host" => Some(Self::Host),
@@ -48,6 +51,7 @@ pub struct List {
 
 impl List {
     /// The flags of `group`, or `None` when the list has no flags line for it.
+    #[must_use]
     pub fn flags_of(&self, group: Group) -> Option<&[String]> {
         self.flags
             .iter()
@@ -61,7 +65,7 @@ impl List {
 ///
 /// # Errors
 /// Refuses a line of another shape, or one that names a group the list does not know, naming the line.
-pub fn parse(text: &str) -> Result<List, String> {
+pub fn parse(text: &str) -> Done<List> {
     let mut list = List {
         sources: Vec::new(),
         flags: Vec::new(),
@@ -72,7 +76,7 @@ pub fn parse(text: &str) -> Result<List, String> {
         }
         let words: Vec<&str> = line.split_whitespace().collect();
         let refused = || {
-            format!("sources.txt: the line {line:?} is not `<group> <path>` or `flags <group> <flags>` (groups: core, host, device, absent)")
+            Refusal::bad(format!("sources.txt: the line {line:?} is not `<group> <path>` or `flags <group> <flags>` (groups: core, host, device, absent)"))
         };
         match words.as_slice() {
             ["flags", group, flags @ ..] if !flags.is_empty() => {
@@ -90,22 +94,95 @@ pub fn parse(text: &str) -> Result<List, String> {
     Ok(list)
 }
 
-/// The `-gencode` flags for the architectures `archs` (compute capabilities as numbers, oldest first): device code for each, and
-/// the intermediate code of the newest so a later GPU can still load the library.
-pub fn gencode(archs: &[u32]) -> Vec<String> {
-    let each = archs.iter().flat_map(|arch| {
-        [
-            "-gencode".to_string(),
-            format!("arch=compute_{arch},code=sm_{arch}"),
-        ]
-    });
-    let newest = archs.last().into_iter().flat_map(|arch| {
-        [
-            "-gencode".to_string(),
-            format!("arch=compute_{arch},code=compute_{arch}"),
-        ]
-    });
-    each.chain(newest).collect()
+/// One compile of a runtime source: the compiler, its arguments, the source and the object it makes.
+#[derive(Debug, Clone)]
+pub struct Compile {
+    /// The compiler.
+    pub program: String,
+    /// Its arguments before the dependency, source and output arguments.
+    pub args: Vec<String>,
+    /// The source file.
+    pub source: PathBuf,
+    /// The object file it makes; the dependency file sits beside it.
+    pub object: PathBuf,
+}
+
+/// The sources of `list` in the groups `groups`, in list order: each with its group.
+#[must_use]
+pub fn sources_of<'a>(list: &'a List, groups: &[Group]) -> Vec<&'a Source> {
+    list.sources
+        .iter()
+        .filter(|source| groups.contains(&source.group))
+        .collect()
+}
+
+/// Runs one compile with a dependency file and returns the files the compiler read.
+fn run(compile: &Compile) -> Done<Vec<String>> {
+    let depfile = compile.object.with_extension("d");
+    let done = std::process::Command::new(&compile.program)
+        .args(&compile.args)
+        .args(["-MMD", "-MF"])
+        .arg(&depfile)
+        .arg("-c")
+        .arg(&compile.source)
+        .arg("-o")
+        .arg(&compile.object)
+        .output()
+        .map_err(|e| {
+            Refusal::new(
+                Kind::ToolAbsent,
+                format!("{} did not run: {e}", compile.program),
+            )
+        })?;
+    if !done.status.success() {
+        return Err(Refusal::new(
+            Kind::ToolFailed,
+            format!(
+                "{} did not compile with {}:\n{}",
+                compile.source.display(),
+                compile.program,
+                String::from_utf8_lossy(&done.stderr)
+            ),
+        ));
+    }
+    let text =
+        std::fs::read_to_string(&depfile).map_err(|e| Refusal::io("cannot read", &depfile, &e))?;
+    Ok(crate::depfile::paths(&text))
+}
+
+/// Runs `compiles`, `parallel` at a time, and prints for a build script one `cargo::rerun-if-changed` line for every file each
+/// compile read, wherever its include roots found it.
+///
+/// # Errors
+/// The first compile that does not run or fails, with the compiler's own output.
+pub fn compile_all(compiles: &[Compile], parallel: usize) -> Done<()> {
+    for batch in compiles.chunks(parallel.max(1)) {
+        let read: Vec<Done<Vec<String>>> = std::thread::scope(|scope| {
+            let running: Vec<_> = batch
+                .iter()
+                .map(|compile| scope.spawn(move || run(compile)))
+                .collect();
+            running
+                .into_iter()
+                .map(|job| {
+                    job.join()
+                        .unwrap_or_else(|_| Err(Refusal::bad("a compile thread panicked")))
+                })
+                .collect()
+        });
+        for files in read {
+            for file in files? {
+                println!("cargo::rerun-if-changed={file}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The object a source of the door compiles to under `out`: its path with `/` as `_`, extension `o`.
+#[must_use]
+pub fn object_of(out: &Path, source: &Source) -> PathBuf {
+    out.join(source.path.replace('/', "_")).with_extension("o")
 }
 
 #[cfg(test)]
@@ -135,6 +212,16 @@ mod tests {
     }
 
     #[test]
+    fn the_sources_of_stated_groups_keep_list_order() {
+        let list = parse(LIST).unwrap();
+        let found: Vec<&str> = sources_of(&list, &[Group::Absent, Group::Core])
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect();
+        assert_eq!(found, ["Context.cpp", "device/Absent.cpp"]);
+    }
+
+    #[test]
     fn a_flags_line_gives_its_group_the_flags_in_order() {
         let list = parse(LIST).unwrap();
         assert_eq!(list.flags_of(Group::Core).unwrap(), ["-O2", "-Werror"]);
@@ -150,21 +237,10 @@ mod tests {
             "core a.cpp b.cpp",
             "flags core",
             "flags opencl -O2",
-            "cuda device/Fft.cpp",
+            "vendor device/Fft.cpp",
         ] {
-            let why = parse(bad).unwrap_err();
+            let why = parse(bad).unwrap_err().message;
             assert!(why.contains(bad), "{why}");
         }
-    }
-
-    /// Oracle: the flags the door owner's own device build line spells for the archs 61 and 90.
-    #[test]
-    fn gencode_builds_each_arch_and_the_intermediate_code_of_the_newest() {
-        assert_eq!(
-            gencode(&[61, 90]).join(" "),
-            "-gencode arch=compute_61,code=sm_61 -gencode arch=compute_90,code=sm_90 \
-             -gencode arch=compute_90,code=compute_90"
-        );
-        assert_eq!(gencode(&[]), [] as [std::string::String; 0]);
     }
 }

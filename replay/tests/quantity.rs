@@ -8,9 +8,9 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
+use codec::json::{self, J};
 use raptor_ir::quantity::quantity_check;
 use raptor_ir::record::Fault;
-use rcore::json::{self, J};
 use std::fs;
 
 #[test]

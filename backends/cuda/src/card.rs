@@ -8,14 +8,15 @@ use aerie_lowering::lower::card::{
     BOX_LANES_MAX,
 };
 use aerie_lowering::lower::image::ImageCommand;
+use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{KernelRequest, Keys};
 use aerie_lowering::lower::unit_meta::{DispatchCosts, StepsPair, StepsTable};
-use aether_writers::contract::types::{
-    Build, FoldForm, FoldLimits, FormSettings, LaneSettings, Scalar, Target, WideCard,
-    DEFAULT_CELLS_ROW, DEFAULT_WARPS,
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, fault, Refusal};
+use aether_contract::types::{
+    Build, FoldForm, FoldLimits, FormSettings, LaneSettings, Scalar, WideCard, DEFAULT_CELLS_ROW,
+    DEFAULT_WARPS,
 };
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, fault, Refusal};
 use raptor_wings::team::WarpEntry;
 
 impl DeviceCard {

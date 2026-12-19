@@ -10,7 +10,7 @@ use aerie_cuda_lib::card::{device_build_of, DeviceCard};
 use aerie_cuda_lib::device_facts::device_fusion;
 use aerie_lowering::facts::CardSet;
 use aerie_replay::{answer_host, answer_named};
-use aether_writers::contract::types::Caches;
+use aether_contract::types::Caches;
 use std::path::{Path, PathBuf};
 
 /// The data files that ship with the library.
@@ -393,7 +393,7 @@ fn a_device_answer_states_the_compile_command_as_data() {
     let want = concat!(
         r#""device_build":{"compiler":"nvcc 12.9","ptx_isa":88,"image_format":"cubin","compile_with":"offline","compile":["#,
         r#""{compiler}","-ccbin","{host_compiler}","-cubin","-std=c++20","-arch=sm_80","-O3","-Xptxas","-O3","-Xptxas","-v","#,
-        r#""-I","{include:aether}","-I","{include:eagle}","{defines}","-I{include:facts}","#,
+        r#""-I","{include:aether}","-I","{include:eagle}","-I","{include:raptor}","{defines}","-I{include:facts}","#,
         r#""-MD","-MF","{depfile}","{source}","-o","{output}"],"figures":"ptxas_info","flags":{"#,
         r#""ptx":["-ptx","-std=c++20","-arch=sm_80","-O3","-Xptxas","-O3","-Wno-deprecated-gpu-targets"],"#,
         r#""cubin":["-cubin","-std=c++20","-arch=sm_80","-O3","-Xptxas","-O3","-Wno-deprecated-gpu-targets"],"#,

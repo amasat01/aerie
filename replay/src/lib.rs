@@ -7,8 +7,8 @@
 )]
 
 use aerie_lowering::aerie_h::{ObReply, ObTable};
+use aerie_lowering::lower::request::Target;
 use aerie_lowering::Backend;
-use aether_writers::contract::types::Target;
 use std::ffi::CStr;
 
 /// The data documents of the cpu library.

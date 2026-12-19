@@ -5,11 +5,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod merge_input;
 mod typed;
+use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{DerivativeTag, KernelAnswer, RelationKind, Steps};
 use aerie_lowering::lower::unit_meta::DerivedRole;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
-use rcore::json::{parse, J};
+use aether_contract::json::{Contract, Json};
+use codec::json::{parse, J};
 
 fn description_of(unit: &aerie_lowering::lower::request::UnitAnswer) -> J {
     parse(unit.description.as_ref().expect("a description")).expect("it is JSON")
@@ -20,7 +20,7 @@ fn names(list: &J) -> Vec<&str> {
 }
 
 fn keys(object: &J) -> Vec<&str> {
-    object.obj().iter().map(|(k, _)| k.as_str()).collect()
+    object.obj().iter().map(|(k, _)| &**k).collect()
 }
 
 #[test]

@@ -8,9 +8,9 @@ use aerie_lowering::door::table as door_table;
 use aerie_lowering::facts::{CardSet, Failed};
 use aerie_lowering::lower::card::TargetCards;
 use aerie_lowering::lower::request::KernelRequest;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::Json;
-use aether_writers::refuse::Refusal;
+use aerie_lowering::lower::request::Target;
+use aether_contract::json::Json;
+use aether_contract::refuse::Refusal;
 use std::ffi::CStr;
 use std::sync::OnceLock;
 use toolkit::{Env, Toolkit};
@@ -38,11 +38,12 @@ mod trees {
 /// The library's own tool table: how its tools are found, probed and limited.
 const TOOL_TABLE: &str = include_str!("../facts/tools.json");
 
-/// `toolkit` with what only this backend states: the host probe of the machine answer, the processor identity a witness key
-/// carries and the grammar that tells the compiler family from its predefined macros.
+/// `toolkit` with what only this backend states: the library identity every slot key begins with, the host probe of the machine
+/// answer, the processor identity a witness key carries and the grammar that tells the compiler family from its predefined macros.
 #[must_use]
 pub fn register(toolkit: Toolkit) -> Toolkit {
     toolkit
+        .with_library(IDENTITY)
         .with_identity(identity::machine_identity)
         .with_probe(host::SECTION, host::probe)
         .with_grammar("gcc_family", compiler_family::gcc_family_grammar)
@@ -159,7 +160,7 @@ impl Backend for Cpu {
             .map_err(Clone::clone)
     }
     fn render(&self) -> Renderer {
-        aether_writers::host_render
+        aether_writers::unit::arm::render_with::<writer_host::Host>
     }
 }
 
@@ -221,7 +222,7 @@ mod tests {
         fn counted(_: &ProbeInput<'_>) -> Result<ProbeAnswer, toolkit::Refusal> {
             RUNS.fetch_add(1, Ordering::Relaxed);
             Ok(ProbeAnswer {
-                facts: rcore::json::J::Obj(vec![]),
+                facts: codec::json::J::Obj(vec![].into()),
                 blocked: None,
             })
         }

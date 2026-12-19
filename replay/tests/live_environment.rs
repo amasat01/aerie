@@ -7,7 +7,7 @@
 )]
 
 use aerie_lowering::tool;
-use aether_writers::contract::{Contract, Json};
+use aether_contract::json::{Contract, Json};
 
 /// Puts the shipped documents of the libraries in the folder `facts` beside the running program, where the tool side reads them.
 fn shipped_beside_the_program() {

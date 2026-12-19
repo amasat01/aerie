@@ -1,16 +1,13 @@
-//! Builds the device runtime into the cuda AERIE, when the library was built with it (the rule is in `../build.rs`): every
-//! source `sources.txt` of eagle's C door lists in the groups core, host and device is compiled and the objects are linked into the
+//! Builds the device runtime into the cuda library, when the library was built with it (the rule is in `../build.rs`): the
+//! sources of the runtime groups the library's `inputs.txt` states (core, host and device) are compiled and linked into the
 //! loadable library, which then exports the door's `eg_` functions beside `aerie_v1`. Without a toolkit this script builds
-//! nothing and the library exports `aerie_v1` alone.
-//!
-//! With a toolkit the inputs are, each refused by name when absent: `AERIE_EAGLE_SRC` (the eagle source root, which holds
-//! `eagle/door/` and `plugin/`), `AERIE_AETHER_SRC` (the aether source root), `CXX` (a C++23 compiler, also the host compiler of
-//! `nvcc`) and the raptor sibling (`RAPTOR`, default the sibling folder), which holds the cpu and cuda wings' facts headers and the
-//! door's host-and-device row header. The toolkit root comes from the library's build script (`DEP_AERIE_CUDA_DEVICE_ROOT`).
+//! nothing and the library exports `aerie_v1` alone. Every path the build reads is a stated input, under the folder that holds
+//! the checkouts side by side; the toolkit root comes from the library's build script (`DEP_AERIE_CUDA_DEVICE_ROOT`).
 //!
 //! The list's own `flags <group>` lines are the law of the flags of the C++ sources (the device group is the one built without
-//! `EAGLE_CPU_ONLY` and sees the toolkit's headers); the `.cu` source goes to `nvcc` with device code for every served architecture; the CUDA runtime is
-//! linked statically so the library asks the process for the driver alone; cuBLAS and cuFFT are loaded by the door at use.
+//! `EAGLE_CPU_ONLY` and sees the toolkit's headers); the `.cu` source goes to `nvcc` with device code for every served
+//! architecture; the CUDA runtime is linked statically so the library asks the process for the driver alone; the vendor
+//! libraries are loaded by the runtime at use.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -18,22 +15,36 @@
 )]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use toolkit::door_sources::{self, Compile, Group, List};
 
-mod object_list;
-use object_list::{gencode, parse, Group, List, Source};
+mod gencode;
+use gencode::gencode;
+use toolkit::inputs::{self, Input, Stated};
 
-/// The GPU architectures the device code is built for: device code for each and the intermediate code of the newest, so a later GPU
-/// can still load it. The facts cards state hardware rows by nearest capability, not a served list, so the list is stated here: the
-/// door owner's default.
+/// The GPU architectures the device code is built for: device code for each and the intermediate code of the newest, so a later
+/// GPU can still load it. The facts cards state hardware rows by nearest capability, not a served list, so the list is stated
+/// here: the runtime owner's default.
 const SERVED_ARCHS: [u32; 4] = [61, 70, 80, 90];
-/// The one source that reads the door's row tables.
+/// The one source that reads the row tables.
 const ROWS_SOURCE: &str = "Context.cpp";
+/// The host facts header every C++ source is compiled with, from the folder that holds the checkouts (a file of the stated crate
+/// `raptor/rs/wings`).
+const HOST_FACTS: &str = "raptor/rs/wings/cards/cpu/raptor_facts.h";
+/// The device facts header the `.cu` source is compiled with.
+const DEVICE_FACTS: &str = "raptor/rs/wings/cards/cuda/raptor_facts.h";
+/// The row tables of a runtime with a device group.
+const ROWS: &str = "raptor/rs/wings/cards/door/host_device/eagle_door_rows.h";
 
-/// The value of the environment variable `name`, or a refusal naming the variable and what it must hold.
-fn input(name: &str, holds: &str) -> String {
-    println!("cargo::rerun-if-env-changed={name}");
-    std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: it names {holds}"))
+/// What the build reads, each path checked to exist when this is made.
+struct Build {
+    /// The CUDA toolkit root.
+    toolkit: PathBuf,
+    /// The C++ compiler, also the host compiler of `nvcc`.
+    cxx: String,
+    /// The folder that holds the checkouts.
+    root: PathBuf,
+    /// The library's stated inputs.
+    stated: Stated,
 }
 
 /// The path `path`, or a refusal naming the missing entry.
@@ -42,317 +53,191 @@ fn existing(path: PathBuf, what: &str) -> PathBuf {
     path
 }
 
-/// The files a compiler's dependency file (make syntax, one rule) names after the colon: the source and every header it read.
-fn dependencies(depfile: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(depfile).unwrap_or_else(|why| {
-        panic!(
-            "the dependency file {} is unreadable: {why}",
-            depfile.display()
-        )
-    });
-    let rule = text.replace("\\\n", " ");
-    let (_, files) = rule
-        .split_once(": ")
-        .expect("a dependency file holds one rule");
-    let mut names = Vec::new();
-    let mut name = String::new();
-    let mut characters = files.chars().peekable();
-    while let Some(character) = characters.next() {
-        match character {
-            // a backslash before a space belongs to the name
-            '\\' if characters.peek() == Some(&' ') => {
-                name.push(characters.next().unwrap_or(' '));
-            }
-            c if c.is_whitespace() => {
-                names.extend((!name.is_empty()).then(|| std::mem::take(&mut name)));
-            }
-            c => name.push(c),
-        }
-    }
-    names.extend((!name.is_empty()).then_some(name));
-    names
-}
-
-/// Runs `program` with `args` to make `object` from `source` and refuses with the program's own output when it fails. Cargo is told
-/// to rebuild when the source or any header the compiler read for it changes, wherever the include roots put that header.
-fn compile(program: &str, args: &[String], source: &Path, object: &Path) {
-    let depfile = object.with_extension("d");
-    let done = Command::new(program)
-        .args(args)
-        .args(["-MMD", "-MF"])
-        .arg(&depfile)
-        .arg("-c")
-        .arg(source)
-        .arg("-o")
-        .arg(object)
-        .output()
-        .unwrap_or_else(|why| panic!("{program} did not run: {why}"));
-    assert!(
-        done.status.success(),
-        "{} did not compile with {program}:\n{}",
-        source.display(),
-        String::from_utf8_lossy(&done.stderr)
-    );
-    for file in dependencies(&depfile) {
-        println!("cargo::rerun-if-changed={file}");
-    }
-}
-
-/// The runtime library the compiler `cxx` links against: the file it names for `library`.
-fn compiler_runtime(cxx: &str, library: &str) -> PathBuf {
-    let asked = Command::new(cxx)
-        .arg(format!("-print-file-name={library}"))
-        .output()
-        .unwrap_or_else(|why| panic!("CXX {cxx} did not run: {why}"));
-    let found = PathBuf::from(String::from_utf8_lossy(&asked.stdout).trim());
-    assert!(
-        found.is_absolute() && found.exists(),
-        "CXX {cxx} names no {library}"
-    );
-    found
-}
-
-/// What the build reads: the toolchain, the checkouts and the cards. Each path is checked to exist when this is made.
-struct Inputs {
-    /// The CUDA toolkit root.
-    toolkit: PathBuf,
-    /// The eagle source root.
-    eagle: PathBuf,
-    /// The aether source root.
-    aether: PathBuf,
-    /// The C++ compiler, also the host compiler of `nvcc`.
-    cxx: String,
-    /// The door's folder, `eagle/door`.
-    door: PathBuf,
-    /// The cpu wing's facts header, forced into every C++ source.
-    cpu_facts: PathBuf,
-    /// The cuda wing's facts header, forced into the `.cu` source.
-    cuda_facts: PathBuf,
-    /// The door's row tables for a host-and-device door.
-    rows: PathBuf,
-}
-
-impl Inputs {
-    /// Reads the environment and checks the files, each refused by name.
-    fn read(toolkit: PathBuf) -> Self {
-        let eagle = PathBuf::from(input("AERIE_EAGLE_SRC", "the eagle source root"));
-        let aether = PathBuf::from(input("AERIE_AETHER_SRC", "the aether source root"));
-        let cxx = input("CXX", "a C++23 compiler");
-        let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-        let raptor =
-            std::env::var("RAPTOR").map_or_else(|_| here.join("../../../../raptor"), PathBuf::from);
-        println!("cargo::rerun-if-env-changed=RAPTOR");
-        assert!(
-            std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux"),
-            "the device runtime is built for Linux only"
-        );
-        let cards = raptor.join("rs/wings/cards");
-        let inputs = Inputs {
-            door: existing(eagle.join("eagle/door"), "AERIE_EAGLE_SRC/eagle/door"),
-            cpu_facts: existing(
-                cards.join("cpu/raptor_facts.h"),
-                "the cpu wing's raptor_facts.h",
-            ),
-            cuda_facts: existing(
-                cards.join("cuda/raptor_facts.h"),
-                "the cuda wing's raptor_facts.h",
-            ),
-            rows: existing(
-                cards.join("door/host_device/eagle_door_rows.h"),
-                "the host and device door rows",
-            ),
-            toolkit,
-            eagle,
-            aether,
-            cxx,
-        };
-        for watched in [
-            &inputs.door,
-            &inputs.cpu_facts,
-            &inputs.cuda_facts,
-            &inputs.rows,
-        ] {
-            println!("cargo::rerun-if-changed={}", watched.display());
-        }
-        inputs
-    }
-
-    /// The include roots every source reads.
-    fn roots(&self) -> [String; 2] {
-        [
-            format!("-I{}", self.eagle.display()),
-            format!("-I{}", self.aether.display()),
-        ]
-    }
-}
-
 /// The flags `-include <file>`.
 fn force_include(file: &Path) -> [String; 2] {
     ["-include".to_string(), file.display().to_string()]
 }
 
-/// The compile of one source of the door: the program and its arguments.
-struct Job<'a> {
-    /// The source and its group.
-    source: &'a Source,
-    /// The compiler that builds it.
-    program: String,
-    /// Its flags.
-    args: Vec<String>,
-}
-
-/// The flags the list gives `group`, or a refusal naming the group.
-fn group_flags(list: &List, group: Group) -> Vec<String> {
-    list.flags_of(group)
-        .unwrap_or_else(|| panic!("sources.txt has no `flags` line for the group {group:?}"))
-        .to_vec()
-}
-
-/// The jobs for the sources of the groups core, host and device, each with the flags of its kind: the `.cu` source goes to
-/// `nvcc`, the device group sees the CUDA headers, the one source that reads the row tables gets them, and every other source is
-/// host code with the flags of its group.
-fn jobs<'a>(inputs: &Inputs, list: &'a List) -> Vec<Job<'a>> {
-    let flags_of = |group| -> Vec<String> {
-        group_flags(list, group)
-            .into_iter()
-            .chain(force_include(&inputs.cpu_facts))
-            .chain(inputs.roots())
-            .collect()
-    };
-    let core = flags_of(Group::Core);
-    let host = flags_of(Group::Host);
-    let device: Vec<String> = flags_of(Group::Device)
-        .into_iter()
-        .chain([
-            "-isystem".to_string(),
-            inputs.toolkit.join("include").display().to_string(),
-        ])
-        .collect();
-    let with_rows: Vec<String> = core
-        .iter()
-        .cloned()
-        .chain(force_include(&inputs.rows))
-        .collect();
-    let device_code: Vec<String> = ["-std=c++20", "-O2"]
-        .map(ToString::to_string)
-        .into_iter()
-        .chain(gencode(&SERVED_ARCHS))
-        .chain(
-            [
-                "-Wno-deprecated-gpu-targets",
-                "-Werror",
-                "all-warnings",
-                "-ccbin",
-                &inputs.cxx,
-                "-Xcompiler",
-                "-fPIC,-fvisibility=hidden,-Wall,-Wextra",
-                "-DAETHER_HAS_CUDA",
-                "-diag-suppress=20050",
-            ]
-            .map(ToString::to_string),
-        )
-        .chain(force_include(&inputs.cuda_facts))
-        .chain(inputs.roots())
-        .collect();
-    let nvcc = existing(inputs.toolkit.join("bin/nvcc"), "the toolkit's nvcc");
-    list.sources
-        .iter()
-        .filter_map(|source| {
-            let is_cuda = Path::new(&source.path)
-                .extension()
-                .is_some_and(|ext| ext == "cu");
-            let (program, args) = match source.group {
-                _ if is_cuda => (nvcc.display().to_string(), &device_code),
-                _ if source.path == ROWS_SOURCE => (inputs.cxx.clone(), &with_rows),
-                Group::Core => (inputs.cxx.clone(), &core),
-                Group::Host => (inputs.cxx.clone(), &host),
-                Group::Device => (inputs.cxx.clone(), &device),
-                // the library has a device group: the answers of one without are not built
-                Group::Absent => return None,
-            };
-            Some(Job {
-                source,
-                program,
-                args: args.clone(),
+impl Build {
+    /// The include flag of every stated header root the runtime's sources include by their checkout's name, and the root of
+    /// raptor's integer header (`raptor_integers.h`), which both include.
+    fn roots(&self) -> Vec<String> {
+        self.stated
+            .lines
+            .iter()
+            .filter_map(|input| match input {
+                Input::Tree { name, path }
+                    if ["aether", "eagle", "raptor"].contains(&name.as_str()) =>
+                {
+                    Some(format!("-I{}", self.root.join(path).display()))
+                }
+                _ => None,
             })
-        })
-        .collect()
-}
+            .collect()
+    }
 
-/// Runs the jobs, as many at a time as cargo allows, and returns the objects in job order.
-fn build_objects(jobs: &[Job], door: &Path) -> Vec<PathBuf> {
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let parallel = std::env::var("NUM_JOBS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(2)
-        .max(1);
-    let mut objects = Vec::new();
-    for batch in jobs.chunks(parallel) {
-        std::thread::scope(|scope| {
-            let running: Vec<_> = batch
-                .iter()
-                .map(|job| {
-                    let object = out
-                        .join(job.source.path.replace('/', "_"))
-                        .with_extension("o");
-                    let source = door.join(&job.source.path);
-                    scope.spawn(move || {
-                        compile(&job.program, &job.args, &source, &object);
-                        object
-                    })
+    /// The runtime groups the statement names.
+    fn groups(&self) -> Vec<Group> {
+        self.stated
+            .lines
+            .iter()
+            .filter_map(|input| match input {
+                Input::Runtime(group) => Group::named(group),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The compiles of the stated groups' sources, each with the flags of its kind: the `.cu` source goes to `nvcc`, the device
+    /// group sees the CUDA headers, the one source that reads the row tables gets them, and every other source is host code
+    /// with the flags of its group.
+    fn compiles(&self, list: &List, door: &Path, out: &Path) -> Vec<Compile> {
+        let host_facts = existing(self.root.join(HOST_FACTS), "the host facts header");
+        let flags_of = |group: Group| -> Vec<String> {
+            list.flags_of(group)
+                .unwrap_or_else(|| {
+                    panic!("sources.txt has no `flags` line for the group {group:?}")
                 })
-                .collect();
-            objects.extend(running.into_iter().map(|job| job.join().unwrap()));
-        });
+                .iter()
+                .cloned()
+                .chain(force_include(&host_facts))
+                .chain(self.roots())
+                .collect()
+        };
+        let rows = existing(self.root.join(ROWS), "the host and device row tables");
+        let device_code: Vec<String> = ["-std=c++20", "-O2"]
+            .map(ToString::to_string)
+            .into_iter()
+            .chain(gencode(&SERVED_ARCHS))
+            .chain(
+                [
+                    "-Wno-deprecated-gpu-targets",
+                    "-Werror",
+                    "all-warnings",
+                    "-ccbin",
+                    &self.cxx,
+                    "-Xcompiler",
+                    "-fPIC,-fvisibility=hidden,-Wall,-Wextra",
+                    "-DAETHER_HAS_CUDA",
+                    "-diag-suppress=20050",
+                ]
+                .map(ToString::to_string),
+            )
+            .chain(force_include(&existing(
+                self.root.join(DEVICE_FACTS),
+                "the device facts header",
+            )))
+            .chain(self.roots())
+            .collect();
+        let nvcc = existing(self.toolkit.join("bin/nvcc"), "the toolkit's nvcc");
+        door_sources::sources_of(list, &self.groups())
+            .into_iter()
+            .map(|source| {
+                let is_cuda = Path::new(&source.path)
+                    .extension()
+                    .is_some_and(|ext| ext == "cu");
+                let (program, args) = if is_cuda {
+                    (nvcc.display().to_string(), device_code.clone())
+                } else {
+                    let mut args = flags_of(source.group);
+                    if source.group == Group::Device {
+                        args.extend([
+                            "-isystem".to_string(),
+                            self.toolkit.join("include").display().to_string(),
+                        ]);
+                    }
+                    if source.path == ROWS_SOURCE {
+                        args.extend(force_include(&rows));
+                    }
+                    (self.cxx.clone(), args)
+                };
+                Compile {
+                    program,
+                    args,
+                    source: door.join(&source.path),
+                    object: door_sources::object_of(out, source),
+                }
+            })
+            .collect()
     }
-    objects
-}
 
-/// Hands the linker the objects, the static CUDA runtime and the C++ runtime of the compiler that made the objects.
-fn link(inputs: &Inputs, objects: &[PathBuf]) {
-    let cudart = existing(
-        inputs.toolkit.join("lib64/libcudart_static.a"),
-        "the toolkit's static CUDA runtime",
-    );
-    for object in objects {
-        println!("cargo::rustc-link-arg-cdylib={}", object.display());
+    /// Hands the linker the objects, the static CUDA runtime and the C++ runtime of the compiler that made the objects.
+    fn link(&self, compiles: &[Compile]) {
+        let cudart = existing(
+            self.toolkit.join("lib64/libcudart_static.a"),
+            "the toolkit's static CUDA runtime",
+        );
+        for compile in compiles {
+            println!("cargo::rustc-link-arg-cdylib={}", compile.object.display());
+        }
+        // The CUDA runtime is linked statically (the linker script of the build keeps its symbols out of the exports), so the
+        // library needs the driver alone at run time.
+        for flag in [
+            format!("-L{}", cudart.parent().unwrap().display()),
+            "-lcudart_static".to_string(),
+            "-ldl".to_string(),
+            "-lrt".to_string(),
+            "-pthread".to_string(),
+        ] {
+            println!("cargo::rustc-link-arg-cdylib={flag}");
+        }
+        // The objects need the C++ runtime of the compiler that made them, which may be newer than the system's: the file CXX
+        // names can be a linker script that adds an archive beside it, so its folder is searched too.
+        let cxx_runtime = toolkit::link::compiler_runtime(&self.cxx, "libstdc++.so")
+            .unwrap_or_else(|why| panic!("{why}"));
+        let beside = cxx_runtime.parent().expect("an absolute file has a folder");
+        println!("cargo::rustc-link-arg-cdylib=-L{}", beside.display());
+        println!("cargo::rustc-link-arg-cdylib={}", cxx_runtime.display());
+        // The compiler may call helpers of its own support archive (on aarch64, the atomics of a C++ object are such calls), and
+        // the Rust link names only the shared half of that runtime: the archive of the compiler that made the objects is linked.
+        let support = toolkit::link::compiler_runtime(&self.cxx, "libgcc.a")
+            .unwrap_or_else(|why| panic!("{why}"));
+        println!("cargo::rustc-link-arg-cdylib={}", support.display());
+        // These archives follow the C library on the Rust link line, and an archive is searched once, where it stands: a call of
+        // theirs into the part of the C library that is linked statically into every object (`atexit` on aarch64) would stay
+        // unresolved until the library is opened. The C library is named again after them.
+        println!("cargo::rustc-link-arg-cdylib=-lc");
     }
-    // The CUDA runtime is linked statically (the linker script of the build keeps its symbols out of the exports), so the library
-    // needs the driver alone at run time.
-    for flag in [
-        format!("-L{}", cudart.parent().unwrap().display()),
-        "-lcudart_static".to_string(),
-        "-ldl".to_string(),
-        "-lrt".to_string(),
-        "-pthread".to_string(),
-    ] {
-        println!("cargo::rustc-link-arg-cdylib={flag}");
-    }
-    // The objects need the C++ runtime of the compiler that made them, which may be newer than the system's: the file CXX names can
-    // be a linker script that adds an archive beside it, so its folder is searched too.
-    let cxx_runtime = compiler_runtime(&inputs.cxx, "libstdc++.so");
-    let beside = cxx_runtime.parent().expect("an absolute file has a folder");
-    println!("cargo::rustc-link-arg-cdylib=-L{}", beside.display());
-    println!("cargo::rustc-link-arg-cdylib={}", cxx_runtime.display());
-    // The compiler may call helpers of its own support archive (on aarch64, the atomics of a C++ object are such calls), and
-    // the Rust link names only the shared half of that runtime: the archive of the compiler that made the objects is linked too.
-    let support = compiler_runtime(&inputs.cxx, "libgcc.a");
-    println!("cargo::rustc-link-arg-cdylib={}", support.display());
-    // These archives follow the C library on the Rust link line, and an archive is searched once, where it stands: a call of
-    // theirs into the part of the C library that is linked statically into every object (`atexit` on aarch64) would stay
-    // unresolved until the library is opened. The C library is named again after them.
-    println!("cargo::rustc-link-arg-cdylib=-lc");
 }
 
 fn main() {
-    let Ok(root) = std::env::var("DEP_AERIE_CUDA_DEVICE_ROOT") else {
+    let Ok(toolkit_root) = std::env::var("DEP_AERIE_CUDA_DEVICE_ROOT") else {
         return;
     };
-    let inputs = Inputs::read(PathBuf::from(root));
-    let list =
-        std::fs::read_to_string(inputs.door.join("sources.txt")).expect("the door's sources.txt");
-    let list = parse(&list).unwrap_or_else(|why| panic!("{why}"));
-    let objects = build_objects(&jobs(&inputs, &list), &inputs.door);
-    link(&inputs, &objects);
+    assert!(
+        std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux"),
+        "the device runtime is built for Linux only"
+    );
+    let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    // the folder that holds the checkouts: four folders up from backends/<id>/door, counted on the path as cargo gave it
+    let root = here
+        .ancestors()
+        .nth(4)
+        .expect("the door package sits four folders below the checkouts")
+        .to_path_buf();
+    let list_file = here.parent().unwrap().join("inputs.txt");
+    let build = Build {
+        stated: inputs::read_stated(&list_file, &root).unwrap_or_else(|why| panic!("{why}")),
+        cxx: std::env::var("CXX")
+            .expect("CXX names the C++23 compiler, also the host compiler of nvcc"),
+        toolkit: PathBuf::from(toolkit_root),
+        root,
+    };
+    let list_path = build.root.join(inputs::RUNTIME_LIST);
+    for watched in [&list_file, &list_path] {
+        println!("cargo::rerun-if-changed={}", watched.display());
+    }
+    println!("cargo::rerun-if-env-changed=CXX");
+    let list = door_sources::parse(
+        &std::fs::read_to_string(&list_path).expect("the runtime's sources.txt"),
+    )
+    .unwrap_or_else(|why| panic!("{why}"));
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let compiles = build.compiles(&list, list_path.parent().unwrap(), &out);
+    let parallel = std::env::var("NUM_JOBS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(2);
+    door_sources::compile_all(&compiles, parallel).unwrap_or_else(|why| panic!("{why}"));
+    build.link(&compiles);
 }

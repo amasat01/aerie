@@ -3,11 +3,11 @@
 //! planes carry, and the refusal by name of a request whose plane facts are malformed.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod typed;
+use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{Body, KernelRequest, PlaneGroup};
 use aerie_lowering::lower::unit_meta::SlotRole;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::Json;
-use rcore::json::{parse, J};
+use aether_contract::json::Json;
+use codec::json::{parse, J};
 
 /// The members every unit's description states, whatever its kernel.
 const EVERY_UNIT: [&str; 16] = [
@@ -34,7 +34,7 @@ fn description_of(unit: &aerie_lowering::lower::request::UnitAnswer) -> J {
 }
 
 fn keys(object: &J) -> Vec<&str> {
-    object.obj().iter().map(|(k, _)| k.as_str()).collect()
+    object.obj().iter().map(|(k, _)| &**k).collect()
 }
 
 /// Oracle: the slot table of the unit's meta. Each per-slot member names exactly the slots its rule covers: the dtypes and
@@ -195,7 +195,7 @@ fn a_shared_parameter_states_its_natural_shape_from_the_planes_axes() {
 /// The reason the host library gives for the call `name` with the member `member` of its first declared slot set to `value`.
 fn refused_slot_member(name: &str, member: &str, value: &str) -> String {
     let call = typed::calls().into_iter().find(|c| c.name == name).unwrap();
-    let value = aether_writers::contract::Contract::parse(value).unwrap().0;
+    let value = aether_contract::json::Contract::parse(value).unwrap().0;
     let set = |members: &mut Vec<(String, Json)>| {
         let (_, body) = members.iter_mut().find(|(n, _)| n == "body").unwrap();
         let Json::Obj(kinds) = body else { panic!() };
@@ -242,7 +242,7 @@ fn run_stores_that_are_not_sorted_names_each_once_are_refused_by_name() {
         .find(|c| c.name == "event_untimed_host")
         .unwrap();
     for value in [r#"["y", "x"]"#, r#"["y", "y"]"#, "[1]", r#""y""#] {
-        let value = aether_writers::contract::Contract::parse(value).unwrap().0;
+        let value = aether_contract::json::Contract::parse(value).unwrap().0;
         let set = |members: &mut Vec<(String, Json)>| {
             members.push(("run_stores".into(), value.clone()));
         };
@@ -387,7 +387,7 @@ fn a_sink_plane_declared_with_its_whole_type_is_not_listed_among_the_planes_with
         let Json::Obj(plain) = &mut kinds[0].1 else {
             panic!()
         };
-        let slot = aether_writers::contract::Contract::parse(whole).unwrap().0;
+        let slot = aether_contract::json::Contract::parse(whole).unwrap().0;
         match plain.iter_mut().find(|(n, _)| n == "declared") {
             Some((_, Json::Arr(slots))) => slots.push(slot),
             _ => plain.push(("declared".into(), Json::Arr(vec![slot]))),
@@ -410,7 +410,7 @@ fn lowered_with_index_width(
     extent: Option<i64>,
 ) -> Result<aerie_lowering::lower::request::KernelAnswer, String> {
     let call = typed::calls().into_iter().find(|c| c.name == name).unwrap();
-    let width = aether_writers::contract::Contract::parse(width).unwrap().0;
+    let width = aether_contract::json::Contract::parse(width).unwrap().0;
     let state = |members: &mut Vec<(String, Json)>| {
         members.push(("index_width".into(), width.clone()));
         let Some(extent) = extent else { return };
@@ -421,7 +421,7 @@ fn lowered_with_index_width(
         };
         let slot =
             format!(r#"{{"dtype": "F64", "name": "wide", "role": "Lookup", "shape": [{extent}]}}"#);
-        let slot = aether_writers::contract::Contract::parse(&slot).unwrap().0;
+        let slot = aether_contract::json::Contract::parse(&slot).unwrap().0;
         match plain.iter_mut().find(|(n, _)| n == "declared") {
             Some((_, Json::Arr(slots))) => slots.push(slot),
             _ => plain.push(("declared".into(), Json::Arr(vec![slot]))),
@@ -445,6 +445,30 @@ fn a_kernel_that_states_the_index_width_64_states_address_bytes_8_in_every_unit(
     }
 }
 
+/// Oracle: the sample count's slot is the unit's address type, named by the door's header: an 8-byte unit states it as the
+/// unsigned 64-bit element type and a 4-byte unit as the unsigned 32-bit one, in every unit of every kernel that binds one.
+#[test]
+fn the_sample_count_slot_is_the_unsigned_integer_of_the_units_address_width() {
+    for (width, bytes, wire) in [("64", 8, "EG_DTYPE_UINT64"), ("32", 4, "EG_DTYPE_UINT32")] {
+        let mut counts = 0;
+        for call in typed::calls() {
+            let Ok(answer) = lowered_with_index_width(&call.name, width, None) else {
+                continue;
+            };
+            for unit in &answer.units {
+                assert_eq!(unit.meta.address_bytes, bytes, "{width}");
+                for slot in &unit.meta.body.slots {
+                    if slot.role == SlotRole::Nsamples {
+                        assert_eq!(slot.dtype.c_name(), wire, "{width} {}", call.name);
+                        counts += 1;
+                    }
+                }
+            }
+        }
+        assert_ne!(counts, 0, "{width}: no kernel binds a sample count");
+    }
+}
+
 /// Oracle: the refusals by name. A width of 32 over a plane whose count needs 64 bits names the plane, and any other value names
 /// the two widths.
 #[test]
@@ -454,10 +478,18 @@ fn an_index_width_the_extents_or_the_values_refuse_is_refused_by_name() {
         why.contains("index_width") && why.contains("plane wide"),
         "{why}"
     );
-    for other in ["16", "0", "-64", "\"64\"", "64.5"] {
+    // an integer that is no width is refused naming the widths of the integer table's index rows
+    for other in ["16", "0", "-64"] {
         let why = lowered_with_index_width("scaled_sum_host", other, None).unwrap_err();
         assert!(
-            why.contains("index_width") && why.contains("32 or 64"),
+            why.contains("index_width") && why.contains("32, 64"),
+            "{other}: {why}"
+        );
+    }
+    for other in ["\"64\"", "64.5"] {
+        let why = lowered_with_index_width("scaled_sum_host", other, None).unwrap_err();
+        assert!(
+            why.contains("index_width") && why.contains("not an integer"),
             "{other}: {why}"
         );
     }
@@ -472,7 +504,7 @@ fn declared_refusal(declared: &str, run_stores: Option<&str>) -> Option<String> 
         .into_iter()
         .find(|c| c.name == "event_untimed_host")
         .unwrap();
-    let parse = |text: &str| aether_writers::contract::Contract::parse(text).unwrap().0;
+    let parse = |text: &str| aether_contract::json::Contract::parse(text).unwrap().0;
     let (declared, run_stores) = (parse(declared), run_stores.map(parse));
     let set = |members: &mut Vec<(String, Json)>| {
         let (_, body) = members.iter_mut().find(|(n, _)| n == "body").unwrap();
@@ -564,7 +596,7 @@ fn refine_lowered(refine: &str) -> Result<aerie_lowering::lower::request::Kernel
         .into_iter()
         .find(|c| c.name == "event_untimed_host")
         .unwrap();
-    let refine = aether_writers::contract::Contract::parse(refine).unwrap().0;
+    let refine = aether_contract::json::Contract::parse(refine).unwrap().0;
     typed::lowered_after(&call, &|members: &mut Vec<(String, Json)>| {
         members.push(("refine".into(), refine.clone()));
     })

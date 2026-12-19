@@ -8,11 +8,14 @@ a device unit.
 """
 
 import ctypes
+import gc
 import json
 import os
 import subprocess
 import sys
 import tempfile
+
+import numpy as np
 
 LEAF = (
     "(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', '%s'), ('quantity', None), "
@@ -214,6 +217,118 @@ def run_over_caller_map(o, c, lib, machine, make_nodes, folder, done):
     door.ctx_free()
 
 
+def run_over_caller_map_on_card(o, c, cuda, answered, make_nodes, folder, done):
+    """Build y = a + b for the card over a set of lanes the caller lists, in 32- and 64-bit map
+    words, and launch it on device 0 with every word in range, then with one word outside the
+    samples written after the bind.
+
+    The oracle is NumPy: a listed lane holds a + b, any other lane stays zero. A word outside the
+    samples answers FAULT naming the map's slot and the word; its lane is skipped and the other
+    listed lanes are written.
+    """
+    count = 8
+    root = tempfile.mkdtemp(prefix="aerie_map_card_")
+    values = {"a": 0.5 * np.arange(count), "b": 3.0 * np.arange(count) - 1.25}
+    door = o.Door(cuda, device=0)
+
+    def on_card(array, code):
+        plane = door.plane_new(
+            list(array.shape), code, array.dtype.itemsize * 8, kind=o.EG_MEM_DEVICE
+        )
+        host = door.plane_wrap(array)
+        door.copy(host, plane)
+        door.plane_free(host)
+        return plane
+
+    for bits, word in ((32, np.int32), (64, np.int64)):
+        cx, nodes, sinks = make_nodes()
+        request = {
+            **REQUEST,
+            "targets": ["Device"],
+            "machine": {"Device": answered},
+            "exports_block": False,
+            "kind": {
+                "guard": "Default",
+                "active_set": False,
+                "lanes": {"bits": bits, "prefix": False},
+                "sink": "Plain",
+            },
+        }
+        request["body"] = {"Plain": {**REQUEST["body"]["Plain"], "sinks": sinks}}
+        answer = json.loads(cx.backend_lower(cuda, cx.dump(nodes), "", json.dumps(request)))
+        (unit,) = answer["units"]
+        names = [slot["name"] for slot in unit["meta"]["body"]["slots"]]
+        assert names.count("active_fault") == 1, names
+        roster = c.backend_roster(json.dumps([folder]))
+        plan = json.loads(c.backend_plan(roster, json.dumps(["cuda"])))
+        merged = json.loads(c.backend_merge(cuda, json.dumps({"plan": plan, "answers": [answer]})))
+        builds = [
+            json.loads(c.backend_build(cuda, json.dumps(b["ask"]), root)) for b in merged["builds"]
+        ]
+        linked = json.loads(
+            c.backend_link(cuda, json.dumps(builds), json.dumps([merged]), "libmap_card.so", root)
+        )
+        loaded = door.unit_load(
+            linked["library"], unit["meta"]["name"], bytes.fromhex(unit["meta"]["digest"])
+        )
+        # the caller binds every slot but the fault cells, which the door makes
+        bound = [at for at, name in enumerate(names) if name != "active_fault"]
+
+        def launched(words, then=None):
+            planes, views = [], {}
+            for at in bound:
+                name = names[at]
+                if name == "active_map":
+                    plane = on_card(np.array(words, dtype=word), 0)
+                elif name == "active_count":
+                    plane = on_card(np.array([len(words)], dtype=np.uint32), 1)
+                elif name in values:
+                    plane = on_card(values[name].copy(), 2)
+                else:
+                    plane = on_card(np.zeros(count), 2)
+                views[name] = plane
+                planes.append(plane)
+            run = door.plan_new(loaded, o.EG_STRUCTURE_DEVICE, o.EG_REDUCE_COMPENSATED, count)
+            door.bind(run, bound, planes)
+            if then is not None:
+                # the bind checks the words it sees; a word written after it meets the kernel read
+                host = door.plane_wrap(np.array(then, dtype=word))
+                door.copy(host, views["active_map"])
+                door.plane_free(host)
+            try:
+                door.launch(run)
+                fault = None
+            except o.Fault as why:
+                fault = str(why)
+            y = np.zeros(count)
+            host = door.plane_wrap(y)
+            door.copy(views["y"], host)
+            door.plane_free(host)
+            return y, fault
+
+        def expected(words):
+            listed = [w for w in words if 0 <= w < count]
+            return np.where(np.isin(np.arange(count), listed), values["a"] + values["b"], 0.0)
+
+        inside, fault = launched([7, 5, 3, 1])
+        assert fault is None and np.array_equal(inside, expected([7, 5, 3, 1])), (inside, fault)
+        done.append(f"end to end: a caller's {bits}-bit map in range runs on the card")
+        map_slot = names.index("active_map")
+        for stray in (99, -2):
+            words = [7, 5, stray, 1]
+            y, fault = launched([7, 5, 3, 1], then=words)
+            assert fault is not None, f"a {bits}-bit map word {stray} was run on the card"
+            assert unit["meta"]["name"] in fault, fault
+            assert f"slot {map_slot} ('active_map')" in fault, fault
+            assert f"index map entry {stray} names no sample of the plan's {count}" in fault, fault
+            assert np.array_equal(y, expected(words)), (y, expected(words))
+        done.append(
+            f"end to end: a {bits}-bit map word outside the samples on the card answers FAULT "
+            "naming the map's slot and the word; its lane is skipped, the others are written"
+        )
+    door.ctx_free()
+
+
 def same_build_asked_otherwise(c, lib, ask, unset, profile):
     """Check that the stated or environment default is the unset ask, and another level is not."""
 
@@ -258,7 +373,7 @@ def raise_through_the_binding(o, c, lib, root, done, raises):
     [kernel] = json.loads(c.backend_raise(lib, json.dumps(asked)))["kernels"]
     assert kernel["name"] == "physics::band" and kernel["planes"], kernel
     reader = o.Ctx()
-    walk = reader.canonical(reader.load(kernel["ir"]), "()", None, "()")
+    walk = reader.canonical(reader.load(kernel["ir"]), "(IndexWidth(bits=32),)", None, "()")
     with open(os.path.join(tests, "expected", "digests.txt")) as recorded:
         expected = next(line.split()[2] for line in recorded if line.split()[1] == "band")
     assert reader.digest(walk) == expected, (reader.digest(walk), expected)
@@ -468,6 +583,9 @@ def run(done, not_run, o, raises, folders, make_nodes):
     )
     assert "neither `machine`" in str(e) and "nor `facts`" in str(e), str(e)
     done.append("end to end: lower refuses a request with neither machine nor facts by name")
+    # the exporter class of run_through_runtime holds its door in a cycle (a class refers to
+    # itself); a door alive keeps its backend from closing, so the cycle is collected first
+    gc.collect()
     c.backend_close(lib)
     # the cuda folder: with no device tool, machine says why and build refuses by name;
     # with one, machine states the tool that was found
@@ -520,6 +638,10 @@ def run(done, not_run, o, raises, folders, make_nodes):
         assert built["artifact"] in ("k.ptx", "k.cubin"), built["artifact"]
         assert built["link_recipe"]["unit"] == "k", built["link_recipe"]
         done.append("end to end: cuda build writes " + built["artifact"] + " with its link recipe")
+        if answered["runs_here"]:
+            run_over_caller_map_on_card(o, c, cuda, answered, make_nodes, folders["cuda"], done)
+        else:
+            not_run.append("end to end: a caller's map on the card: " + answered["why"])
     else:
         assert "HAWK_NVCC" in answered["tools_absent"], answered
         refused_unit = {"name": "k", "text": "int x;", "machine": json.dumps(answered)}

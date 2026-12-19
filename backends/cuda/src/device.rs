@@ -2,7 +2,7 @@
 //! for the running GPU and the driver's release, take a pin from the ask or from the environment variable the table names, and clamp
 //! the result to the archs the toolkit can target. Library names, function names, attribute numbers and the spelling of an arch are
 //! the table's; [`probe`] is what the library registers under the table's `device` member.
-use rcore::json::J;
+use codec::json::J;
 use std::ffi::c_int;
 use toolkit::dl::Library;
 use toolkit::refusal::{Done, Refusal};

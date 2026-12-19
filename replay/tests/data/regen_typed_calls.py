@@ -14,8 +14,9 @@ split kernel, an events kernel, a sum over every lane, an ordered sum over rows,
 kernels, and a mutable matrix and an index-lane kernel on the device. Further kernels state one
 property each of the units the lowering writes: the stages of a split kernel (a mean and a standard
 score, a centred vector), the block sums of a key, a sorted index, a dense contraction, an automatic
-dispatch group (static and state-dependent selector, and inside a fused loop on both targets) and
-a segmented one whose branch units place wide values.
+dispatch group (static and state-dependent selector, and inside a fused loop on both targets), a
+segmented one whose branch units place wide values, and a plain wide kernel the device writes as a
+warp per lane.
 
 Regenerate when the request format changes, from a folder that holds no Python module named like the
 standard library, with the front end and the built libraries it loads on the path: `python
@@ -314,6 +315,14 @@ def _mask_vec(tbl, n):
 
 
 @kernel
+def fill_mask(a: Scalar, swg: Table["i":WIDE], bf: Mutable[Vector[WIDE]]):
+    r = _wide_zeros(WIDE)
+    for j in range(WIDE):
+        r[j] = a * (j + 1.5)
+    bf = r * _mask_vec(swg, WIDE)
+
+
+@kernel
 def fill_mask_seg(
     k: Mutable[Index],
     a: Scalar,
@@ -372,6 +381,7 @@ def calls() -> list:
         ("keyed_store_reversed_host", keyed_store, "host", None),
         ("whole_sum_reversed_host", whole_sum, "host", None),
         ("double_device", double, "cuda", None),
+        ("fill_mask_device", fill_mask, "cuda", None),
     ]
 
 

@@ -1,0 +1,32 @@
+# What the cuda library is built from, one input per line, each path from the folder that holds the checkouts side by side.
+# The build reads nothing else; the library's identity is computed over exactly these (components/toolkit/src/inputs.rs).
+# Words (profile, target triple, features, the rustc and CXX versions) are inputs too, read by the build.
+crate aerie/backends/cuda
+crate aerie/components/lowering
+crate aerie/components/record
+crate aerie/components/toolkit
+crate aether/rs/contract
+crate aether/rs/writers
+crate aether/rs/raise
+crate aether/rs/reader
+crate raptor/rs/core
+crate raptor/rs/door
+crate raptor/rs/ir
+crate raptor/rs/wings
+file aerie/Cargo.toml
+file aerie/Cargo.lock
+file aerie/.cargo/config.toml
+file aerie/tools/cc
+file aerie/contract/aerie.h
+tree aether aether
+tree eagle eagle
+tree raptor raptor/rs/core/include
+tree ir raptor/rs/ir/include
+tree ir raptor/rs/wings/include
+tree ir raptor/rs/core/include
+tree rtc aether/rtc
+built raptor/target/release/libraptor_ir.a "cargo build --release -p raptor_ir -p raptor_wings"
+built raptor/target/release/libraptor_wings.a "cargo build --release -p raptor_ir -p raptor_wings"
+runtime core
+runtime host
+runtime device

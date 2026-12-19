@@ -3,7 +3,7 @@
 //! malformed relation is refused by the member it gets wrong.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod typed;
-use aether_writers::contract::{Contract, Json};
+use aether_contract::json::{Contract, Json};
 
 /// The call of the fixture whose request states relations and declares a plane the run makes (`like`), a winner plane.
 fn related_call() -> typed::Call {

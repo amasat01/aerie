@@ -9,6 +9,7 @@ import gc
 import math
 import os
 import platform
+import re
 import sys
 import weakref
 
@@ -37,6 +38,46 @@ def door_major():
             if line.startswith("#define EG_DOOR_VERSION_MAJOR "):
                 return int(line.split()[2].rstrip("uU"))
     raise AssertionError(f"{header} states no EG_DOOR_VERSION_MAJOR")
+
+
+def header_constants():
+    """Every integer #define of the run door's header and the header it includes, with its value.
+
+    Read from the headers' text, the module's independent reference: a C integer expression is
+    evaluated as Python once its integer suffixes are dropped.
+    """
+    folder = os.path.join(os.environ["AERIE_EAGLE_SRC"], "eagle", "door")
+    found = {}
+    for name in ("eg_door.h", "eg_unit_meta.h"):
+        with open(os.path.join(folder, name)) as header:
+            # a define continued over lines (a trailing backslash) is one logical line
+            for line in header.read().replace("\\\n", " ").splitlines():
+                m = re.match(r"\s*#define\s+(EG_\w+)[ \t]+(.*?)\s*(/\*.*|//.*)?$", line)
+                if m and m.group(2) and '"' not in m.group(2) and "." not in m.group(2):
+                    found[m.group(1)] = m.group(2)
+    values = {}
+    for name, text in found.items():
+        expression = re.sub(r"\b(0x[0-9a-fA-F]+|\d+)[uUlL]+\b", r"\1", text)
+        known = dict(values, UINT64_C=int, INT64_C=int, UINT32_C=int, INT32_C=int)
+        values[name] = eval(expression, {}, known)  # noqa: S307 - the header's own integers
+    return values
+
+
+# The door's version numbers: the binding states them to the door when it makes a context
+# (eg_ctx_settings.abi_major), and no caller reads them from the module.
+VERSION_NUMBERS = ("EG_DOOR_VERSION_MAJOR", "EG_META_SCHEMA_MAJOR")
+
+
+def check_constants(done):
+    """The module states each integer constant of the run door's headers but the version numbers."""
+    want = header_constants()
+    stated = [name for name in VERSION_NUMBERS if hasattr(o, name)]
+    assert all(name in want for name in VERSION_NUMBERS) and not stated, stated
+    for name in VERSION_NUMBERS:
+        del want[name]
+    wrong = {n: (v, getattr(o, n, None)) for n, v in want.items() if getattr(o, n, None) != v}
+    assert not wrong, wrong
+    done.append(f"the module states the {len(want)} integer constants of the run door's headers")
 
 
 def digest(byte):
@@ -629,8 +670,7 @@ def check_auto_set(door, done, raises):
     # the meta carries no code: the entries are empty functions, and the size block is the one every
     # unit library exports (GRefMirror, ScalarHandle, IntHandle, the index type, the triple)
     stubs = "".join(f"void {name}(void) {{}}\n" for name in entries) + (
-        '#include <stdint.h>\nconst char eagle_abi_tag[] = "aether-abi/2";\n'
-        "const uint64_t eagle_layout_sizes[5] = {40, 32, 32, 4, 24};\n"
+        "#include <stdint.h>\nconst uint64_t eagle_layout_sizes[5] = {40, 32, 32, 4, 24};\n"
     )
     flags = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
     names = 'M(name, "dispatch0"), M(k, 3), M(reserved0, 0), M(branches, u0_d0_branches)'
@@ -1067,8 +1107,8 @@ def check_typed_uniforms(door, done, raises):
     for hostile, error in ((None, TypeError), ("1", TypeError), (b"\x01", TypeError)):
         raises(error, lambda h=hostile: bound(real, h), f"bind: a uniform that is {hostile!r}")
     for hostile in (2**63, -(2**63) - 1, 2**200):
-        e = raises(OverflowError, lambda h=hostile: bound(i64, h), "bind: past 64 bits")
-        assert "uniform value 0" in str(e) and "64 bits" in str(e), str(e)
+        e = raises(ValueError, lambda h=hostile: bound(i64, h), "bind: past 64 bits")
+        assert f"uniform value 0 is {hostile}, outside" in str(e), str(e)
     e = raises(TypeError, lambda: bound(real, None), "bind: a uniform that is None names it")
     assert "uniform value 0 is a NoneType" in str(e), str(e)
     raises(
@@ -1126,7 +1166,8 @@ def check_unbind(door, done, raises):
     raises(TypeError, lambda: door.unbind(plan, None), "unbind: slots None")
     raises(TypeError, lambda: door.unbind(plan, ["1"]), "unbind: a slot that is a string")
     raises(TypeError, lambda: door.unbind(px, [0]), "unbind: a plane in place of a plan")
-    raises(OverflowError, lambda: door.unbind(plan, [2**31]), "unbind: a slot past 32 bits")
+    e = raises(ValueError, lambda: door.unbind(plan, [2**31]), "unbind: a slot past 32 bits")
+    assert "slots[0] is 2147483648, outside" in str(e), str(e)
     door.plan_free(plan)
     e = raises(ValueError, lambda: door.unbind(plan, [0]), "unbind: a freed plan")
     assert str(e)
@@ -1319,7 +1360,8 @@ def check_graph_members_and_plan_reads(door, done, raises):
     assert "host plan" in refusal_text(door, e)
     e = raises(o.NotWritten, lambda: door.launch_block(team, 64), "launch_block: host")
     assert "host launch has no block" in refusal_text(door, e)
-    raises(OverflowError, lambda: door.launch_block(team, 1 << 33), "launch_block: 33 bits")
+    e = raises(ValueError, lambda: door.launch_block(team, 1 << 33), "launch_block: 33 bits")
+    assert "block is 8589934592, outside 0 to 4294967295" in str(e), str(e)
     done.append("plan_device_capacity, launch_block: a host plan refused by name")
     for plan in (probe, team, serial):
         door.plan_free(plan)
@@ -2238,6 +2280,89 @@ def check_host_nodes(door, backend, done, raises):
     done.append("runner_new(steps=): a host node in it runs once per launch of the runner")
 
 
+def check_handle_lifetime(door, done, raises):
+    """A handle nobody frees is freed at its collection; one a call uses is not freed under it."""
+    # the door holds the wrapped array through its DLPack capsule until it frees the plane
+    array = np.zeros(4)
+    alone = sys.getrefcount(array)
+    plane = door.plane_wrap(array)
+    assert sys.getrefcount(array) > alone
+    del plane
+    assert sys.getrefcount(array) == alone, "the plane was not freed at its collection"
+    done.append("a handle nobody frees is freed at its collection")
+
+    cell = door.plane_wrap(np.zeros(1))
+    seen = []
+
+    def frees_its_plane(views):
+        """The callable frees the plane its own call is using: refused, the call goes on."""
+        try:
+            door.plane_free(cell)
+        except ValueError as refusal:
+            seen.append(str(refusal))
+
+    node = door.host_node("frees_its_plane", frees_its_plane)
+    door.host_call(node, [cell], [o.EG_ACCESS_READ])
+    assert seen == [
+        "the plane is in use by a call or a launch recipe; free the recipe first or "
+        "wait for the call to return"
+    ], seen
+    door.plane_free(cell)
+    e = raises(o.BadRequest, lambda: door.host_call(node, [cell], [o.EG_ACCESS_READ]), "freed")
+    assert str(e) == "plane: freed by the caller", str(e)
+    door.host_node_free(node)
+    done.append("a handle a call is using is not freed under it; a call after the free is refused")
+
+    # a free the door refuses (a callback must not call the door on its context) leaves the handle
+    # live and open to calls, and a later free frees it
+    used, other = door.plane_wrap(np.zeros(1)), door.plane_wrap(np.ones(1))
+    refusals = []
+
+    def frees_another(views):
+        """The callable frees a plane its call does not use: the door refuses the re-entry."""
+        try:
+            door.plane_free(other)
+        except o.BadRequest as refusal:
+            refusals.append(str(refusal))
+
+    node = door.host_node("frees_another", frees_another)
+    door.host_call(node, [used], [o.EG_ACCESS_READ])
+    assert len(refusals) == 1 and "host node 'frees_another'" in refusals[0], refusals
+    assert other.live
+    door.copy(used, other)
+    door.plane_free(other)
+    assert not other.live
+    door.plane_free(used)
+    door.host_node_free(node)
+    done.append("a free the door refuses leaves the handle live and usable; a later free frees it")
+
+
+def check_integer_ranges(door, backend, done, raises):
+    """A Python integer past the range of the member it fills is refused naming the argument.
+
+    Each value below fits a wider C type than its member, so a conversion that cut it to the
+    member's width would pass a different number on: the refusal is the only right answer.
+    """
+    rows = (
+        ("device", 2**32, lambda: o.Door(backend, 2**32)),
+        ("flags", 2**32 + 1, lambda: door.host_node("cut", lambda views: None, None, 2**32 + 1)),
+        ("flags", -1, lambda: door.runner_new([], 1, -1)),
+        ("memory_budget", -1, lambda: door.runner_new([], 1, memory_budget=-1)),
+        ("diff[0]", 2**31, lambda: door.record_end([(2**31, None)])),
+        ("shape[0]", 2**64, lambda: door.plane_new([2**64], 2, 64)),
+        ("dtype_bits", 2**32 + 64, lambda: door.plane_new([4], 2, 2**32 + 64)),
+        ("dtype_bits", 2**32 + 64, lambda: door.gemm_new((2, 2), (2, 2), (2, 2), 2**32 + 64)),
+    )
+    for name, value, call in rows:
+        e = raises(ValueError, call, f"{name}: {value}")
+        assert f"{name} is {value}, outside" in str(e), str(e)
+    e = raises(TypeError, lambda: door.set_count(None, 1.5), "set_count: a float count")
+    assert "count is a float: an integer is expected" in str(e), str(e)
+    e = raises(ValueError, lambda: door.set_count(None, np.int64(2**40)), "set_count: a wide int64")
+    assert "count is 1099511627776, outside" in str(e), str(e)
+    done.append("a Python integer past a member's range is refused naming the argument")
+
+
 def check_device_props(door, done, raises):
     """Rows of device_props here: the door's answer, or its refusal as the header states."""
     members = (
@@ -2308,12 +2433,34 @@ def device_door(backend):
         return None
 
 
+def check_device_streams(door, done, raises):
+    """A stream the library makes is a handle: used, waited for, freed once.
+
+    Its free at collection is the path of every handle kind, pinned by check_handle_lifetime.
+    """
+    stream = door.stream_new()
+    assert stream.kind == "stream" and stream.live
+    door.stream_use(stream)
+    door.stream_sync(stream)
+    door.stream_use(0)  # the context's own stream again
+    # a device context's stream is a word of its driver, never the host's -1
+    assert door.stream == door.ctx_info()["stream"] != -1, door.stream
+    door.stream_free(stream)
+    e = raises(o.BadRequest, lambda: door.stream_free(stream), "stream_free: a second free")
+    assert str(e) == "stream: freed by the caller", str(e)
+    done.append("streams: a handle of the door, freed once; Door.stream is the device's stream")
+
+
 def check_device(door, done, raises):
     """Rows on a device context: a banded slot's refusal, routed gemm units, direct gemm calls.
 
     Data moves through the door's copy between host planes and device planes; numpy is the oracle,
     with the bound of `product`.
     """
+    platform_word = door.ctx_info()["platform"]
+    assert platform_word == "CUDA", platform_word
+    done.append("ctx_info: a device context's platform word is CUDA")
+    check_device_streams(door, done, raises)
     rng = np.random.default_rng(11)
 
     # an image the device cannot run is refused naming the unit, its file and the device
@@ -2402,6 +2549,7 @@ def run(done, raises, not_run, backends):
     made from: "cpu" and "second" (a second open of the cpu library), and "cuda" when given.
     """
     cpu = backends["cpu"]
+    check_constants(done)
     # ---- the context: opening, refusals of the library, information ----
     e = raises(TypeError, lambda: o.Door(0), "Door: a handle that is no opened backend")
     assert "expected a backend" in str(e), str(e)
@@ -2435,7 +2583,9 @@ def run(done, raises, not_run, backends):
     info = door.ctx_info()
     assert info["abi_major"] == door_major() and info["device"] == -1 and info["stream"] == -1, info
     assert info["capabilities"] & o.EG_CAP_HOST, info
-    done.append("Door, ctx_info: a host context")
+    # the array framework's word for the context's arrays is the door's to state
+    assert info["platform"] == "cpu", info
+    done.append("Door, ctx_info: a host context, whose platform word is cpu")
     # the class key of the dispatch weights: row -1 is the built-in row (no card states a class
     # row for a host); the key is what the machine reads, a CPUID vendor and family on x86 and
     # vendor 0 ("other") where there is no CPUID
@@ -2535,7 +2685,8 @@ def run(done, raises, not_run, backends):
         "bind: slots and planes of different length",
     )
     raises(TypeError, lambda: door.bind(plan, [0], [plan]), "bind: a handle of another kind")
-    raises(TypeError, lambda: o.Door(cpu).launch(plan), "launch: a handle of another Door")
+    e = raises(o.BadRequest, lambda: o.Door(cpu).launch(plan), "launch: a handle of another Door")
+    assert str(e) == "plan is not a live handle of this context", str(e)
     done.append("bind and launch refusals: the door's reasons, and the binding's argument checks")
 
     # ---- clear and set_count ----
@@ -2551,11 +2702,12 @@ def run(done, raises, not_run, backends):
         o.BadRequest, lambda: door.set_count(plan, 1), "set_count: a unit with no index count slot"
     )
     assert "has no index count slot" in refusal_text(door, e)
-    raises(
-        OverflowError,
+    e = raises(
+        ValueError,
         lambda: door.set_count(plan, 1 << 32),
         "set_count: a count of more than 32 bits",
     )
+    assert "count is 4294967296, outside 0 to 4294967295" in str(e), str(e)
     door.plan_free(plan)
     prefix = door.unit_load(FIXTURE, "prefix", digest(0x92))
     count = np.zeros(1, dtype=np.uint32)
@@ -2706,15 +2858,19 @@ def run(done, raises, not_run, backends):
     else:
         not_run.append("the device group without a device: this door has a device group")
 
-    # ---- a host context is one queue: the three stream calls refuse it by the same words ----
-    for call in (
-        lambda: door.stream_new("cuda:0"),
-        lambda: door.stream_free(1),
-        lambda: door.stream_sync(1),
-    ):
-        e = raises(o.BadRequest, call, "stream calls on a host context")
-        assert "host-only context: it has one queue" in refusal_text(door, e)
-    done.append("stream_new, stream_free, stream_sync: a host context refuses them by name")
+    # ---- a host context is one queue: it makes no stream, so no stream handle reaches the other
+    # calls; a number is no stream handle ----
+    e = raises(o.BadRequest, lambda: door.stream_new("cuda:0"), "stream_new on a host context")
+    assert "host-only context: it has one queue" in refusal_text(door, e)
+    for call in (lambda: door.stream_free(1), lambda: door.stream_sync(1)):
+        e = raises(TypeError, call, "a number as a stream handle")
+        assert str(e) == "expected a stream handle", str(e)
+    done.append("stream_new: a host context refuses it by name; a stream is a handle, not a number")
+
+    # ---- the door's attributes: the backend's name and the context's stream ----
+    assert door.backend == "cpu", door.backend  # the name the cpu folder's manifest states
+    assert door.stream == door.ctx_info()["stream"] == -1, door.stream
+    done.append("Door.backend is the manifest's name, Door.stream is the context's stream")
 
     # ---- events: a host context stamps a steady clock; an event never recorded is refused by name
     # ----
@@ -3065,6 +3221,8 @@ def run(done, raises, not_run, backends):
     check_record_abort(door, done, raises)
     check_segmented(door, done, raises)
     check_auto_set(door, done, raises)
+    check_integer_ranges(door, cpu, done, raises)
+    check_handle_lifetime(door, done, raises)
     if device is None:
         not_run.extend(
             f"{row}: no device"
@@ -3081,21 +3239,26 @@ def run(done, raises, not_run, backends):
     plane = door.plane_wrap(np.zeros(2))
     door.plane_free(plane)
     assert not plane.live
-    raises(ValueError, lambda: door.plane_free(plane), "plane_free: a second free of one handle")
+    e = raises(o.BadRequest, lambda: door.plane_free(plane), "plane_free: a second free")
+    assert str(e) == "plane: freed by the caller", str(e)
     raises(TypeError, lambda: o.Handle(), "Handle(): handles are made by the door")
     other = o.Door(cpu)
-    raises(
-        TypeError,
+    e = raises(
+        o.BadRequest,
         lambda: other.plane_free(door.plane_wrap(np.zeros(2))),
         "free: a handle of another Door",
     )
-    done.append("handles: freed once, never made by the caller, never crossing Doors")
+    assert str(e) == "plane is not a live handle of this context", str(e)
+    done.append(
+        "handles: freed once, never made by the caller, never crossing Doors; a dead or foreign "
+        "handle raises BadRequest in the door's words"
+    )
 
     # two opened handles of one cpu library are two contexts: a handle of one is refused by the
     # other, and freeing the first context leaves the second one working
     first, second = o.Door(cpu), o.Door(backends["second"])
     mine = first.plane_new([2], 2, 64)
-    raises(TypeError, lambda: second.plane_free(mine), "free: a handle of the other opened backend")
+    raises(o.BadRequest, lambda: second.plane_free(mine), "free: a handle of the other backend")
     first.ctx_free()
     raises(ValueError, first.ctx_info, "a call on the first context, freed")
     assert second.ctx_info()["abi_major"] == door_major()

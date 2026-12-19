@@ -4,7 +4,7 @@
 //! is the compiler's own (`ptxas`). A PTX text has no frame yet: the local depots it declares are a ceiling, because the assembler
 //! can only shrink them (`ptx`). An entry runs alone, and the device functions it may call add to it. The limit is a fact of the
 //! card (`local_limit_B`); nothing here knows a number.
-use rcore::json::J;
+use codec::json::J;
 
 /// What a unit holds per thread and how that was measured: `"ptxas"` or `"ptx"`.
 pub(crate) type Held = (u64, &'static str);
@@ -98,15 +98,15 @@ pub(crate) fn refusal(name: &str, (bytes, source): Held, limit: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcore::json::J;
+    use codec::json::J;
 
     fn frames(rows: &[(&str, i64)]) -> J {
         J::Obj(
             rows.iter()
                 .map(|(k, b)| {
                     (
-                        (*k).to_string(),
-                        J::Obj(vec![("stack_B".into(), J::Num(*b as f64))]),
+                        (*k).to_string().into(),
+                        J::Obj(vec![("stack_B".into(), J::Num(*b as f64))].into()),
                     )
                 })
                 .collect(),
@@ -127,7 +127,7 @@ mod tests {
                    .visible .entry b()\n{\n.local .align 8 .b8 \t__local_depot1[3000];\n}\n\
                    .func f()\n{\n.local .align 8 .b8 __local_depot2[500];\n}\n";
         assert_eq!(
-            held(&J::Obj(vec![]), || Some(ptx.into())),
+            held(&J::Obj(vec![].into()), || Some(ptx.into())),
             Some((3500, "ptx"))
         );
     }

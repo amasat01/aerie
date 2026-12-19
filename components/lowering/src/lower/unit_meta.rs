@@ -5,8 +5,8 @@
 //! writes one by one, so a member the header has no counterpart of (a fact the answer states for its reader) is documented as such
 //! and stays out of the C source and of its header comparison.
 use super::request::{int_of, text_of, wrong, Keys};
-use aether_writers::contract::Json;
-use aether_writers::refuse::{unknown, Refusal};
+use aether_contract::json::Json;
+use aether_contract::refuse::{unknown, Refusal};
 
 /// A value of a record: how it is written as JSON and read back. `None` stands for a key that is missing or null.
 pub trait Wire: Sized {
@@ -210,6 +210,53 @@ closed! {
         /** Unsigned 32-bit. */ Uint32 = 3 => "EG_DTYPE_UINT32",
         /** A flag. */ Bool = 4 => "EG_DTYPE_BOOL",
         /** A partial sum of a banded unit. */ BandPartial = 5 => "EG_DTYPE_BAND_PARTIAL",
+        /** Unsigned 64-bit. */ Uint64 = 6 => "EG_DTYPE_UINT64",
+    }
+}
+impl WireDtype {
+    /// The wire of the IR integer dtype `dtype` and its width in bytes, from the row of the contract's integer table: the one
+    /// place the lowering learns the width of an integer. None for a dtype that is not an integer, and for a row no wire type
+    /// holds.
+    pub(crate) fn of_integer(dtype: &str) -> Option<(Self, i64)> {
+        let row = rcore::integers::of(dtype)?;
+        let wire = match (row.bits, row.signed) {
+            (32, true) => Self::Int32,
+            (64, true) => Self::Int64,
+            (32, false) => Self::Uint32,
+            (64, false) => Self::Uint64,
+            _ => return None,
+        };
+        Some((wire, i64::from(row.bits / 8)))
+    }
+
+    /// The word of the element type as a scratch plane and a description state it (`real` for the unit's scalar type): the one
+    /// place a wire dtype is named in words.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::Real => "real",
+            Self::Int64 => "int64",
+            Self::Int32 => "int32",
+            Self::Uint32 => "uint32",
+            Self::Uint64 => "uint64",
+            Self::Bool => "bool",
+            Self::BandPartial => "band_partial",
+        }
+    }
+
+    /// The wire dtype [`WireDtype::word`] names `word`.
+    pub(crate) fn of_word(word: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|dtype| dtype.word() == word)
+    }
+
+    /// The fill of a plane of this unsigned dtype that holds all ones (the largest lane number, claimed by no lane), as the
+    /// 64-bit signed fill of the wire holds it: the unsigned value itself at 32 bits, and at 64 bits the same bits, which read
+    /// back as -1 in the signed field. None for a dtype that is no unsigned integer.
+    pub(crate) fn all_ones(self) -> Option<i64> {
+        match self {
+            Self::Uint32 => Some(i64::from(u32::MAX)),
+            Self::Uint64 => Some(i64::from_ne_bytes(u64::MAX.to_ne_bytes())),
+            _ => None,
+        }
     }
 }
 closed! {

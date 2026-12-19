@@ -3,7 +3,8 @@
 //! member; a member it does not state is refused by name, so a reader never meets a member it cannot place.
 use crate::json::{emit, python_list, quote};
 use crate::refusal::{not_json, Refusal};
-use rcore::json::{parse, J};
+use codec::json::{parse, J};
+use std::borrow::Cow;
 
 /// The members the lowering renders as the binder reads them today, under their names and meanings; their values are the
 /// lowering's to fill and the binder's to read, and the record carries them as given.
@@ -105,7 +106,7 @@ pub struct TargetEntry {
 #[derive(Debug, Clone)]
 pub struct Description {
     /// The members of [`KEPT`] the unit states, in the order written.
-    pub kept: Vec<(String, J)>,
+    pub kept: Vec<(Cow<'static, str>, J)>,
     /// The width of an element index of the unit: 4 or 8 bytes.
     pub address_bytes: i32,
     /// The planes the kernel reads before it writes them, sorted.
@@ -134,7 +135,8 @@ impl Description {
     /// The description as a JSON value.
     #[must_use]
     pub fn to_value(&self) -> J {
-        let texts = |items: &[String]| J::Arr(items.iter().map(|i| J::Str(i.clone())).collect());
+        let texts =
+            |items: &[String]| J::Arr(items.iter().map(|i| J::Str(i.clone().into())).collect());
         let mut members = self.kept.clone();
         members.push((
             "address_bytes".into(),
@@ -142,14 +144,14 @@ impl Description {
         ));
         members.push(("reads_first".into(), texts(&self.reads_first)));
         members.push(("planes".into(), texts(&self.planes)));
-        members.push(("loads".into(), J::Str(self.loads.clone())));
+        members.push(("loads".into(), J::Str(self.loads.clone().into())));
         let targets = self
             .targets
             .iter()
-            .map(|(id, entry)| (id.clone(), entry.to_value()))
+            .map(|(id, entry)| (id.clone().into(), entry.to_value()))
             .collect();
         members.push(("targets".into(), J::Obj(targets)));
-        J::Obj(members)
+        J::Obj(members.into())
     }
 
     /// The description `text` states.
@@ -172,8 +174,8 @@ impl Description {
         let mut kept = vec![];
         let (mut address_bytes, mut reads_first, mut planes, mut loads, mut targets) =
             (None, None, None, None, None);
-        for (name, member) in members {
-            match name.as_str() {
+        for (name, member) in members.iter() {
+            match &**name {
                 "address_bytes" => address_bytes = Some(address_width(member)?),
                 "reads_first" => reads_first = Some(sorted_names("reads_first", member)?),
                 "planes" => planes = Some(sorted_names("planes", member)?),
@@ -209,20 +211,20 @@ impl TargetEntry {
     fn to_value(&self) -> J {
         let mut members = vec![
             (
-                "entry".to_string(),
-                self.entry.clone().map_or(J::Null, J::Str),
+                "entry".into(),
+                self.entry.clone().map_or(J::Null, |e| J::Str(e.into())),
             ),
-            ("box".to_string(), self.thread_box.clone()),
-            ("steps_reverse".to_string(), self.steps_reverse.clone()),
-            ("facts".to_string(), self.facts.clone()),
+            ("box".into(), self.thread_box.clone()),
+            ("steps_reverse".into(), self.steps_reverse.clone()),
+            ("facts".into(), self.facts.clone()),
         ];
         if let Some(built) = &self.built {
-            members.push(("format".into(), J::Str(built.format.clone())));
+            members.push(("format".into(), J::Str(built.format.clone().into())));
             members.push(("figures".into(), built.figures.clone()));
             members.push(("measured".into(), built.measured.clone()));
             members.push(("stated".into(), built.stated.clone()));
         }
-        J::Obj(members)
+        J::Obj(members.into())
     }
 
     /// The record of target `id` the JSON value `value` states.
@@ -231,9 +233,10 @@ impl TargetEntry {
         let J::Obj(members) = value else {
             return Err(Refusal::bad_request(format!("{whose} is a JSON object")));
         };
-        if let Some((other, _)) = members.iter().find(|(n, _)| {
-            !TARGET_MEMBERS.contains(&n.as_str()) && !BUILT_MEMBERS.contains(&n.as_str())
-        }) {
+        if let Some((other, _)) = members
+            .iter()
+            .find(|(n, _)| !TARGET_MEMBERS.contains(&&**n) && !BUILT_MEMBERS.contains(&&**n))
+        {
             return Err(Refusal::bad_request(format!(
                 "{} is not a member of {whose}",
                 quote(other)
@@ -247,7 +250,7 @@ impl TargetEntry {
         };
         let entry = match stated("entry")? {
             J::Null => None,
-            J::Str(entry) => Some(entry),
+            J::Str(entry) => Some(entry.into_owned()),
             other => {
                 return Err(Refusal::bad_request(format!(
                     "{whose} states an entry that is no text: {}",
@@ -339,7 +342,7 @@ fn target_entries(value: &J) -> Result<Vec<(String, TargetEntry)>, Refusal> {
         ));
     };
     if entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-        let ids: Vec<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
+        let ids: Vec<&str> = entries.iter().map(|(id, _)| &**id).collect();
         return Err(Refusal::bad_request(format!(
             "a unit description's targets are sorted by id and unique: {}",
             python_list(&ids)
@@ -347,7 +350,7 @@ fn target_entries(value: &J) -> Result<Vec<(String, TargetEntry)>, Refusal> {
     }
     entries
         .iter()
-        .map(|(id, entry)| Ok((id.clone(), TargetEntry::from_value(id, entry)?)))
+        .map(|(id, entry)| Ok((id.to_string(), TargetEntry::from_value(id, entry)?)))
         .collect()
 }
 

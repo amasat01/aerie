@@ -1,8 +1,8 @@
 //! What the host's facts start from: the machine the caller states for a build that is not for the machine running, the record
 //! the running machine reports (its instruction set and cache sizes) and the probe that asks it.
 use aerie_lowering::facts::{stated_closed, stated_size, stated_text, Failed};
-use aether_writers::contract::types::Caches;
-use aether_writers::contract::Json;
+use aether_contract::json::Json;
+use aether_contract::types::Caches;
 
 /// What the running machine reports: its instruction set (as the arm and x86 cards name it) and its cache sizes.
 pub struct Probe {

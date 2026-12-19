@@ -3,7 +3,7 @@
 //! folder for every process, a changed tree is a new folder, and the digest is a key term that needs no walk of the files.
 use crate::refusal::{Done, Refusal};
 use aerie_record::store::Layout;
-use rcore::sha256;
+use codec::sha256;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

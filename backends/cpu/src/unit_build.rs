@@ -5,8 +5,8 @@ use crate::{host_facts, host_state, Cpu};
 use aerie_lowering::backend::Backend;
 use aerie_lowering::facts::{self, CardSet, Failed};
 use aerie_lowering::tool::{self, facts_for, parse, refuse, strings, text, text_in};
-use aether_writers::contract::Json;
-use rcore::json::J;
+use aether_contract::json::Json;
+use codec::json::J;
 use std::path::Path;
 use toolkit::{wire, Toolkit};
 

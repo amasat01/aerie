@@ -7,7 +7,7 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
-use rcore::json::{self, J};
+use codec::json::{self, J};
 use std::path::Path;
 
 /// The facts file `name` of the backend folder `library`, parsed.

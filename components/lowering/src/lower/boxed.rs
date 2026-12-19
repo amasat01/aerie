@@ -2,8 +2,8 @@
 //! axis, and the box's shape. The IR facts (which axis, whether the kernel's control and commits are lane-local) come from the
 //! wing analysis; the lanes per thread come from the build card; the request states what rules a box out.
 use super::request::KernelRequest;
-use aether_writers::contract::types::{Role, SinkPolicy, ThreadBox, Walk};
-use aether_writers::refuse::{fault, Refusal};
+use aether_contract::refuse::{fault, Refusal};
+use aether_contract::types::{Role, SinkPolicy, ThreadBox, Walk};
 use raptor_ir::record::Ctx;
 use raptor_wings::boxing::choose_box;
 

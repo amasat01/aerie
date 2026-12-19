@@ -13,14 +13,15 @@ pub use super::request_members::{
 use super::unit_meta::{Contraction, DispatchCosts, PeerRecord, StepsPair, UnitMeta, Wire};
 use crate::facts;
 use aerie_record::description::Description;
-use aether_writers::contract::types::{
-    Access, Dtype, FoldForm, Guard, MapBits, Role, Scalar, SinkPolicy, Target, ThreadBox,
+use aether_contract::answer::RowPlane;
+use aether_contract::answer::{CompanionFact, Facts, StepFacts};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, unknown, Refusal};
+use aether_contract::types::{
+    Access, Dtype, FoldForm, Guard, MapBits, Role, Scalar, SinkPolicy, ThreadBox,
 };
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, unknown, Refusal};
-use aether_writers::unit::sums::RowPlane;
-use aether_writers::unit::{CompanionFact, Facts, StepFacts};
 use raptor_wings::blocks::LinalgForm;
+use rcore::integers::{self, IndexWidth};
 use std::fmt::Debug;
 
 /// A slot the caller declares for a kernel's walk: the role and name the slot is keyed on and its type.
@@ -285,9 +286,10 @@ pub struct KernelRequest {
     pub derivative: Option<DerivativeTag>,
     /// The planes the kernel reads before it writes them, sorted.
     pub reads_first: Vec<String>,
-    /// The width in bits of the index type the kernel's units are compiled with, when the front end states it: 32 or 64. Without
-    /// it the width follows from the extents the request names.
-    pub index_width: Option<i64>,
+    /// The index width the kernel states, when the front end states one: the width of its sample index, of the address type its
+    /// units are compiled with and of the planes that hold a sample number. A derived kernel takes its primal's. Every record the
+    /// backend writes reads the width through [`KernelRequest::kernel_index_width`].
+    pub index_width: Option<IndexWidth>,
     /// The planes the kernel stores once for the whole run (a parameter's gradient): no sample owns them; sorted.
     pub run_stores: Vec<String>,
     /// The planes of the refine entry, when the kernel declares a time step.
@@ -333,7 +335,22 @@ fn peer_read(json: &Json) -> Result<(Target, PeerRecord), Refusal> {
     Ok((target, PeerRecord::get(Some(record), "peer")?))
 }
 
+/// The index width of a kernel that states none: such a kernel runs at most 2^31 - 1 samples.
+const UNSTATED_INDEX_BITS: i64 = 32;
+
 impl KernelRequest {
+    /// The kernel's index width: the one it states, else 32 bits. The one place the width of a request is decided; its stage
+    /// facts, its walk declarations and the dtype of its planes that hold a sample number take it from here.
+    ///
+    /// # Errors
+    /// A refusal when the integer table has no index row of 32 bits, which a kernel that states no width takes.
+    pub fn kernel_index_width(&self) -> Result<IndexWidth, Refusal> {
+        match self.index_width {
+            Some(width) => Ok(width),
+            None => IndexWidth::of_bits(UNSTATED_INDEX_BITS).map_err(bad),
+        }
+    }
+
     /// The plane `plane` is the `kind` of, when the request states a relation of that kind for it.
     #[must_use]
     pub fn derived_from(&self, plane: &str, kind: RelationKind) -> Option<&str> {
@@ -400,11 +417,16 @@ fn written_facts(facts: &Facts) -> Json {
     ];
     for (key, name) in [
         ("persist_function", &facts.persist_function),
+        ("persist_gate", &facts.persist_gate),
         ("range_function", &facts.range_function),
+        ("range_gate", &facts.range_gate),
     ] {
         if let Some(name) = name {
             o.push((key.into(), Json::Str(name.clone())));
         }
+    }
+    if let Some(slot) = facts.fault_slot {
+        o.push(("fault_slot".into(), Json::Num(slot.to_string())));
     }
     if let Some(step) = &facts.step {
         o.push((
@@ -470,6 +492,18 @@ fn read_written_facts(json: &Json, symbol: String) -> Result<Facts, Refusal> {
         .opt("range_function")
         .map(|j| text_of(j, "range_function"))
         .transpose()?;
+    let persist_gate = k
+        .opt("persist_gate")
+        .map(|j| text_of(j, "persist_gate"))
+        .transpose()?;
+    let range_gate = k
+        .opt("range_gate")
+        .map(|j| text_of(j, "range_gate"))
+        .transpose()?;
+    let fault_slot = k
+        .opt("fault_slot")
+        .map(|j| int_of(j, "fault_slot"))
+        .transpose()?;
     k.done()?;
     Ok(Facts {
         symbol,
@@ -479,6 +513,9 @@ fn read_written_facts(json: &Json, symbol: String) -> Result<Facts, Refusal> {
         mix_planes,
         persist_function,
         range_function,
+        persist_gate,
+        range_gate,
+        fault_slot,
     })
 }
 
@@ -585,6 +622,15 @@ impl UnitSet {
     }
 }
 
+/// The kind of target a request names: what a library serves, what its companions are and what each facts answer is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// A host function, compiled for the machine the build runs on.
+    Host,
+    /// A device kernel.
+    Device,
+}
+
 /// The word a request uses for a kind of target: the one spelling [`target_of`] reads back.
 pub fn target_word(target: Target) -> &'static str {
     match target {
@@ -616,16 +662,37 @@ fn pick<T: Debug + Copy>(all: &[T], name: &str, what: &str) -> Result<T, Refusal
 
 /// The members of each closed set a request names, in declaration order.
 pub const SCALARS: [Scalar; 3] = [Scalar::Float64, Scalar::Float32, Scalar::Banded];
-/// The element types.
-pub const DTYPES: [Dtype; 7] = [
-    Dtype::F64,
-    Dtype::F32,
-    Dtype::I32,
-    Dtype::I64,
-    Dtype::Int32,
-    Dtype::Uint32,
-    Dtype::Bool,
-];
+/// The element type the IR names `name`: a real, `bool`, or a row of the integer table (`integers::of`); `None` for any other name.
+#[must_use]
+pub fn dtype_named(name: &str) -> Option<Dtype> {
+    match name {
+        "f64" => Some(Dtype::F64),
+        "f32" => Some(Dtype::F32),
+        "bool" => Some(Dtype::Bool),
+        _ => integers::of(name).map(|row| Dtype::integer(row.dtype)),
+    }
+}
+
+/// The request's spelling of an element type: the IR's name with its first letter in capitals (`F64`, `I32`, `Uint64`), as the
+/// other closed sets are spelled.
+fn dtype_word(dtype: &Dtype) -> Json {
+    let name = dtype.name();
+    let mut letters = name.chars();
+    Json::Str(letters.next().map_or_else(String::new, |first| {
+        first.to_ascii_uppercase().to_string() + letters.as_str()
+    }))
+}
+
+/// Reads an element type by its request spelling; a word that names no element type is refused naming it.
+fn dtype_of(json: &Json, key: &str) -> Result<Dtype, Refusal> {
+    let word = json.str().ok_or_else(|| wrong(key, "not a name"))?;
+    let mut letters = word.chars();
+    letters
+        .next()
+        .filter(char::is_ascii_uppercase)
+        .and_then(|first| dtype_named(&(first.to_ascii_lowercase().to_string() + letters.as_str())))
+        .ok_or_else(|| unknown(format!("member {word} of {key}")))
+}
 /// The slot roles.
 pub const ROLES: [Role; 9] = [
     Role::Mutable,
@@ -889,7 +956,7 @@ impl DeclaredSlot {
         let slot = DeclaredSlot {
             role: member_of(&ROLES, keys.req("role")?, "role")?,
             name: text_of(keys.req("name")?, "name")?,
-            dtype: member_of(&DTYPES, keys.req("dtype")?, "dtype")?,
+            dtype: dtype_of(keys.req("dtype")?, "dtype")?,
             shape: list_of(keys.req("shape")?, "shape", |n| int_of(n, "shape"))?,
             tag: keys.opt("tag").map(|t| text_of(t, "tag")).transpose()?,
             axes: keys
@@ -944,7 +1011,7 @@ impl DeclaredSlot {
         let mut o = vec![
             ("role".into(), name_of(&self.role)),
             ("name".into(), Json::Str(self.name.clone())),
-            ("dtype".into(), name_of(&self.dtype)),
+            ("dtype".into(), dtype_word(&self.dtype)),
             ("shape".into(), ints(&self.shape)),
         ];
         if let Some(tag) = &self.tag {
@@ -1019,15 +1086,13 @@ impl LaneAxis {
     }
 }
 
-/// The index width a request states: 32 or 64 bits, any other value is refused naming the two.
-fn index_width_read(json: &Json) -> Result<i64, Refusal> {
-    match json.int() {
-        Some(width @ (32 | 64)) => Ok(width),
-        _ => Err(wrong(
-            "index_width",
-            "the value is not one of the two widths, 32 or 64",
-        )),
-    }
+/// The index width a request states: a width of the integer table's index rows (32 or 64 bits), any other value refused naming
+/// the widths the table has.
+fn index_width_read(json: &Json) -> Result<IndexWidth, Refusal> {
+    let bits = json
+        .int()
+        .ok_or_else(|| wrong("index_width", "not an integer"))?;
+    IndexWidth::of_bits(bits).map_err(|why| wrong("index_width", &why))
 }
 
 /// The steps a request declares from its two keys: a count or `"auto"` (which needs `steps_max`), and the cap that only an auto
@@ -1387,7 +1452,7 @@ impl Settings {
                 .transpose()?,
             warps: match keys.opt("warps") {
                 Some(w) => in_range("warps", int_of(w, "warps")?, 1, i64::from(i32::MAX))?,
-                None => aether_writers::contract::types::DEFAULT_WARPS,
+                None => aether_contract::types::DEFAULT_WARPS,
             },
             team_threads: match keys.opt("team_threads") {
                 Some(t) => in_range(
@@ -1436,7 +1501,7 @@ impl Settings {
         if let Some(k) = self.fold_rows {
             o.push(("fold_rows".into(), Json::Num(k.to_string())))
         }
-        if self.warps != aether_writers::contract::types::DEFAULT_WARPS {
+        if self.warps != aether_contract::types::DEFAULT_WARPS {
             o.push(("warps".into(), Json::Num(self.warps.to_string())))
         }
         if self.team_threads != 0 {
@@ -1485,7 +1550,7 @@ impl KernelRequest {
             body: Body::read(keys.req("body")?)?,
             one_step: None,
             derived: vec![],
-            group: aether_writers::contract::types::DEFAULT_GROUP,
+            group: aether_contract::types::DEFAULT_GROUP,
             planes: vec![],
             settings: Settings::read(&Json::Obj(vec![]))?,
             image_format: keys
@@ -1582,7 +1647,7 @@ impl KernelRequest {
         if !self.planes.is_empty() {
             o.push(("planes".into(), texts(&self.planes)))
         }
-        if self.group != aether_writers::contract::types::DEFAULT_GROUP {
+        if self.group != aether_contract::types::DEFAULT_GROUP {
             o.push(("group".into(), Json::Num(self.group.to_string())))
         }
         match self.steps {
@@ -1692,7 +1757,7 @@ impl KernelRequest {
             o.push(("reads_first".into(), texts(&self.reads_first)))
         }
         if let Some(width) = self.index_width {
-            o.push(("index_width".into(), Json::Num(width.to_string())));
+            o.push(("index_width".into(), Json::Num(width.bits().to_string())));
         }
         if !self.run_stores.is_empty() {
             o.push(("run_stores".into(), texts(&self.run_stores)))
@@ -1999,9 +2064,37 @@ mod tests {
         let slot = DeclaredSlot {
             like: Some("bar_y".into()),
             winner_of: Some("bar_y_run".into()),
-            ..DeclaredSlot::lookup("bar_y_winner", Dtype::Uint32)
+            ..DeclaredSlot::lookup("bar_y_winner", Dtype::integer("uint32"))
         };
         assert_eq!(DeclaredSlot::read(&slot.write()).unwrap(), slot);
+    }
+
+    /// Oracle: the integer table, which has a `uint64` plane row: a winner plane of 64-bit lane numbers reads back as written, and a
+    /// dtype word that names no row is refused naming the word.
+    #[test]
+    fn a_winner_plane_of_64_bit_lane_numbers_reads_back_and_an_unknown_dtype_word_is_refused_by_name(
+    ) {
+        let slot = DeclaredSlot {
+            like: Some("bar_y".into()),
+            winner_of: Some("bar_y_run".into()),
+            ..DeclaredSlot::lookup("bar_y_winner", Dtype::integer("uint64"))
+        };
+        assert_eq!(DeclaredSlot::read(&slot.write()).unwrap(), slot);
+        let Json::Obj(members) = slot.write() else {
+            panic!("a slot is written as an object")
+        };
+        for word in ["Uint16", "uint64", "Integer"] {
+            let unknown = members
+                .iter()
+                .cloned()
+                .map(|(key, value)| match key.as_str() {
+                    "dtype" => (key, Json::Str(word.into())),
+                    _ => (key, value),
+                })
+                .collect();
+            let refused = DeclaredSlot::read(&Json::Obj(unknown)).unwrap_err();
+            assert!(refused.reason.contains(word), "{}", refused.reason);
+        }
     }
 
     #[test]
@@ -2041,7 +2134,7 @@ mod tests {
         );
         let why = docs.check_stated().unwrap_err().refusal();
         assert!(why.reason.contains("numbers.jsn"), "{}", why.reason);
-        assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
+        assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
         stated.cards = vec![("numbers.json".into(), "{}".into())];
         let numbered = stated.to_json().replace("\"{}\"", "{}");
         let why = KernelRequest::from_json(&numbered).unwrap_err();
@@ -2138,7 +2231,7 @@ mod tests {
             let mut bad = request();
             set(&mut bad.settings);
             let why = KernelRequest::from_json(&bad.to_json()).unwrap_err();
-            assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
+            assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
             assert!(
                 why.reason.contains(member) && why.reason.contains(value),
                 "{}",
@@ -2165,7 +2258,7 @@ mod tests {
             crate::lower::lower(&crate::testing::TestHost, ctx, &bad.to_json(), &dir).unwrap_err();
         // SAFETY: `ctx` came from this table's `ctx_new` and is freed once.
         unsafe { (table.ctx_free)(ctx.cast()) };
-        assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
+        assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
         assert!(
             why.reason.contains("sinks") && why.reason.contains('7'),
             "{}",
@@ -2244,7 +2337,7 @@ mod tests {
         unsafe { (table.ctx_free)(ctx.cast()) };
         assert_ne!(
             why.kind,
-            aether_writers::refuse::RefusalKind::Fault,
+            aether_contract::refuse::RefusalKind::Fault,
             "{}",
             why.reason
         );
@@ -2267,7 +2360,7 @@ mod tests {
             KernelRequest::from_json(&text(known)).unwrap();
         }
         let why = KernelRequest::from_json(&text("Float128")).unwrap_err();
-        assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
+        assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
         assert_eq!(why.reason, "not in this build: member Float128 of scalar");
     }
 
@@ -2507,7 +2600,7 @@ mod tests {
         assert!(KernelRequest::from_json(&chain.to_json()).is_ok());
         chain.body = Body::Chain(vec![member("a"), member("b"), member("a")]);
         let why = KernelRequest::from_json(&chain.to_json()).unwrap_err();
-        assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
+        assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
         assert!(why.reason.contains("named a"), "{}", why.reason);
     }
 

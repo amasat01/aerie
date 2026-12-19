@@ -7,7 +7,7 @@ description = "The records of a build, written once and compiled: the unit descr
 
 [dependencies]
 # the JSON reader and the digest the other crates of the tree already use; nothing is added to the tree
-rcore = { path = "../../../raptor/rs/core" }
+codec = { path = "../../../raptor/rs/codec" }
 
 [lints]
 workspace = true

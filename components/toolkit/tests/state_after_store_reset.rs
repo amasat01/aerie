@@ -12,7 +12,9 @@ fn stats_after_reset_are_all_zero_for_a_root_this_library_built_into() {
         ("FAKE_CXX", fake.to_str().unwrap()),
         ("PATH", "/bin:/usr/bin"),
     ]);
-    let tk = Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env).unwrap();
+    let tk = Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env)
+        .unwrap()
+        .with_library("the library under test");
     let root = dir.join("s");
     tk.build(&unit("u", "int x;"), &root).unwrap();
     tk.build(&unit("u", "int x;"), &root).unwrap();

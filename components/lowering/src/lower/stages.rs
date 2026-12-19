@@ -2,29 +2,30 @@
 //! run in sequence, and a kernel the host runs with interchanged loops has its wide values placed in scratch planes (shared by
 //! name across the stages). The IR decisions are the wing's; this module turns each stage into a pending unit and notes what the
 //! answer's stage block says of it.
+use rcore::integers::IndexWidth;
 use std::collections::BTreeSet;
 
 use super::active::{self, COUNT_PLANE, MAP_PLANE};
 use super::card::BuildNumbers;
 use super::meta_fill;
 use super::placed::{interchanged, place_sinks, place_unit};
-use super::request::{DeclaredSlot, KernelRequest, Member, PlaneFacts, DTYPES, ROLES};
+use super::request::{DeclaredSlot, KernelRequest, Member, PlaneFacts, ROLES};
 use super::stage_block::{
     CellRecord, KeyedRecord, KeysGrid, PlaneRecord, ScatterGrid, StageBlock, StageRecord,
     StageSpace, TeamRecord,
 };
 use super::unit_meta::UnitMeta;
-use super::unit_meta::{Body, Launch, SlotRole};
+use super::unit_meta::{Body, Launch, SlotRole, WireDtype};
 use super::{
-    canonical, corrected_pairs, corrections_of, finished_slot, ranked_pairs, typed_walk, Cards,
-    Pending, FINISHED_PLANE,
+    canonical, corrected_pairs, corrections_of, dtype_named, finished_slot, ranked_pairs,
+    typed_walk, Cards, Pending, FINISHED_PLANE,
 };
-use aether_writers::contract::types::Role;
-use aether_writers::contract::types::{
-    Active, Dtype, Form, Grid, KeyAxis, Scalar, Step, StepOp, Target, TeamShape, TeamStage, Walk,
+use crate::lower::request::Target;
+use aether_contract::refuse::{bad, fault, nib, Refusal};
+use aether_contract::types::Role;
+use aether_contract::types::{
+    Active, Dtype, Form, Grid, KeyAxis, Scalar, Step, StepOp, TeamShape, TeamStage, Walk,
 };
-use aether_writers::refuse::{bad, fault, nib, Refusal};
-use aether_writers::RxCtx;
 use raptor_ir::record::{Ctx, Fault};
 use raptor_wings::scatter;
 use raptor_wings::stages::Keyed;
@@ -85,8 +86,14 @@ fn warp_rows(request: &KernelRequest, card: &BuildNumbers) -> Vec<WarpEntry> {
 }
 
 /// What the split reads besides the IR: the request's settings and the deciding card's limits.
-pub(super) fn stage_facts(request: &KernelRequest, card: &BuildNumbers) -> StageFacts {
-    StageFacts {
+pub(super) fn stage_facts(
+    request: &KernelRequest,
+    card: &BuildNumbers,
+) -> Result<StageFacts, Refusal> {
+    // over an active set or a stated index set the launch runs some samples only: the inputs are compacted, and a row of a block
+    // sum no listed sample writes is read all the same
+    let over_set = request.kind.active_set || request.kind.lanes.is_some();
+    Ok(StageFacts {
         routed: request.settings.route_to_ordered || request.scalar == Scalar::Banded,
         serial: card.serial_lanes,
         team: TeamLimits {
@@ -100,12 +107,14 @@ pub(super) fn stage_facts(request: &KernelRequest, card: &BuildNumbers) -> Stage
             warp_threads: card.warp_size,
             warp_eigh: warp_rows(request, card),
         },
-        in_place: !request.kind.active_set && request.kind.lanes.is_none(),
+        in_place: !over_set,
+        active_set: over_set,
         scatter: (card.scatter_max_chunks, card.scatter_threads),
         // the planes that rank others and those that hold a correction are a kernel's declaration: `stage_facts_of` states them
         winners: vec![],
         companions: vec![],
-    }
+        index_width: request.kernel_index_width()?,
+    })
 }
 
 /// [`stage_facts`] with the relations the kernel declares: each plane that ranks another and each correction plane with the plane
@@ -115,12 +124,12 @@ pub(super) fn stage_facts_of(
     request: &KernelRequest,
     card: &BuildNumbers,
     declared: &[DeclaredSlot],
-) -> StageFacts {
-    StageFacts {
+) -> Result<StageFacts, Refusal> {
+    Ok(StageFacts {
         winners: ranked_pairs(declared),
         companions: corrected_pairs(declared),
-        ..stage_facts(request, card)
-    }
+        ..stage_facts(request, card)?
+    })
 }
 
 /// The units one pending unit lowers to.
@@ -134,7 +143,7 @@ fn one_unit(
     if unit.warp.is_some() {
         return Ok(vec![unit]);
     }
-    let facts = stage_facts_of(request, card, &unit.member.declared);
+    let facts = stage_facts_of(request, card, &unit.member.declared)?;
     // SAFETY: `ctx` is the live context the caller holds; nothing else reads it while the stages are made.
     let found = stages(unsafe { &mut *ctx }, &unit.member.sinks, &facts).map_err(wing)?;
     match found {
@@ -178,7 +187,8 @@ fn placement_wanted(
     (member, fused): (&Member, bool),
 ) -> Result<bool, Refusal> {
     let device = request.build_has(Target::Device) && !fused;
-    Ok(device || (card.interchanges_loops && interchanged(ctx, member)?))
+    Ok(device
+        || (card.interchanges_loops && interchanged(ctx, member, request.kernel_index_width()?)?))
 }
 
 /// What a placed whole kernel says of itself: one stage, its cells and the planes its placement made.
@@ -246,8 +256,9 @@ fn stage_declared(
     ctx: *mut Ctx,
     base: &Member,
     (stage_sinks, made): (&[u32], &[DeclaredSlot]),
+    width: IndexWidth,
 ) -> Result<Vec<DeclaredSlot>, Refusal> {
-    let (walk, _) = canonical(ctx, base)?;
+    let (walk, _) = canonical(ctx, base, width)?;
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let summed = raptor_wings::cells::walk_companions(unsafe { &*ctx }, walk).map_err(wing)?;
     let declared: Vec<DeclaredSlot> = base
@@ -262,7 +273,7 @@ fn stage_declared(
         declared: with_corrections(ctx, declared, (stage_sinks, made)),
         ..base.clone()
     };
-    member.declared.extend(finished_slot(ctx, &member));
+    member.declared.extend(finished_slot(ctx, &member, width));
     Ok(member.declared)
 }
 
@@ -311,10 +322,7 @@ fn cut_corrections(ctx: *mut Ctx, cut: &Cut) -> Result<Vec<DeclaredSlot>, Refusa
             Ok(DeclaredSlot {
                 role: Role::PlaneOut,
                 name: plane.clone(),
-                dtype: *DTYPES
-                    .iter()
-                    .find(|d| d.name() == node.dtype)
-                    .ok_or_else(missing)?,
+                dtype: dtype_named(&node.dtype).ok_or_else(missing)?,
                 shape: node.shape.clone(),
                 tag: node.tag.clone(),
                 axes: super::axes_of(&raptor_ir::value::text_val(
@@ -337,18 +345,19 @@ fn unheld_compensations(
     ctx: *mut Ctx,
     whole: &Member,
     stages: &[Pending],
+    width: IndexWidth,
 ) -> Result<BTreeSet<String>, Refusal> {
-    let (walk, _) = canonical(ctx, whole)?;
+    let (walk, _) = canonical(ctx, whole, width)?;
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let summed = raptor_wings::cells::walk_companions(unsafe { &*ctx }, walk).map_err(wing)?;
-    let keyed = aether_writers::ir::analysis::companions(ctx as *mut RxCtx, walk)?;
+    let keyed = aether_writers::ir::analysis::companions(super::door_ctx(ctx), walk)?;
     let mut unheld: BTreeSet<String> = summed
         .into_iter()
         .map(|(_, plane)| plane)
         .chain(keyed.into_iter().map(|(plane, _)| plane))
         .collect();
     for stage in stages {
-        let (walk, _) = canonical(ctx, &stage.member)?;
+        let (walk, _) = canonical(ctx, &stage.member, width)?;
         for slot in typed_walk(ctx, walk)?.slots {
             unheld.remove(&slot.name);
         }
@@ -364,7 +373,7 @@ fn drop_planes(walk: &mut Walk, names: &BTreeSet<String>) {
         .filter(|slot| names.contains(&slot.name))
         .flat_map(|slot| {
             let open = slot.axes.iter().flatten().filter(|a| a.extent.is_none());
-            open.map(|a| aether_writers::unit::extent_name(&slot.name, &a.label))
+            open.map(|a| aether_contract::names::extent_name(&slot.name, &a.label))
         })
         .collect();
     walk.slots
@@ -388,7 +397,7 @@ pub(super) fn source_unit(
             .retain(|slot| slot.name != MAP_PLANE && slot.name != COUNT_PLANE);
         member.declared.extend(active::index_planes(request));
     }
-    let (walk, digest) = canonical(ctx, &member)?;
+    let (walk, digest) = canonical(ctx, &member, request.kernel_index_width()?)?;
     let mut typed = typed_walk(ctx, walk)?;
     drop_planes(&mut typed, unlisted);
     let mut slots = meta_fill::slots(ctx, walk, &typed, request)?;
@@ -451,30 +460,42 @@ fn own_planes(member: &Member) -> Vec<&DeclaredSlot> {
         .collect()
 }
 
-/// The scratch plane the run makes for the own plane `slot`: one value per element of the plane it takes its extents from, a
-/// winner plane holding all ones (the largest unsigned lane number) before any lane claims an element.
+/// The scratch plane the run makes for the own plane `slot`, of the slot's own element type: one value per element of the plane it
+/// takes its extents from, a winner plane holding all ones (the largest unsigned lane number) before any lane claims an element.
 fn own_scratch(slot: &DeclaredSlot) -> Result<PlaneRecord, Refusal> {
-    let dtype = match slot.dtype {
-        Dtype::Int32 | Dtype::Uint32 => "int32",
-        Dtype::F64 | Dtype::F32 => "real",
-        other => {
-            return Err(nib(format!(
-                "{}: a plane the run makes of type {}",
+    let refused = || {
+        nib(format!(
+            "{}: a plane the run makes of type {}",
+            slot.name,
+            slot.dtype.name()
+        ))
+    };
+    let dtype = match &slot.dtype {
+        Dtype::F64 | Dtype::F32 => WireDtype::Real,
+        other => WireDtype::of_integer(other.name())
+            .map(|(wire, _)| wire)
+            .ok_or_else(refused)?,
+    };
+    let fill = match &slot.winner_of {
+        Some(ranked) => Some(dtype.all_ones().ok_or_else(|| {
+            bad(format!(
+                "{}: the winner plane of {ranked} holds lane numbers, an unsigned integer, not {}",
                 slot.name,
-                other.name()
-            )))
-        }
+                dtype.word()
+            ))
+        })?),
+        None => None,
     };
     Ok(PlaneRecord {
         name: slot.name.clone(),
-        dtype: dtype.to_string(),
+        dtype: dtype.word().to_string(),
         per_lane: 1,
         layout: None,
         keys: None,
         per_target: slot.like.clone(),
         once: false,
         wide: false,
-        fill: slot.winner_of.as_ref().map(|_| -1),
+        fill,
     })
 }
 
@@ -487,7 +508,12 @@ fn wide_wanted(
 ) -> Result<bool, Refusal> {
     let mut wide = false;
     for stage in cut.stages.iter().filter(|stage| stage.team.is_none()) {
-        let declared = stage_declared(ctx, &unit.member, (&stage.sinks, made))?;
+        let declared = stage_declared(
+            ctx,
+            &unit.member,
+            (&stage.sinks, made),
+            request.kernel_index_width()?,
+        )?;
         let member = Member {
             sinks: stage.sinks.clone(),
             declared,
@@ -555,7 +581,12 @@ fn staged(
                 held.extend(read_slots(ctx, &spec.reads)?);
                 with_corrections(ctx, held, (&stage.sinks, &made))
             }
-            _ => stage_declared(ctx, &unit.member, (&stage.sinks, &made))?,
+            _ => stage_declared(
+                ctx,
+                &unit.member,
+                (&stage.sinks, &made),
+                request.kernel_index_width()?,
+            )?,
         };
         out.push(Pending {
             member: Member {
@@ -591,7 +622,7 @@ fn staged(
         });
     }
     if cut.stages.len() > 1 {
-        let unheld = unheld_compensations(ctx, &unit.member, &out)?;
+        let unheld = unheld_compensations(ctx, &unit.member, &out, request.kernel_index_width()?)?;
         let source = source_unit(ctx, request, &unit.member, &unheld)?;
         if let Some(note) = out.first_mut().and_then(|first| first.note.as_mut()) {
             note.source = Some(source);
@@ -752,10 +783,7 @@ fn read_slots(ctx: *mut Ctx, reads: &[u32]) -> Result<Vec<DeclaredSlot>, Refusal
                     .find(|r| r.name() == role)
                     .ok_or_else(missing)?,
                 name: context.str_field(leaf, "name").map_err(wing)?,
-                dtype: *DTYPES
-                    .iter()
-                    .find(|d| d.name() == node.dtype)
-                    .ok_or_else(missing)?,
+                dtype: dtype_named(&node.dtype).ok_or_else(missing)?,
                 shape: node.shape.clone(),
                 tag: node.tag.clone(),
                 axes: super::axes_of(&raptor_ir::value::text_val(
@@ -939,8 +967,9 @@ mod tests {
             None,
         );
         let with = Pending::of(whole, None);
-        let unheld = unheld_compensations(ctx, whole, &[without]).unwrap();
-        let held = unheld_compensations(ctx, whole, &[with]).unwrap();
+        let index_width = request.kernel_index_width().unwrap();
+        let unheld = unheld_compensations(ctx, whole, &[without], index_width).unwrap();
+        let held = unheld_compensations(ctx, whole, &[with], index_width).unwrap();
         let all = source_unit(ctx, &request, whole, &BTreeSet::new()).unwrap();
         let source = source_unit(ctx, &request, whole, &unheld).unwrap();
         // SAFETY: `ctx` is the live context made above and is not used after.
@@ -1005,6 +1034,63 @@ mod tests {
                 launch.active_count_slot
             ),
             (None, None, None, None)
+        );
+    }
+
+    /// Oracle: the integer table (an unsigned plane of 32 bits holds at most 2^32 - 1, all ones; one of 64 bits has 64 one bits,
+    /// which the wire's signed 64-bit fill reads as -1) and the specification (a winner plane holds lane numbers, unsigned).
+    #[test]
+    fn a_winner_plane_the_run_makes_is_its_own_unsigned_dtype_filled_with_all_ones() {
+        let winner = DeclaredSlot {
+            like: Some("y".into()),
+            winner_of: Some("y".into()),
+            ..DeclaredSlot::lookup("y_winner", Dtype::integer("uint32"))
+        };
+        let made = own_scratch(&winner).unwrap();
+        assert_eq!(
+            (made.dtype.as_str(), made.fill),
+            ("uint32", Some(4_294_967_295))
+        );
+        let plain = DeclaredSlot {
+            like: Some("y".into()),
+            ..DeclaredSlot::lookup("y_count", Dtype::integer("int32"))
+        };
+        assert_eq!(own_scratch(&plain).unwrap().dtype, "int32");
+        assert_eq!(own_scratch(&plain).unwrap().fill, None);
+        let real = DeclaredSlot {
+            dtype: Dtype::F64,
+            ..winner
+        };
+        let why = own_scratch(&real).unwrap_err().reason;
+        assert!(
+            why.contains("y_winner") && why.contains("unsigned"),
+            "{why}"
+        );
+        assert_eq!(WireDtype::Uint64.all_ones(), Some(-1));
+        assert_eq!(WireDtype::Uint32.all_ones(), Some(i64::from(u32::MAX)));
+        assert_eq!(WireDtype::Int32.all_ones(), None);
+    }
+
+    /// Oracle: the closed set of the wire: every dtype has one word, and the word reads back to it.
+    #[test]
+    fn every_wire_dtype_has_one_word_that_reads_back_to_it() {
+        for dtype in WireDtype::ALL {
+            assert_eq!(WireDtype::of_word(dtype.word()), Some(*dtype));
+        }
+        assert_eq!(WireDtype::of_word("uint"), None);
+    }
+
+    /// Oracle: the specification: a plane of sample numbers is uint32 at an index width of 32 bits and uint64 at 64.
+    #[test]
+    fn a_plane_of_sample_numbers_takes_the_unsigned_dtype_of_the_index_width() {
+        let width = |bits| rcore::integers::IndexWidth::of_bits(bits).unwrap();
+        assert_eq!(
+            super::super::sample_plane(width(32)),
+            Dtype::integer("uint32")
+        );
+        assert_eq!(
+            super::super::sample_plane(width(64)),
+            Dtype::integer("uint64")
         );
     }
 }

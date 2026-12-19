@@ -427,6 +427,15 @@ int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out)
         return refuse(NULL, out, RX_REFUSED, "door_number", "open",
             "the library speaks backend door %u, this binding speaks %d", abi, OB_ABI);
     }
+    /* the manifest's name is the one a backend goes by; a library that states another is refused,
+       so ob_name answers both */
+    if (!table->name || strcmp(table->name, name) != 0) {
+        char stated[64];
+        snprintf(stated, sizeof stated, "%s", table->name ? table->name : "");
+        dlclose(handle);
+        return refuse(NULL, out, RX_REFUSED, "", "open", "%s states the name %s, its manifest %s",
+            path, stated, name);
+    }
     ob_backend* made = calloc(1, sizeof *made);
     if (!made) {
         dlclose(handle);
@@ -436,7 +445,7 @@ int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out)
     made->handle = handle;
     made->table  = table;
     atomic_init(&made->word, 0);
-    snprintf(made->name, sizeof made->name, "%s", table->name ? table->name : "");
+    snprintf(made->name, sizeof made->name, "%s", name);
     snprintf(made->identity, sizeof made->identity, "%s", table->identity ? table->identity : "");
     *lib = made;
     *out = &EMPTY;

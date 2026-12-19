@@ -168,7 +168,9 @@ const ob_table* aerie_v1(void);
    <folder>/libaerie_<name>.dylib (.so on Linux), and reads its entry table. On success *lib is the
    handle and the answer is EMPTY; on refusal *lib is NULL. A folder without that file is refused
    naming both ("open: <folder> holds no libaerie_<name>.dylib"), and so are a refused manifest, a
-   missing aerie_v1 and, with code door_number, a library of another door number. lib NULL is
+   missing aerie_v1, a library that states another name than its manifest ("open: <file> states
+   the name <stated>, its manifest <name>") and, with code door_number, a library of another door
+   number. lib NULL is
    refused "open: no place for the handle" and folder NULL "open: no folder given". */
 int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out);
 
@@ -181,7 +183,8 @@ int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out);
    the answer is EMPTY. */
 int32_t ob_close(ob_backend* lib, ob_answer** out);
 
-/* The library's name (for example "cpu"), the loader's copy: valid for the process, also after
+/* The backend's name (for example "cpu"): its manifest's, which its library states too (ob_open
+   refuses one that states another). The loader's copy: valid for the process, also after
    ob_close. NULL for lib NULL. */
 const char* ob_name(const ob_backend* lib);
 

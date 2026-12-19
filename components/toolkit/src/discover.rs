@@ -7,8 +7,8 @@ use crate::registry::{names, Grammar};
 use crate::run;
 use crate::shellwords;
 use crate::wire;
-use rcore::json::J;
-use rcore::sha256;
+use codec::json::J;
+use codec::sha256;
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -176,7 +176,7 @@ pub fn find(spec: &J, env: &Env, answers: &Answers, grammars: &[(&str, Grammar)]
         let swap = swap_of(spec, env, name)?;
         if matches!(swap, Some(Swap::Prefer)) {
             machine.replaced.push((
-                name.clone(),
+                name.to_string(),
                 "the environment selects the runtime compile".into(),
             ));
             continue;
@@ -186,8 +186,8 @@ pub fn find(spec: &J, env: &Env, answers: &Answers, grammars: &[(&str, Grammar)]
             Err(reason) => Err(reason),
         };
         match (found, swap) {
-            (Ok(tool), _) => machine.tools.push((name.clone(), tool)),
-            (Err(reason), Some(Swap::Allow)) => machine.replaced.push((name.clone(), reason)),
+            (Ok(tool), _) => machine.tools.push((name.to_string(), tool)),
+            (Err(reason), Some(Swap::Allow)) => machine.replaced.push((name.to_string(), reason)),
             (Err(reason), _) => missing.push(reason),
         }
     }
@@ -574,15 +574,24 @@ pub fn child_env(spec: &J, env: &Env, machine: &Machine) -> Done<HashMap<String,
             }
         }
     }
+    // a tool the runtime compile replaced is not used, so the child needs neither its folder nor its root
+    let replaced = |name: &str| machine.replaced.iter().any(|(tool, _)| tool == name);
     for name in wire::texts(rules, "path_prepend", "process_env")? {
+        if replaced(&name) {
+            continue;
+        }
         let dir = tool_dir(machine, &name)?;
         let old = vars.get("PATH").cloned().unwrap_or_default();
         vars.insert("PATH".into(), format!("{}:{old}", dir.display()));
     }
     for (var, name) in rules.get("root_of").map_or(&[][..], J::obj) {
-        let dir = tool_dir(machine, name.str().unwrap_or(""))?;
+        let name = name.str().unwrap_or("");
+        if replaced(name) {
+            continue;
+        }
+        let dir = tool_dir(machine, name)?;
         let root = dir.parent().unwrap_or(&dir);
-        vars.insert(var.clone(), root.display().to_string());
+        vars.insert(var.to_string(), root.display().to_string());
     }
     Ok(vars)
 }
@@ -636,6 +645,29 @@ mod tests {
             without_flags("-O2 -hostbin /x/g++ --compiler-bindir=/y -g", &flags),
             "-O2 -g"
         );
+    }
+
+    #[test]
+    fn a_tool_the_runtime_compile_replaces_is_not_asked_for_by_the_child_environment() {
+        // the environment forces the runtime compile, so the compiler is replaced and never found; the variables of a child
+        // process are still made, without the compiler's folder or root
+        let spec = wire::parse(
+            "a tool table",
+            r#"{"passed_variables": ["PATH"], "tools": {"compiler": {"names": ["no-such-compiler"]}},
+                "runtime_compile": {"replaces": "compiler", "force": {"env": "FORCE", "tool": "tool", "runtime": "runtime"}},
+                "process_env": {"path_prepend": ["compiler"], "root_of": {"KIT_PATH": "compiler"}}}"#,
+        )
+        .expect("the table reads");
+        let env = Env::from_pairs(&[("PATH", "/bin"), ("FORCE", "runtime")]);
+        let machine = find(&spec, &env, &Answers::default(), &[]).expect("discovery");
+        assert!(
+            machine.tool("compiler").is_none()
+                && machine.replaced.iter().any(|(name, _)| name == "compiler")
+        );
+        let vars =
+            child_env(&spec, &env, &machine).expect("the child environment of a replaced tool");
+        assert_eq!(vars.get("PATH").map(String::as_str), Some("/bin"));
+        assert!(!vars.contains_key("KIT_PATH"));
     }
 
     #[test]

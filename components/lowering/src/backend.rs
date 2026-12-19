@@ -3,16 +3,17 @@
 use crate::facts::{CardSet, Failed};
 use crate::lower::card::TargetCards;
 use crate::lower::request::KernelRequest;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::Json;
-use aether_writers::refuse::{Refusal, RefusalKind};
-use aether_writers::{HostSource, RxCtx};
+use crate::lower::request::Target;
+use aether_contract::json::Json;
+use aether_contract::refuse::{Refusal, RefusalKind};
+use aether_writers::unit::entry::Written;
+use raptor_door::safe::RxCtxPtr;
 use std::ffi::CStr;
 use std::path::Path;
 use toolkit::Toolkit;
 
 /// The writer a backend renders its unit with.
-pub type Renderer = fn(*mut RxCtx, u32, &str) -> Result<HostSource, Refusal>;
+pub type Renderer = fn(RxCtxPtr, u32, &[u8]) -> Result<Written, Refusal>;
 
 /// A backend library: the one target it serves, its data documents, its machine facts and its writer.
 pub trait Backend: Default + Sync + 'static {

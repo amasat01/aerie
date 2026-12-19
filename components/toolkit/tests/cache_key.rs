@@ -2,8 +2,8 @@
 //! tree is a miss; a touched file and a repeated question are not. The compiler runs in a stated environment, which the key holds.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{fake_compiler, member, one_tool_table, runs, scratch, script};
-use rcore::json::J;
 use std::fs;
 use std::path::Path;
 use toolkit::{wire, Env, HeaderTree, Toolkit};
@@ -14,7 +14,9 @@ fn toolkit(dir: &Path, trees: &[HeaderTree]) -> Toolkit {
         ("FAKE_CXX", dir.join("fakecc").to_str().unwrap()),
         ("PATH", "/bin:/usr/bin"),
     ]);
-    Toolkit::new(&one_tool_table("FAKE_CXX"), trees, env).unwrap()
+    Toolkit::new(&one_tool_table("FAKE_CXX"), trees, env)
+        .unwrap()
+        .with_library("the library under test")
 }
 
 /// The build request of a unit with the flags `extra` and an include folder of the tree `t`.
@@ -228,6 +230,7 @@ fn toolkit_under(dir: &Path, more: &[(&str, &str)]) -> Toolkit {
         Env::from_pairs(&pairs),
     )
     .unwrap()
+    .with_library("the library under test")
 }
 
 /// What the object of a build says its compiler saw.
@@ -270,7 +273,9 @@ fn machine_key(dir: &Path, table: &str, vars: &[(&str, &str)]) -> String {
     let compiler = dir.join("fakecc");
     let mut pairs = vec![("FAKE_CXX", compiler.to_str().unwrap())];
     pairs.extend_from_slice(vars);
-    let tk = Toolkit::new(table, &[], Env::from_pairs(&pairs)).unwrap();
+    let tk = Toolkit::new(table, &[], Env::from_pairs(&pairs))
+        .unwrap()
+        .with_library("the library under test");
     member(&tk.machine(&kept_ask(dir)).unwrap(), "key")
         .str()
         .unwrap()
@@ -305,6 +310,7 @@ fn a_table_that_states_no_passed_variables_is_refused_by_name() {
     let table = r#"{"tools":{"compiler":{"rules":[{"env":"FAKE_CXX","required":true}]}}}"#;
     let refused = Toolkit::new(table, &[], Env::from_pairs(&[("FAKE_CXX", "/bin/true")]))
         .unwrap()
+        .with_library("the library under test")
         .machine("{\"key_terms\":[\"k\"]}")
         .unwrap_err();
     assert!(
@@ -451,4 +457,85 @@ fn a_header_folder_named_by_path_is_keyed_by_what_is_in_it() {
     assert!(!hit(&tk
         .build(&request_with(&places, true), &store)
         .unwrap()));
+}
+
+/// A toolkit over the compiler `fakecc` of `dir` that belongs to the library `identity`.
+fn toolkit_of(dir: &Path, identity: &str) -> Toolkit {
+    let env = Env::from_pairs(&[
+        ("FAKE_CXX", dir.join("fakecc").to_str().unwrap()),
+        ("PATH", "/bin:/usr/bin"),
+    ]);
+    Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env)
+        .unwrap()
+        .with_library(identity)
+}
+
+/// The link request of the parts `parts` (build answers) with the fake compiler as the linker.
+fn link_request(parts: &[&str]) -> String {
+    let template = wire::strs(&["{compiler}", "{objects}", "-o", "{output}"]);
+    wire::render(&wire::obj(vec![
+        ("name", wire::s("l")),
+        (
+            "parts",
+            J::Arr(
+                parts
+                    .iter()
+                    .map(|p| wire::parse("a part", p).unwrap())
+                    .collect(),
+            ),
+        ),
+        (
+            "link",
+            wire::obj(vec![("linux", template.clone()), ("macos", template)]),
+        ),
+    ]))
+}
+
+#[test]
+fn the_library_identity_is_the_first_key_term_of_a_unit_and_a_link_slot() {
+    let dir = scratch("key_library");
+    fake_compiler(&dir, "fakecc");
+    let store = dir.join("store");
+    let (one, other) = (
+        toolkit_of(&dir, "library one"),
+        toolkit_of(&dir, "library two"),
+    );
+    let unit = common::unit("u", "int x;");
+    let first = one.build(&unit, &store).unwrap();
+    let again = one.build(&unit, &store).unwrap();
+    let elsewhere = other.build(&unit, &store).unwrap();
+    assert!(hit(&again), "the same library and request is the same slot");
+    assert!(!hit(&elsewhere), "another library is served its own unit");
+    assert_ne!(member(&first, "key").str(), member(&elsewhere, "key").str());
+    let linked = one.link(&link_request(&[&first]), &store).unwrap();
+    let relinked = one.link(&link_request(&[&first]), &store).unwrap();
+    let linked_elsewhere = other.link(&link_request(&[&first]), &store).unwrap();
+    assert!(hit(&relinked));
+    assert!(
+        !hit(&linked_elsewhere),
+        "another library is served its own link"
+    );
+    assert_ne!(
+        member(&linked, "key").str(),
+        member(&linked_elsewhere, "key").str()
+    );
+}
+
+#[test]
+fn a_toolkit_that_states_no_library_identity_keys_no_slot() {
+    let dir = scratch("key_no_library");
+    fake_compiler(&dir, "fakecc");
+    let env = Env::from_pairs(&[
+        ("FAKE_CXX", dir.join("fakecc").to_str().unwrap()),
+        ("PATH", "/bin:/usr/bin"),
+    ]);
+    let tk = Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env).unwrap();
+    let refused = tk
+        .build(&common::unit("u", "int x;"), &dir.join("store"))
+        .unwrap_err();
+    assert!(
+        refused.message.contains("no library identity"),
+        "{}",
+        refused.message
+    );
 }

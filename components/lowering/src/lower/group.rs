@@ -5,10 +5,10 @@ use super::meta_fill::Parts;
 use super::real_bytes;
 use super::request::DeclaredSlot;
 use super::unit_meta as m;
-use aether_writers::contract::types::{Dtype, Role, Scalar};
-use aether_writers::refuse::{bad, fault, not_written, Refusal};
-use aether_writers::spell::group::{key_order_slot, key_starts_slot, scratch_slot, work_array};
-use aether_writers::unit::group::{hoisted_planes, work_arrays};
+use crate::writer_core::{group_planes, GroupPlanes, HoistedPlane, WorkArray};
+use aether_contract::names::{key_order_slot, key_starts_slot, scratch_slot, work_array};
+use aether_contract::refuse::{bad, fault, not_written, Refusal};
+use aether_contract::types::{Dtype, Role, Scalar};
 use raptor_ir::record::Ctx;
 use raptor_ir::value::{text_val, Val};
 
@@ -78,12 +78,16 @@ fn axis_pairs(value: &Val, what: &str) -> Result<Vec<(String, Option<i64>)>, Ref
         .collect()
 }
 
-/// The wire type of a scratch scalar and its width in bytes: a float is the unit's real, a whole number keeps its own width.
+/// The wire type of a scratch scalar and its width in bytes: a float is the unit's real, an index integer the wire of its row in
+/// the integer table.
 fn scalar_of(dtype: &str, scalar: Scalar, name: &str) -> Result<(m::WireDtype, i64), Refusal> {
     match dtype {
         "f64" | "f32" => Ok((m::WireDtype::Real, real_bytes(scalar))),
-        "i64" => Ok((m::WireDtype::Int64, 8)),
-        "i32" => Ok((m::WireDtype::Int32, 4)),
+        index @ ("i64" | "i32") => m::WireDtype::of_integer(index).ok_or_else(|| {
+            fault(format!(
+                "scratch '{name}': the integer dtype {index} has no wire type in the integer table"
+            ))
+        }),
         "bool" => Ok((m::WireDtype::Bool, 1)),
         other => Err(not_written(format!(
             "scratch '{name}' of type {other}: a scratch of this type is not written"
@@ -132,12 +136,17 @@ fn scratch_planes(ctx: &Ctx, group: u32, scalar: Scalar) -> Result<Vec<m::GroupS
         .collect()
 }
 
-/// The scratch entries of the group: its authored planes, then the work array of each group-wide reduce or scan, each held
-/// locally until `realise` says otherwise.
-fn entries(ctx: *mut Ctx, group: u32, scalar: Scalar) -> Result<Vec<m::GroupScratch>, Refusal> {
+/// The scratch entries of the group: its authored planes, then the work array `work` of each group-wide reduce or scan, each
+/// held locally until `realise` says otherwise.
+fn entries(
+    ctx: *mut Ctx,
+    group: u32,
+    work: &[WorkArray],
+    scalar: Scalar,
+) -> Result<Vec<m::GroupScratch>, Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let mut entries = scratch_planes(unsafe { &*ctx }, group, scalar)?;
-    for work in work_arrays(ctx.cast(), group)? {
+    for work in work {
         let name = work_array(work.node);
         let (dtype, width) = scalar_of(&work.dtype, scalar, &name)?;
         entries.push(m::GroupScratch {
@@ -333,7 +342,15 @@ pub(super) fn record(parts: &Parts) -> Result<Option<m::Group>, Refusal> {
         }
         other => return Err(fault(format!("a group of membership {other}"))),
     };
-    let mut scratch = entries(parts.ctx, group, parts.request.scalar)?;
+    let GroupPlanes {
+        work_arrays,
+        hoisted_planes,
+    } = group_planes(
+        super::door_ctx(parts.ctx),
+        &parts.pending.member.sinks,
+        group,
+    )?;
+    let mut scratch = entries(parts.ctx, group, &work_arrays, parts.request.scalar)?;
     let realised = realise(&scratch, parts.card);
     for (plane, realised) in scratch.iter_mut().zip(realised) {
         let held = realised == m::ScratchRealisation::Plane;
@@ -360,7 +377,7 @@ pub(super) fn record(parts: &Parts) -> Result<Option<m::Group>, Refusal> {
             )));
         }
     }
-    let distinct_slots = distinct_slots(parts, group)?;
+    let distinct_slots = distinct_slots(parts, &hoisted_planes)?;
     Ok(Some(m::Group {
         membership,
         phases: whole(
@@ -388,7 +405,10 @@ fn entries_among(
 ) -> Result<Vec<m::GroupScratch>, Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     match group_of(unsafe { &*ctx }, sinks) {
-        Some(group) => entries(ctx, group, scalar),
+        Some(group) => {
+            let planes = group_planes(super::door_ctx(ctx), sinks, group)?;
+            entries(ctx, group, &planes.work_arrays, scalar)
+        }
         None => Ok(vec![]),
     }
 }
@@ -422,8 +442,14 @@ pub(super) fn plane_slots(
     let record = unsafe { &*ctx };
     if let Some(group) = group_of(record, sinks) {
         if matches!(fact(record, group, "membership")?, Val::Str(kind) if kind == "key") {
-            slots.push(DeclaredSlot::lookup(&key_order_slot(), Dtype::Int32));
-            slots.push(DeclaredSlot::lookup(&key_starts_slot(), Dtype::Int32));
+            slots.push(DeclaredSlot::lookup(
+                &key_order_slot(),
+                Dtype::integer("int32"),
+            ));
+            slots.push(DeclaredSlot::lookup(
+                &key_starts_slot(),
+                Dtype::integer("int32"),
+            ));
         }
     }
     let held: Result<Vec<DeclaredSlot>, Refusal> = entries_among(ctx, sinks, scalar)?
@@ -432,8 +458,8 @@ pub(super) fn plane_slots(
             let dtype = match plane.dtype {
                 m::WireDtype::Real if scalar == Scalar::Float32 => Dtype::F32,
                 m::WireDtype::Real => Dtype::F64,
-                m::WireDtype::Int64 => Dtype::I64,
-                m::WireDtype::Int32 => Dtype::Int32,
+                m::WireDtype::Int64 => Dtype::integer("i64"),
+                m::WireDtype::Int32 => Dtype::integer("int32"),
                 m::WireDtype::Bool => Dtype::Bool,
                 other => {
                     return Err(fault(format!(
@@ -448,12 +474,11 @@ pub(super) fn plane_slots(
     Ok(slots)
 }
 
-/// The slots of the planes the host text reaches through restrict pointers, from the writers' own decision
-/// (`aether_writers::unit::group::hoisted_planes`), in slot order. A written plane is the slot of that name that the unit writes.
-fn distinct_slots(parts: &Parts, group: u32) -> Result<Vec<usize>, Refusal> {
-    let hoisted = hoisted_planes(parts.ctx.cast(), &parts.pending.member.sinks, group)?;
+/// The slots of the planes `hoisted` the host text reaches through restrict pointers, the writers' own decision, in slot order. A
+/// written plane is the slot of that name that the unit writes.
+fn distinct_slots(parts: &Parts, hoisted: &[HoistedPlane]) -> Result<Vec<usize>, Refusal> {
     let mut slots = vec![];
-    for plane in &hoisted {
+    for plane in hoisted {
         let found = parts.typed.slots.iter().position(|slot| {
             slot.name == plane.name
                 && if plane.written {
@@ -484,10 +509,11 @@ mod tests {
     use super::*;
     use crate::facts::CardSet;
     use crate::lower::card::TargetCards;
+    use crate::lower::request::Target;
     use crate::lower::request::{LaneAxis, Member};
     use crate::testing::{load_cards, shipped, TestDevice, TestHost, ALL_CARDS};
-    use aether_writers::contract::types::{Scalar, Target};
-    use aether_writers::refuse::RefusalKind;
+    use aether_contract::refuse::RefusalKind;
+    use aether_contract::types::Scalar;
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
     use raptor_ir::dump::rx_load;
 
@@ -609,7 +635,7 @@ mod tests {
         };
         let request = &request;
         let pending = Pending::of(member, None);
-        let (walk, digest) = canonical(ctx, member)?;
+        let (walk, digest) = canonical(ctx, member, request.kernel_index_width()?)?;
         let typed = typed_walk(ctx, walk)?;
         let found = record(&Parts {
             ctx,
@@ -624,6 +650,7 @@ mod tests {
             typed: &typed,
             texts: &[],
             route: cards.contraction_route(request)?,
+            defines: &[], // no texts: no image facts
         })?;
         let slots = typed
             .slots

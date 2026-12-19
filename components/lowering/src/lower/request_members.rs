@@ -2,8 +2,8 @@
 //! planes it reads before it writes them, the lanes of a fused entry, and what each build ask copies from the request. The
 //! lowering decides nothing from them; it copies them into the description and the build asks.
 use super::request::{list_of, text_of, texts, wrong, DeclaredSlot};
-use aether_writers::contract::Json;
-use aether_writers::refuse::{bad, Refusal};
+use aether_contract::json::Json;
+use aether_contract::refuse::{bad, Refusal};
 
 /// The kinds of derivative a kernel can be.
 const DERIVATIVE_KINDS: [&str; 2] = ["Vjp", "Jvp"];
@@ -50,9 +50,8 @@ pub struct BuildAsk {
     pub block: Option<i64>,
 }
 
-/// The macros that set the width of the address type, which the unit states and a user's define must not.
-const ADDRESS_WIDTH_MACROS: [&str; 3] =
-    ["RAPTOR_ADDRESS_BITS", "AETHER_INDEX_T", "EAGLE_ABI_INDEX_T"];
+/// The one macro that sets the width of the address type, which the unit states and a user's define must not.
+const ADDRESS_WIDTH_MACRO: &str = "RAPTOR_ADDRESS_BITS";
 
 /// Refuses a define that names no macro, and one that sets the address width: the name of the macro of `define`, with or without a
 /// leading `-D` and a value.
@@ -64,7 +63,7 @@ fn refuse_address_width(define: &str) -> Result<(), Refusal> {
     if name.is_empty() {
         return Err(bad(format!("lower: the define '{define}' names no macro")));
     }
-    if ADDRESS_WIDTH_MACROS.contains(&name) {
+    if name == ADDRESS_WIDTH_MACRO {
         return Err(bad(format!(
             "lower: the define '{define}' sets the address width, which the unit states (address_bytes); state index_width=64 on the kernel"
         )));

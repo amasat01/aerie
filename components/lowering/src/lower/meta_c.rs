@@ -13,7 +13,7 @@ use super::unit_meta::{
     FINISH_FLAGS, GEMM_FLAGS, GEMM_PER_LANE, LIBRARY_META_SYMBOL, SLOT_FLAGS, UNIT_CHECKED,
     UNIT_FLAGS,
 };
-use aether_writers::refuse::{fault, Refusal};
+use aether_contract::refuse::{fault, Refusal};
 use std::fmt::Write;
 
 /// The first lines of every source: the headers and the member macro.
@@ -959,7 +959,7 @@ mod tests {
         ];
         for record in &torn {
             let why = check_dispatch(record).expect_err("a record that disagrees");
-            assert_eq!(why.kind, aether_writers::refuse::RefusalKind::Fault);
+            assert_eq!(why.kind, aether_contract::refuse::RefusalKind::Fault);
         }
     }
 
@@ -1005,7 +1005,7 @@ mod tests {
         ];
         for record in &torn {
             let why = check_dispatch(record).expect_err("an automatic record that disagrees");
-            assert_eq!(why.kind, aether_writers::refuse::RefusalKind::Fault);
+            assert_eq!(why.kind, aether_contract::refuse::RefusalKind::Fault);
         }
     }
 

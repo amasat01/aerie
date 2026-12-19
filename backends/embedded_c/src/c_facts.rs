@@ -4,7 +4,7 @@ use crate::Stated;
 use aerie_lowering::facts::{
     fusion_row, member, names_of, text_of, weights_json, weights_of, CardSet, Failed, FusionRow,
 };
-use aether_writers::contract::Json;
+use aether_contract::json::Json;
 
 /// The document that states the check compile, the levels and the fusion row.
 const FILE: &str = "c_build.json";

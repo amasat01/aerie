@@ -417,7 +417,7 @@ fn full_tree() -> UnitMeta {
 #[test]
 fn the_records_cross_the_wire_unchanged() {
     let unit = full_tree();
-    let json = aether_writers::contract::Contract::parse(&unit.put().to_text())
+    let json = aether_contract::json::Contract::parse(&unit.put().to_text())
         .unwrap()
         .0;
     assert_eq!(UnitMeta::get(Some(&json), "meta").unwrap(), unit);

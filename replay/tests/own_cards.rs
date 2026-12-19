@@ -15,8 +15,8 @@ use aerie_cuda_lib::card::device_build_of;
 use aerie_cuda_lib::device_facts::device_fusion;
 use aerie_lowering::facts::{CardSet, Failed};
 use aerie_replay::answer_named as answer;
-use aether_writers::contract::Json;
-use aether_writers::refuse::{Refusal, RefusalKind};
+use aether_contract::json::Json;
+use aether_contract::refuse::{Refusal, RefusalKind};
 use std::path::PathBuf;
 
 /// The documents of the closed set as the text of the files shipped, with each of `edits` (document name, old text, new text)

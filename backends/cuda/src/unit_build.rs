@@ -5,9 +5,9 @@ use crate::{device_build, device_facts, local_memory, Cuda};
 use aerie_lowering::backend::Backend;
 use aerie_lowering::facts::{CardSet, Failed};
 use aerie_lowering::tool::{self, facts_for, parse, refuse, strings, text};
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::Refusal;
-use rcore::json::J;
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::Refusal;
+use codec::json::J;
 use std::path::Path;
 use toolkit::wire;
 

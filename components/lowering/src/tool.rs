@@ -4,10 +4,10 @@
 //! machine once and every later call carries that answer back as given.
 use crate::backend::{unserved, Backend};
 use crate::facts::{self, CardSet, Failed};
+use crate::lower::request::Target;
 use crate::lower::unit_meta::image_symbols;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, Refusal};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, Refusal};
 use std::path::Path;
 use toolkit::Toolkit;
 

@@ -10,8 +10,8 @@
 mod common;
 mod fakes;
 use aerie_lowering::tool;
+use codec::json::{self, J};
 use fakes::{script, shipped_beside_the_program, store};
-use rcore::json::{self, J};
 
 /// The host library's machine answer for this machine, none when it has no compiler.
 fn host_machine(root: &std::path::Path) -> Option<String> {
@@ -141,9 +141,7 @@ fn builds_that_differ_only_in_their_defines_have_two_keys() {
 fn a_device_text_is_written_under_the_cards_release_on_a_machine_with_no_device_compiler() {
     shipped_beside_the_program();
     let machine = r#"{"key": "k", "stated": {"asked": {"opt_level": "", "options": {}}}, "tools_absent": "no device compiler found"}"#;
-    let parsed = aether_writers::contract::Contract::parse(machine)
-        .unwrap()
-        .0;
+    let parsed = aether_contract::json::Contract::parse(machine).unwrap().0;
     let facts = tool::facts_for(&aerie_cuda_lib::Cuda, &parsed).unwrap();
     let answer = json::parse(&facts).unwrap();
     let build = answer.get("device_build").unwrap();
@@ -227,10 +225,10 @@ fn a_ptx_the_driver_cannot_load_is_refused_and_an_unnamed_format_is_the_one_that
 #[test]
 fn the_runtime_compiler_states_its_own_label_and_options() {
     shipped_beside_the_program();
-    let machine = aether_writers::contract::Contract::parse(&stated_device(None, "12.6"))
+    let machine = aether_contract::json::Contract::parse(&stated_device(None, "12.6"))
         .unwrap()
         .0;
-    let facts = aether_writers::contract::Contract::parse(
+    let facts = aether_contract::json::Contract::parse(
         &tool::facts_for(&aerie_cuda_lib::Cuda, &machine).unwrap(),
     )
     .unwrap()
@@ -325,7 +323,7 @@ fn a_device_unit_is_built_through_the_door_with_the_found_compiler_and_a_second_
         .unwrap()
         .obj()
         .iter()
-        .map(|(k, _)| k.as_str())
+        .map(|(k, _)| &**k)
         .collect();
     assert_eq!(entries, ["k"]);
     // the link recipe names the unit the image belongs to and carries the recipe that embeds it

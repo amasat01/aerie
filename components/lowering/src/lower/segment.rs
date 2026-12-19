@@ -6,15 +6,16 @@
 use super::request::{Body, DeclaredSlot, KernelRequest, Member, UnitAnswer};
 use super::unit_meta::{DispatchStrategy, Slot as MetaSlot, SlotRole, UnitMeta};
 use super::{canonical, corrections, corrections_of, finished_slot, walk_of, wing, Cards, Pending};
-use aether_writers::contract::types::{Access, Dtype, Segment};
-use aether_writers::refuse::{fault, not_written, Refusal};
-use aether_writers::spell::binding_name;
+use aether_contract::names::binding_name;
+use aether_contract::refuse::{fault, not_written, Refusal};
+use aether_contract::types::{Access, Dtype, Segment};
 use raptor_ir::record::Ctx;
 use raptor_ir::value::{ttype_val, Val};
 use raptor_wings::segment::{
     auto_dispatch, branch_sinks, class_sinks, group_name, offsets_name, segmented_dispatch,
     SegmentedDispatch,
 };
+use rcore::integers::IndexWidth;
 use std::borrow::Cow;
 
 /// The plane of the fused-steps word, which the access class does not read.
@@ -95,7 +96,12 @@ type Split = (SegmentedDispatch, bool, Vec<(String, String)>);
 
 /// The segmented dispatch of a body, whether its selector is one no sink of the kernel writes and the slots the selector reads, or
 /// none when the body has no segmented dispatch.
-fn split_of(ctx: *mut Ctx, member: &Member, find: Find) -> Result<Option<Split>, Refusal> {
+fn split_of(
+    ctx: *mut Ctx,
+    member: &Member,
+    find: Find,
+    width: IndexWidth,
+) -> Result<Option<Split>, Refusal> {
     // the probe walk binds no declared plane but the correction planes, which a walk of a compensated accumulate needs
     let bare = Member {
         declared: corrections(&member.declared),
@@ -103,7 +109,7 @@ fn split_of(ctx: *mut Ctx, member: &Member, find: Find) -> Result<Option<Split>,
         exempt: vec![FUSED_STEPS_PLANE.to_string()],
         ..member.clone()
     };
-    let (walk, _) = canonical(ctx, &bare)?;
+    let (walk, _) = canonical(ctx, &bare, width)?;
     // SAFETY: `ctx` is the live context the caller holds.
     let context = unsafe { &*ctx };
     let found = match find {
@@ -130,7 +136,9 @@ fn branches(
     member: &Member,
     find: Find,
 ) -> Result<Option<(Vec<Pending>, Group)>, Refusal> {
-    let Some((split, fixed, selector_reads)) = split_of(ctx, member, find)? else {
+    let Some((split, fixed, selector_reads)) =
+        split_of(ctx, member, find, request.kernel_index_width()?)?
+    else {
         return Ok(None);
     };
     if !fixed && !matches!(request.body, Body::Plain(_)) {
@@ -167,7 +175,7 @@ fn branches(
                 ctx,
                 (name, corrections_of(ctx, &member.declared, &made)),
                 made,
-                Some((&offsets, !fixed)),
+                (Some((&offsets, !fixed)), request.kernel_index_width()?),
             ),
             segment: Some(segment),
             one_step: None,
@@ -186,7 +194,12 @@ fn branches(
         // SAFETY: the caller's context is not read elsewhere while the unit is made.
         let sinks = class_sinks(unsafe { &mut *ctx }, &split).map_err(wing)?;
         units.push(Pending {
-            member: unit_member(ctx, (classify, vec![]), sinks, None),
+            member: unit_member(
+                ctx,
+                (classify, vec![]),
+                sinks,
+                (None, request.kernel_index_width()?),
+            ),
             segment: None,
             one_step: None,
             active: None,
@@ -316,7 +329,9 @@ pub(super) fn sweep_request(
     let Body::Plain(member) = &request.body else {
         return Ok(None);
     };
-    let Some((split, false, _)) = split_of(ctx, member, Find::Segmented)? else {
+    let Some((split, false, _)) =
+        split_of(ctx, member, Find::Segmented, request.kernel_index_width()?)?
+    else {
         return Ok(None);
     };
     // SAFETY: the caller's context is not read elsewhere while the sweep's IR is made.
@@ -357,14 +372,14 @@ fn unit_member(
     ctx: *mut Ctx,
     (name, corrections): (String, Vec<DeclaredSlot>),
     sinks: Vec<u32>,
-    branch: Option<(&str, bool)>,
+    (branch, width): (Option<(&str, bool)>, IndexWidth),
 ) -> Member {
     let mut member = Member {
         name,
         sinks,
         declared: branch
             .iter()
-            .map(|(offsets, _)| DeclaredSlot::lookup(offsets, Dtype::I64))
+            .map(|(offsets, _)| DeclaredSlot::lookup(offsets, Dtype::integer("i64")))
             .chain(corrections)
             .collect(),
         force: branch
@@ -372,7 +387,7 @@ fn unit_member(
             .map(|_| Access::CrossSampleWrite),
         exempt: vec![FUSED_STEPS_PLANE.to_string()],
     };
-    member.declared.extend(finished_slot(ctx, &member));
+    member.declared.extend(finished_slot(ctx, &member, width));
     member
 }
 
@@ -385,8 +400,8 @@ mod tests {
     use super::super::lower;
     use super::super::unit_meta::{DerivedRole, LinkForm, LinkWhat};
     use super::*;
+    use crate::lower::request::Target;
     use crate::testing::{host_facts, shipped, TestHost};
-    use aether_writers::contract::types::Target;
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
     use raptor_ir::dump::rx_load;
 
@@ -394,7 +409,7 @@ mod tests {
     /// that writes the plane `k`, so that no sink-free selector is left. The sinks are the last roots.
     fn dump(class: &str, moving: bool) -> String {
         let mut lines = vec![
-            "raptor.ir.dump/1".to_string(),
+            "raptor.ir.dump/2".to_string(),
             "n|Leaf|i32|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'k'), ('quantity', None), ('wire_index', 0), ('sorted', False))".into(),
             "n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False))".into(),
             "n|Op|f64|()|None|(#1, #1)|(('kind', 'add'), ('literal', None))".into(),

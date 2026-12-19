@@ -11,14 +11,14 @@
 mod fakes;
 mod merge_input;
 use aerie_lowering::backend::Backend;
+use aerie_lowering::lower::request::Target;
 use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, LaneAxis};
 use aerie_lowering::tool;
-use aether_writers::contract::types::Target;
+use codec::json::{self, J};
 use fakes::{script, store};
 use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
 use raptor_ir::dump::rx_load;
 use raptor_ir::record::Ctx;
-use rcore::json::{self, J};
 use std::path::Path;
 
 /// The device compiler identity the device facts are asked with.
@@ -659,7 +659,7 @@ fn the_device_library_names_the_form_of_its_artifact_and_refuses_the_others() {
 
 /// The kernel `hawk.scatter(acc)[key] += x` with the default contract, as a front end sends it for the device: the add is
 /// compensated, its correction plane `acc_c` is declared, and a zero commit at the same key binds the plane (sinks 3 and 5).
-const SCATTER_DUMP: &str = "raptor.ir.dump/1
+const SCATTER_DUMP: &str = "raptor.ir.dump/2
 n|Leaf|int32|()|'index'|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'key'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
 n|Op|i32|()|None|(#0,)|(('kind', 'cast'), ('literal', 'i32'))
 n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
@@ -672,7 +672,7 @@ root|#5
 
 /// The kernel `y = hawk.sum(x, over="col", contract="compensated")` over 64 columns a key: the sum over samples is compensated
 /// and `y_c` is its declared correction plane (sinks 8 and 10).
-const COLUMN_SUM_DUMP: &str = "raptor.ir.dump/1
+const COLUMN_SUM_DUMP: &str = "raptor.ir.dump/2
 n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
 n|SampleIndex|i32|()|None|()|()
 n|RoleConst|i32|()|None|()|(('literal', 64), ('label', 'lane_key_stride'))

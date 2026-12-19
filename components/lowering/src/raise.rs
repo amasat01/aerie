@@ -4,11 +4,11 @@
 //! compiler, a trace header folder, an IR folder or a link argument is refused by name.
 use crate::backend::Backend;
 use crate::tool::{parse, refuse, text};
+use aether_contract::json::Json;
 use aether_raise::pipeline::{run, Document};
 use aether_raise::request::{expand_response, parse as read_request};
 use aether_raise::RaiseError;
-use aether_writers::contract::Json;
-use rcore::json::J;
+use codec::json::J;
 use std::path::{Path, PathBuf};
 use toolkit::{wire, Kind};
 

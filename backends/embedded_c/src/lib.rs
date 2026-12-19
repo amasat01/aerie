@@ -9,15 +9,15 @@ use aerie_lowering::door::table as door_table;
 use aerie_lowering::facts::{stated_closed, stated_text, CardSet, Failed};
 use aerie_lowering::lower::card::TargetCards;
 use aerie_lowering::lower::request::KernelRequest;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::Json;
-use aether_writers::refuse::Refusal;
+use aerie_lowering::lower::request::Target;
+use aether_contract::json::Json;
+use aether_contract::refuse::Refusal;
 use std::ffi::CStr;
 use std::sync::OnceLock;
 use toolkit::{Env, Toolkit};
 
 /// The `hawk_version` member of a report: the library's own generator stamp.
-pub(crate) const GENERATOR: &str = aether_writers::unit::c::GENERATOR;
+pub(crate) const GENERATOR: &str = writer_c::c::GENERATOR;
 
 mod audit;
 mod c_facts;
@@ -130,15 +130,17 @@ impl Backend for CBackend {
         ))
     }
     fn toolkit(&self) -> Result<&'static Toolkit, toolkit::Refusal> {
-        /// The tool side, made on first use from the table and the process environment.
+        /// The tool side, made on first use from the table and the process environment, keyed by the library's identity.
         static TOOLKIT: OnceLock<Result<Toolkit, toolkit::Refusal>> = OnceLock::new();
         TOOLKIT
-            .get_or_init(|| Toolkit::new(TOOL_TABLE, &[], Env::process()))
+            .get_or_init(|| {
+                Toolkit::new(TOOL_TABLE, &[], Env::process()).map(|t| t.with_library(IDENTITY))
+            })
             .as_ref()
             .map_err(Clone::clone)
     }
     fn render(&self) -> Renderer {
-        aether_writers::c_render
+        writer_c::render
     }
 }
 

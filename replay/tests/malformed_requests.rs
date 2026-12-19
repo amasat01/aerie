@@ -16,8 +16,8 @@
 mod common;
 mod typed;
 use aerie_lowering::lower::request::KernelRequest;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
+use aerie_lowering::lower::request::Target;
+use aether_contract::json::{Contract, Json};
 use std::sync::Mutex;
 
 /// Where each panic of the sweep happened, as `file:line` and the message.

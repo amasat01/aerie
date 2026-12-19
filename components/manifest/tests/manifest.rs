@@ -1,7 +1,7 @@
 //! The rules of a manifest, of a target id and of the roster, through the Rust functions and through the C face.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 use aerie_manifest::{abi, manifest, roster, target};
-use rcore::json::{parse, J};
+use codec::json::{parse, J};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -81,7 +81,7 @@ fn a_manifest_missing_a_member_or_stating_an_unknown_one_is_refused_naming_it() 
     for drop in ["name", "version", "targets"] {
         let mut object = parse(&manifest_of("m", &[ROW])).unwrap();
         if let J::Obj(pairs) = &mut object {
-            pairs.retain(|(k, _)| k != drop);
+            pairs.to_mut().retain(|(k, _)| k != drop);
         }
         let why = refusal(&aerie_record::json::emit(&object));
         assert!(why.contains(&format!("the manifest lacks {drop}")), "{why}");
@@ -225,6 +225,79 @@ fn a_target_in_any_spelling_resolves_and_an_unserved_one_lists_the_served_and_th
     assert!(roster::serving(&made, "9x")
         .unwrap_err()
         .contains("is not a target id"));
+}
+
+#[test]
+fn a_target_nobody_serves_lists_the_served_targets_as_their_manifests_write_them() {
+    // the id a request resolves by is the canonical one; the words a user reads are the manifests' own
+    let made = roster::of_folders(&folders(&[&folder_with(&manifest_of(
+        "both",
+        &[&row("host"), &row("embedded-c")],
+    ))]))
+    .unwrap();
+    assert_eq!(
+        roster::serving(&made, "Embedded_C").unwrap(),
+        r#"{"id":"embeddedc","aerie":"both"}"#
+    );
+    let why = roster::serving(&made, "c").unwrap_err();
+    assert!(
+        why.contains("the served targets are ('host', 'embedded-c')"),
+        "{why}"
+    );
+}
+
+/// A row of `id` that states `retired` as its former request words.
+fn row_retiring(id: &str, retired: &str) -> String {
+    row(id).replace('}', &format!(r#","retired":{retired}}}"#))
+}
+
+#[test]
+fn a_retired_request_word_is_refused_with_the_word_that_replaced_it_and_never_resolves() {
+    let made = roster::of_folders(&folders(&[&folder_with(&manifest_of(
+        "both",
+        &[&row("host"), &row_retiring("embedded-c", r#"["c"]"#)],
+    ))]))
+    .unwrap();
+    // the words are the manifest's: the refusal names the retired word and the request that replaced it, in any spelling of it
+    for asked in ["c", " C "] {
+        assert_eq!(
+            roster::serving(&made, asked).unwrap_err(),
+            r#"the target "c" is spelled "embedded-c": write targets=("embedded-c",) and options "embedded-c.<key>""#
+        );
+    }
+    assert_eq!(
+        roster::serving(&made, "embedded-c").unwrap(),
+        r#"{"id":"embeddedc","aerie":"both"}"#
+    );
+}
+
+#[test]
+fn a_retired_word_that_is_no_target_id_or_that_a_target_serves_is_refused_when_the_roster_is_made()
+{
+    let no_id = folder_with(&manifest_of(
+        "x",
+        &[&row_retiring("embedded-c", r#"["9c"]"#)],
+    ));
+    let why = manifest::read(&no_id).unwrap_err();
+    assert!(
+        why.contains("the retired request words") && why.contains("is not a target id"),
+        "{why}"
+    );
+    let not_list = folder_with(&manifest_of("y", &[&row_retiring("embedded-c", r#""c""#)]));
+    let why = manifest::read(&not_list).unwrap_err();
+    assert!(
+        why.contains("retired is not a list of request words"),
+        "{why}"
+    );
+    let served = folder_with(&manifest_of(
+        "z",
+        &[&row("c"), &row_retiring("embedded-c", r#"["c"]"#)],
+    ));
+    let why = roster::of_folders(&folders(&[&served])).unwrap_err();
+    assert_eq!(
+        why,
+        "target 'c' is retired by 'z' and served by 'z'; keep one"
+    );
 }
 
 /// A reply of the size the header states, empty.

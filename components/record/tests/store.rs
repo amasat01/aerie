@@ -5,7 +5,7 @@ mod common;
 use aerie_record::json::emit;
 use aerie_record::refusal::{Kind, Refusal};
 use aerie_record::store::{publish, published, reset, BuildRecord, Layout};
-use rcore::json::{parse, J};
+use codec::json::{parse, J};
 use std::path::{Path, PathBuf};
 
 /// The inputs of a publish whose files lie in `work`: two units (the second a stage with no build), built for two targets,
@@ -18,24 +18,30 @@ fn inputs(work: &Path) -> String {
     std::fs::write(work.join("k.img"), b"image").unwrap();
     let stage = common::description("k_1", "base", &["dev", "host"], None);
     let unit = common::description("k", "base", &["dev", "host"], None);
-    let file = |name: &str| J::Str(work.join(name).display().to_string());
+    let file = |name: &str| J::Str(work.join(name).display().to_string().into());
     let build = |artifact: &str, source: &str| {
-        J::Obj(vec![
-            ("artifact".into(), J::Str(artifact.into())),
-            ("source".into(), J::Str(source.into())),
-            ("format".into(), J::Str("object".into())),
-            ("key".into(), J::Str("slot".into())),
-            ("hit".into(), J::Bool(false)),
-            (
-                "files".into(),
-                J::Obj(vec![
-                    (artifact.into(), file(artifact)),
-                    (source.into(), file(source)),
-                ]),
-            ),
-            ("figures".into(), parse(r#"{"seconds":0.5}"#).unwrap()),
-            ("launch".into(), parse(r#"{"registers":32}"#).unwrap()),
-        ])
+        J::Obj(
+            vec![
+                ("artifact".into(), J::Str(artifact.to_string().into())),
+                ("source".into(), J::Str(source.to_string().into())),
+                ("format".into(), J::Str("object".into())),
+                ("key".into(), J::Str("slot".into())),
+                ("hit".into(), J::Bool(false)),
+                (
+                    "files".into(),
+                    J::Obj(
+                        vec![
+                            (artifact.to_string().into(), file(artifact)),
+                            (source.to_string().into(), file(source)),
+                        ]
+                        .into(),
+                    ),
+                ),
+                ("figures".into(), parse(r#"{"seconds":0.5}"#).unwrap()),
+                ("launch".into(), parse(r#"{"registers":32}"#).unwrap()),
+            ]
+            .into(),
+        )
     };
     // the ask as the merge makes it: the step's target id under `key`, the machine answer as its text
     let call = |aerie: &str, target: &str| {
@@ -44,38 +50,53 @@ fn inputs(work: &Path) -> String {
         ))
         .unwrap()
     };
-    let units = J::Arr(vec![
-        J::Obj(vec![
-            ("meta".into(), parse(r#"{"name":"k"}"#).unwrap()),
-            ("description".into(), parse(&unit.to_json()).unwrap()),
-        ]),
-        J::Obj(vec![
-            ("meta".into(), parse(r#"{"name":"k_1"}"#).unwrap()),
-            ("description".into(), parse(&stage.to_json()).unwrap()),
-        ]),
-    ]);
-    emit(&J::Obj(vec![
-        ("key".into(), J::Str("c3".repeat(32))),
-        ("name".into(), J::Str("bundle".into())),
-        (
-            "answer".into(),
-            J::Obj(vec![
-                ("units".into(), units),
-                (
-                    "builds".into(),
-                    J::Arr(vec![call("base", "host"), call("lead", "dev")]),
+    let units = J::Arr(
+        vec![
+            J::Obj(
+                vec![
+                    ("meta".into(), parse(r#"{"name":"k"}"#).unwrap()),
+                    ("description".into(), parse(&unit.to_json()).unwrap()),
+                ]
+                .into(),
+            ),
+            J::Obj(
+                vec![
+                    ("meta".into(), parse(r#"{"name":"k_1"}"#).unwrap()),
+                    ("description".into(), parse(&stage.to_json()).unwrap()),
+                ]
+                .into(),
+            ),
+        ]
+        .into(),
+    );
+    emit(&J::Obj(
+        vec![
+            ("key".into(), J::Str("c3".repeat(32).into())),
+            ("name".into(), J::Str("bundle".into())),
+            (
+                "answer".into(),
+                J::Obj(
+                    vec![
+                        ("units".into(), units),
+                        (
+                            "builds".into(),
+                            J::Arr(vec![call("base", "host"), call("lead", "dev")].into()),
+                        ),
+                    ]
+                    .into(),
                 ),
-            ]),
-        ),
-        (
-            "builds".into(),
-            J::Arr(vec![build("k.o", "k.c"), build("k.img", "k.img.src")]),
-        ),
-        (
-            "link".into(),
-            J::Obj(vec![("library".into(), file("linked.so"))]),
-        ),
-    ]))
+            ),
+            (
+                "builds".into(),
+                J::Arr(vec![build("k.o", "k.c"), build("k.img", "k.img.src")].into()),
+            ),
+            (
+                "link".into(),
+                J::Obj(vec![("library".into(), file("linked.so"))].into()),
+            ),
+        ]
+        .into(),
+    ))
 }
 
 /// A published build under a fresh root: the root, the folder and the answer.
@@ -158,11 +179,11 @@ fn a_published_build_states_its_library_its_loader_and_each_unit_with_its_build_
         .unwrap()
         .stated;
     assert_eq!(emit(stated), r#"{"cores":14}"#);
-    let digest = rcore::sha256::hex(record.units[0].description.to_json().as_bytes());
+    let digest = codec::sha256::hex(record.units[0].description.to_json().as_bytes());
     assert_eq!(record.units[0].digest, digest);
     let files: Vec<&str> = record.files.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(files, ["bundle.so", "k.c", "k.img.src", "k.so"]);
-    assert_eq!(record.files[0].1, rcore::sha256::hex(b"the set library"));
+    assert_eq!(record.files[0].1, codec::sha256::hex(b"the set library"));
 }
 
 #[test]
@@ -395,8 +416,8 @@ fn inputs_that_disagree_are_refused_by_name() {
     let J::Obj(mut members) = parse(&text).unwrap() else {
         panic!("an object")
     };
-    if let Some((_, J::Arr(builds))) = members.iter_mut().find(|(n, _)| n == "builds") {
-        builds.pop();
+    if let Some((_, J::Arr(builds))) = members.to_mut().iter_mut().find(|(n, _)| n == "builds") {
+        builds.to_mut().pop();
     }
     assert_eq!(
         refused(&emit(&J::Obj(members))),

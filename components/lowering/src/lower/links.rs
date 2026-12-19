@@ -3,7 +3,7 @@
 //! row is refused by name, and so is a link that breaks a rule of its `what` or a cardinality rule.
 use super::derived::{Context, Stated};
 use super::unit_meta::{DerivedRole, Link, LinkForm, LinkWhat, SlotRole, UnitMeta, WireDtype};
-use aether_writers::refuse::{bad, Refusal};
+use aether_contract::refuse::{bad, Refusal};
 
 /// One slot of the derived unit and what it refers to, by name.
 #[derive(Debug, Clone, PartialEq)]

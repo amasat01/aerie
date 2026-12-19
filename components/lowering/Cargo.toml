@@ -7,11 +7,19 @@ license.workspace = true
 [dependencies]
 raptor_ir = { path = "../../../raptor/rs/ir" }
 raptor_wings = { path = "../../../raptor/rs/wings" }
+raptor_door = { path = "../../../raptor/rs/door" }
 rcore = { path = "../../../raptor/rs/core" }
+codec = { path = "../../../raptor/rs/codec" }
+aether_contract = { path = "../../../aether/rs/contract" }
 aether_writers = { path = "../../../aether/rs/writers" }
 toolkit = { path = "../toolkit" }
 aerie_record = { path = "../record" }
 aether_raise = { path = "../../../aether/rs/raise" }
+
+# The test backends of the crate write their units through the host and device arms.
+[dev-dependencies]
+writer_device = { path = "../../../aether/rs/writer_device" }
+writer_host = { path = "../../../aether/rs/writer_host" }
 
 [lints]
 workspace = true

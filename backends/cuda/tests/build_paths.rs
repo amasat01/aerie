@@ -2,8 +2,8 @@
 //! of the image are exercised against scripts), and the named refusals of a build: budget, timeout, memory, failure.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{fake_compiler, member, one_tool_table, output_of, runs, scratch, script, unit};
-use rcore::json::J;
 use std::fs;
 use std::path::PathBuf;
 use toolkit::{wire, Env, Kind, Toolkit};

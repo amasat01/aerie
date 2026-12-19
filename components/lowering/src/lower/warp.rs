@@ -7,11 +7,13 @@ use super::request::{Body, KernelRequest, Member, WideForm};
 use super::stage_block::{StageSpace, TeamRecord};
 use super::stages::{stage_facts_of, Note};
 use super::{canonical, leaf_slots, real_bytes, wing, Cards, Pending};
-use aether_writers::contract::types::{Form, Scalar, Target, TeamShape, Unit};
-use aether_writers::refuse::{nib, Refusal};
+use crate::lower::request::Target;
+use aether_contract::refuse::{bad, nib, Refusal};
+use aether_contract::types::{Form, Scalar, TeamShape, Unit};
 use raptor_ir::record::Ctx;
 use raptor_wings::lanes::slice::{slice_sinks, SliceSpec};
 use raptor_wings::stages::{stages, Stages};
+use rcore::integers::IndexWidth;
 
 /// The rows a block of the warp form serves, from the largest the tile allows; the device enters through its tile bytes.
 /// Not a machine number: the ladder the form's text is written for, halving from eight lanes a block.
@@ -91,7 +93,7 @@ fn one_unit(
 ) -> Result<Pending, Refusal> {
     let bodies = std::iter::once(&unit.member).chain(unit.one_step.as_ref());
     for body in bodies {
-        let facts = stage_facts_of(request, deciding, &body.declared);
+        let facts = stage_facts_of(request, deciding, &body.declared)?;
         // SAFETY: `ctx` is the live context the caller holds; nothing else reads it while the stages are planned.
         let found = stages(unsafe { &mut *ctx }, &body.sinks, &facts).map_err(wing)?;
         if found != Stages::Whole {
@@ -117,7 +119,15 @@ fn one_unit(
         },
         None => None,
     };
-    let kept = kept_slots(ctx, &unit, &main)?;
+    // the warp form fixes the block, so a bound the request states could not hold: refused here, where the form is decided
+    if let Some((threads, blocks)) = request.settings.launch_bounds {
+        return Err(bad(format!(
+            "launch_bounds ({threads}, {blocks}): '{}' is written as a warp per lane, whose block the lowering fixes; drop \
+             launch_bounds or state wide_form='thread'",
+            unit.member.name
+        )));
+    }
+    let kept = kept_slots(ctx, &unit, &main, request.kernel_index_width()?)?;
     let bodies = 1 + i64::from(single.is_some());
     let plain = !request.kind.active_set && request.kind.lanes.is_none();
     let rows = if plain {
@@ -152,16 +162,17 @@ fn kept_slots(
     ctx: *mut Ctx,
     unit: &Pending,
     sinks: &[u32],
+    width: IndexWidth,
 ) -> Result<Vec<super::request::DeclaredSlot>, Refusal> {
     let mut written = vec![];
     for body in std::iter::once(&unit.member).chain(unit.one_step.as_ref()) {
-        written.extend(leaf_slots(ctx, canonical(ctx, body)?.0)?);
+        written.extend(leaf_slots(ctx, canonical(ctx, body, width)?.0)?);
     }
     let sliced = Member {
         sinks: sinks.to_vec(),
         ..unit.member.clone()
     };
-    let held = leaf_slots(ctx, canonical(ctx, &sliced)?.0)?;
+    let held = leaf_slots(ctx, canonical(ctx, &sliced, width)?.0)?;
     let mut kept: Vec<super::request::DeclaredSlot> = vec![];
     for slot in written {
         let bound = |other: &super::request::DeclaredSlot| {
@@ -238,7 +249,7 @@ fn note(ctx: *mut Ctx, member: &Member, warp: &Warp) -> Result<Note, Refusal> {
 mod tests {
     //! A warp form over cells is refused as a construct, not as a fault.
     use super::*;
-    use aether_writers::refuse::RefusalKind;
+    use aether_contract::refuse::RefusalKind;
 
     #[test]
     fn a_warp_form_that_stores_cells_is_not_written() {

@@ -21,6 +21,19 @@ path, scenario = sys.argv[1], sys.argv[2]
 lib = c.backend_open(path)
 
 
+# a DLPack producer over one plane of a door, as NumPy asks it
+class o_export:
+
+    def __init__(self, door, plane):
+        self.door, self.plane = door, plane
+
+    def __dlpack__(self, **kw):
+        return self.door.plane_dlpack(self.plane, max_version=kw.get("max_version"))
+
+    def __dlpack_device__(self):
+        return (1, 0)
+
+
 def refused(call):
     try:
         call()
@@ -44,32 +57,46 @@ elif scenario == "closed":
     print(refused(lambda: o.door_at(lib)))
     print(refused(lambda: o.library_info(lib)))
     print(refused(lambda: o.Door(lib)))
-elif scenario == "stale door":
-    # a door of a closed library is not served to the library opened after it
+elif scenario == "cached door":
+    # a close empties the door cache; a cached door the caller still holds keeps the backend open
     first = o.door_at(lib)
-    c.backend_close(lib)
-    second_lib = c.backend_open(path)
-    second = o.door_at(second_lib)
-    print("stale" if second is first else "fresh")
-    print(refused(lambda: first.ctx_info()))
-    print(len(o.doors_made(second_lib)))
-    c.backend_close(second_lib)
-elif scenario == "open contexts":
-    # a context made outside door_at keeps the library loaded until it is freed
-    door = o.Door(lib)
     print(refused(lambda: c.backend_close(lib)))
+    print(len(o.doors_made(lib)))
+    del first
+    print(c.backend_close(lib))
+elif scenario == "open door":
+    # a door made outside door_at keeps the library loaded until it is dropped, its context freed
+    # or not
+    door = o.Door(lib)
     door.ctx_free()
+    print(refused(lambda: c.backend_close(lib)))
+    del door
+    print(c.backend_close(lib))
+elif scenario == "export":
+    # an export keeps the library loaded; its deleter runs in the mapped library after a refused
+    # close, and the close that follows is accepted
+    import numpy as np
+
+    door = o.Door(lib)
+    plane = door.plane_new([4], 2, 64, flags=o.EG_PLANE_ZERO)
+    array = np.from_dlpack(o_export(door, plane))
+    door.plane_free(plane)
+    del door, plane  # a handle holds its door
+    print(refused(lambda: c.backend_close(lib)))
+    print(float(array.sum()))
+    del array
     print(c.backend_close(lib))
 """
 
+HELD = (
+    "the backend is in use: %d doors, DLPack exports or calls hold it; drop them before closing it"
+)
 ROWS = {
     "forged": ("TypeError: expected a backend that backend_open answered, not int",) * 6,
     "closed": ("ValueError: the backend is closed",) * 5,
-    "stale door": ("fresh", "ValueError: the context is freed", "1"),
-    "open contexts": (
-        "ValueError: the backend still has 1 open contexts made outside door_at; free them first",
-        "None",
-    ),
+    "cached door": ("ValueError: " + HELD % 1, "0", "None"),
+    "open door": ("ValueError: " + HELD % 1, "None"),
+    "export": ("ValueError: " + HELD % 1, "0.0", "None"),
 }
 
 
@@ -94,7 +121,11 @@ def run(done, lib_path):
     done.append(
         "backend handle: an integer, a closed backend and a foreign object are refused by name"
     )
-    done.append("backend handle: a door of a closed backend is not served to the next one opened")
     done.append(
-        "backend handle: a context made outside door_at keeps the library loaded until it is freed"
+        "backend handle: a close empties the door cache, and a door still held keeps it open"
+    )
+    done.append("backend handle: a backend whose door or export lives is not closed")
+    done.append(
+        "backend handle: an export freed after its backend's close was refused runs its deleter "
+        "in a mapped library"
     )

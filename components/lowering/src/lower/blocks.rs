@@ -3,7 +3,7 @@
 use super::request::{KernelRequest, Member};
 use super::Cards;
 use super::Pending;
-use aether_writers::refuse::{bad, fault, Refusal};
+use aether_contract::refuse::{bad, fault, Refusal};
 use raptor_ir::record::{Ctx, Fault};
 use raptor_wings::blocks::{plain_blocks, BlockLimits};
 

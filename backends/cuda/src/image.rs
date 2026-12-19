@@ -2,9 +2,9 @@
 //! compiler: the answer states which compiler, which flags and which PTX version make the image, and the caller runs them.
 use aerie_lowering::lower::image::ImageCommand;
 use aerie_lowering::lower::request::KernelRequest;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, unknown, Refusal};
+use aerie_lowering::lower::request::Target;
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, unknown, Refusal};
 
 /// The form of device image a build makes.
 #[derive(Clone, Copy, Debug, PartialEq)]

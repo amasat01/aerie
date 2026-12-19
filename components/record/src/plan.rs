@@ -3,7 +3,7 @@
 //! (`cut`: leads or follows; `entry`: host, device or source); nothing else decides.
 use crate::json::{emit, quote};
 use crate::refusal::{not_json, Refusal};
-use rcore::json::{parse, J};
+use codec::json::{parse, J};
 
 /// One step of the plan: a target lowered by its backend, with the targets of the other steps and the leader it follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +87,7 @@ fn asked_ids(targets: &str) -> Result<Vec<String>, Refusal> {
         return Err(not_ids());
     };
     let mut ids: Vec<String> = vec![];
-    for item in &items {
+    for item in items.iter() {
         let id = item.str().ok_or_else(not_ids)?;
         if ids.iter().any(|seen| seen == id) {
             return Err(Refusal::bad_request(format!(
@@ -233,38 +233,47 @@ impl Plan {
     /// [{"target", "aerie"}]}`.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let text = |t: &str| J::Str(t.to_string());
+        let text = |t: &str| J::Str(t.to_string().into());
         let steps = self
             .steps
             .iter()
             .map(|s| {
-                J::Obj(vec![
-                    ("target".into(), text(&s.target)),
-                    ("aerie".into(), text(&s.aerie)),
-                    (
-                        "companions".into(),
-                        J::Arr(s.companions.iter().map(|c| text(c)).collect()),
-                    ),
-                    ("follows".into(), s.follows.as_deref().map_or(J::Null, text)),
-                ])
+                J::Obj(
+                    vec![
+                        ("target".into(), text(&s.target)),
+                        ("aerie".into(), text(&s.aerie)),
+                        (
+                            "companions".into(),
+                            J::Arr(s.companions.iter().map(|c| text(c)).collect()),
+                        ),
+                        ("follows".into(), s.follows.as_deref().map_or(J::Null, text)),
+                    ]
+                    .into(),
+                )
             })
             .collect();
         let alone = self
             .alone
             .iter()
             .map(|a| {
-                J::Obj(vec![
-                    ("target".into(), text(&a.target)),
-                    ("aerie".into(), text(&a.aerie)),
-                ])
+                J::Obj(
+                    vec![
+                        ("target".into(), text(&a.target)),
+                        ("aerie".into(), text(&a.aerie)),
+                    ]
+                    .into(),
+                )
             })
             .collect();
-        emit(&J::Obj(vec![
-            ("steps".into(), J::Arr(steps)),
-            ("linker".into(), text(&self.linker)),
-            ("loads".into(), self.loads.as_deref().map_or(J::Null, text)),
-            ("alone".into(), J::Arr(alone)),
-        ]))
+        emit(&J::Obj(
+            vec![
+                ("steps".into(), J::Arr(steps)),
+                ("linker".into(), text(&self.linker)),
+                ("loads".into(), self.loads.as_deref().map_or(J::Null, text)),
+                ("alone".into(), J::Arr(alone)),
+            ]
+            .into(),
+        ))
     }
 
     /// The plan `text` states, as [`Plan::to_json`] writes it.
@@ -284,7 +293,7 @@ impl Plan {
         };
         let maybe_at = |v: &J, m: &str| match v.get(m) {
             Some(J::Null) => Ok(None),
-            Some(J::Str(s)) => Ok(Some(s.clone())),
+            Some(J::Str(s)) => Ok(Some(s.to_string())),
             _ => Err(bad(m)),
         };
         let list = |v: &J, m: &str| match v.get(m) {
@@ -292,16 +301,16 @@ impl Plan {
             _ => Err(bad(m)),
         };
         let mut steps = vec![];
-        for s in list(&value, "steps")? {
-            let companions = list(&s, "companions")?
+        for s in list(&value, "steps")?.iter() {
+            let companions = list(s, "companions")?
                 .iter()
                 .map(|c| c.str().map(str::to_string).ok_or_else(|| bad("companions")))
                 .collect::<Result<_, _>>()?;
             steps.push(Step {
-                target: text_at(&s, "target")?,
-                aerie: text_at(&s, "aerie")?,
+                target: text_at(s, "target")?,
+                aerie: text_at(s, "aerie")?,
                 companions,
-                follows: maybe_at(&s, "follows")?,
+                follows: maybe_at(s, "follows")?,
             });
         }
         let alone = list(&value, "alone")?

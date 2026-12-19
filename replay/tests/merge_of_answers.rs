@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod typed;
 use aerie_lowering::lower::request::KernelRequest;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
+use aerie_lowering::lower::request::Target;
+use aether_contract::json::{Contract, Json};
 
 /// The request of a call for the host, with the member `key` replaced by `value`.
 fn with_member(call: &typed::Call, key: &str, value: Json) -> String {

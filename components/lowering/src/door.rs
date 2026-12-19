@@ -6,8 +6,8 @@
 use crate::aerie_h::{ObReply, ObTable, RxCtx};
 use crate::backend::Backend;
 use crate::{facts, lower, tool};
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, Refusal, RefusalKind};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, Refusal, RefusalKind};
 use raptor_ir::canon::rx_canonical;
 use raptor_ir::dialect::rx_declare_dialect;
 use raptor_ir::door::{
@@ -290,7 +290,8 @@ unsafe extern "C" fn render<B: Backend>(
     unsafe {
         guarded("render", reply, || {
             let contract = bytes(contract, contract_len, "contract")?;
-            let unit = (B::default().render())(ctx_of(ctx).cast(), walk, contract)?;
+            let unit =
+                (B::default().render())(lower::door_ctx(ctx_of(ctx)), walk, contract.as_bytes())?;
             Ok(vec![unit.text, unit.body, unit.entry, unit.meta.json()])
         })
     }
@@ -590,27 +591,6 @@ unsafe extern "C" fn raise<B: Backend>(
     }
 }
 
-/// The correction planes of a kernel from their JSON text: an array of [correction plane, plane it corrects] pairs.
-fn correction_pairs(text: &str) -> Result<Vec<(String, String)>, Refusal> {
-    let pair = |item: &Json| match item.arr() {
-        [correction, corrected] => correction
-            .str()
-            .zip(corrected.str())
-            .map(|(a, b)| (a.to_string(), b.to_string())),
-        _ => None,
-    };
-    Contract::parse(text)?
-        .0
-        .arr()
-        .iter()
-        .map(|item| {
-            pair(item).ok_or_else(|| {
-                bad("companions: a pair of two texts, [correction plane, plane it corrects]")
-            })
-        })
-        .collect()
-}
-
 /// The author-form C++ text of the kernel whose statements are `roots`, nodes of the context.
 ///
 /// # Safety
@@ -638,16 +618,11 @@ unsafe extern "C" fn author(
             };
             let name = text(name, "name")?;
             let companions = bytes(companions, companions_len, "companions")?;
-            let companions = if companions.is_empty() {
-                vec![]
-            } else {
-                correction_pairs(companions)?
-            };
-            Ok(vec![aether_writers::author::kernel_text(
-                ctx_of(ctx).cast(),
+            Ok(vec![crate::writer_core::author_text(
+                lower::door_ctx(ctx_of(ctx)),
                 nodes,
                 name,
-                &companions,
+                companions,
             )?])
         })
     }

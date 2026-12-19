@@ -3,7 +3,7 @@
 //! identity and machine key name the build whole; a caller composes nothing.
 use crate::json::{emit, quote};
 use crate::refusal::{not_json, Refusal};
-use rcore::json::{parse, J};
+use codec::json::{parse, J};
 
 /// The first term of every key: the name of the key's rule, which a change of the rule changes.
 const RULE: &str = "aerie-build/1";
@@ -42,7 +42,9 @@ pub fn key(inputs: &str) -> Result<String, Refusal> {
 /// # Errors
 /// As [`BuildInputs::from_json`].
 pub fn answer(inputs: &str) -> Result<String, Refusal> {
-    Ok(emit(&J::Obj(vec![("key".into(), J::Str(key(inputs)?))])))
+    Ok(emit(&J::Obj(
+        vec![("key".into(), J::Str(key(inputs)?.into()))].into(),
+    )))
 }
 
 impl BuildInputs {
@@ -69,28 +71,35 @@ impl BuildInputs {
             bytes.extend_from_slice(term.as_bytes());
             bytes.push(0);
         }
-        rcore::sha256::hex(&bytes)
+        codec::sha256::hex(&bytes)
     }
 
     /// The inputs as JSON text, members in the order the rule names them.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let texts = |items: &[String]| J::Arr(items.iter().map(|t| J::Str(t.clone())).collect());
+        let texts =
+            |items: &[String]| J::Arr(items.iter().map(|t| J::Str(t.clone().into())).collect());
         let steps = self
             .steps
             .iter()
             .map(|s| {
-                J::Obj(vec![
-                    ("identity".into(), J::Str(s.identity.clone())),
-                    ("machine_key".into(), J::Str(s.machine_key.clone())),
-                ])
+                J::Obj(
+                    vec![
+                        ("identity".into(), J::Str(s.identity.clone().into())),
+                        ("machine_key".into(), J::Str(s.machine_key.clone().into())),
+                    ]
+                    .into(),
+                )
             })
             .collect();
-        emit(&J::Obj(vec![
-            ("steps".into(), J::Arr(steps)),
-            ("requests".into(), texts(&self.requests)),
-            ("dumps".into(), texts(&self.dumps)),
-        ]))
+        emit(&J::Obj(
+            vec![
+                ("steps".into(), J::Arr(steps)),
+                ("requests".into(), texts(&self.requests)),
+                ("dumps".into(), texts(&self.dumps)),
+            ]
+            .into(),
+        ))
     }
 
     /// The inputs `text` states, its members in any order.
@@ -143,10 +152,7 @@ fn closed(value: &J, members: &[&str], whose: &str) -> Result<(), Refusal> {
             "{whose} are not a JSON object"
         )));
     };
-    match pairs
-        .iter()
-        .find(|(name, _)| !members.contains(&name.as_str()))
-    {
+    match pairs.iter().find(|(name, _)| !members.contains(&&**name)) {
         Some((name, _)) => Err(Refusal::bad_request(format!(
             "{} is not a member of {whose}",
             quote(name)

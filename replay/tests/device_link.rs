@@ -11,8 +11,8 @@ mod common;
 mod fakes;
 use aerie_lowering::lower::unit_meta::image_symbols;
 use aerie_lowering::tool;
+use codec::json::{self, J};
 use fakes::{script, store};
-use rcore::json::{self, J};
 use std::path::Path;
 use std::process::Command;
 

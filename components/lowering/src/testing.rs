@@ -7,15 +7,15 @@ use crate::facts::{answer, stated_text, CardSet, Failed};
 use crate::lower::card::{BuildNumbers, ContractionRoute, TargetCards, WarpForm, WideLimits};
 use crate::lower::image::ImageCommand;
 use crate::lower::request::KernelRequest;
+use crate::lower::request::Target;
 use crate::lower::unit_meta::{DispatchCosts, StepsPair, StepsRegime, StepsTable};
-use aether_writers::contract::types::Target;
-use aether_writers::contract::types::{
+use aether_contract::json::Contract;
+use aether_contract::json::Json;
+use aether_contract::refuse::Refusal;
+use aether_contract::types::{
     Build, FoldForm, FoldLimits, FormSettings, LaneSettings, Scalar, WideCard, DEFAULT_CELLS_ROW,
     DEFAULT_WARPS,
 };
-use aether_writers::contract::Contract;
-use aether_writers::contract::Json;
-use aether_writers::refuse::Refusal;
 use raptor_wings::team::WarpEntry;
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
@@ -120,7 +120,7 @@ impl Backend for TestHost {
         Err(toolkit::Refusal::bad("the test backend has no tool side"))
     }
     fn render(&self) -> Renderer {
-        aether_writers::host_render
+        aether_writers::unit::arm::render_with::<writer_host::Host>
     }
     fn toolkit(&self) -> Result<&'static toolkit::Toolkit, toolkit::Refusal> {
         Err(toolkit::Refusal::bad("the test backend has no tool side"))
@@ -210,7 +210,7 @@ impl Backend for TestDevice {
         Err(toolkit::Refusal::bad("the test backend has no tool side"))
     }
     fn render(&self) -> Renderer {
-        aether_writers::cuda_render
+        aether_writers::unit::arm::render_with::<writer_device::Device>
     }
     fn toolkit(&self) -> Result<&'static toolkit::Toolkit, toolkit::Refusal> {
         Err(toolkit::Refusal::bad("the test backend has no tool side"))
@@ -367,9 +367,9 @@ impl FixtureCards {
         let facts = Contract::parse(request.facts_for(Target::Device)?)?.0;
         let arch = facts
             .get("device_arch")
-            .and_then(aether_writers::contract::Json::str)
+            .and_then(aether_contract::json::Json::str)
             .ok_or_else(|| {
-                aether_writers::refuse::bad("the device facts answer names no architecture")
+                aether_contract::refuse::bad("the device facts answer names no architecture")
             })?;
         let entry = |scalar: &str| WarpEntry {
             kind: "eigh".into(),

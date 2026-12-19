@@ -141,7 +141,7 @@ pub unsafe extern "C" fn omf_name(folder: *const c_char, reply: *mut ObReply) ->
     // SAFETY: as the caller states.
     let answer = unsafe { read(folder, "folder") }.and_then(|f| {
         let manifest = crate::manifest::read(std::path::Path::new(f)).map_err(refused)?;
-        let name = manifest.get("name").and_then(rcore::json::J::str);
+        let name = manifest.get("name").and_then(codec::json::J::str);
         name.map(str::to_string)
             .ok_or_else(|| refused(format!("{f}: the manifest states no name")))
     });

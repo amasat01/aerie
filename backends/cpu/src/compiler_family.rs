@@ -1,6 +1,6 @@
 //! The grammar `gcc_family`, which a tool probe of the table names in its `as`: it tells GCC from the compilers that define its
 //! macros too, by the predefined macros of `-dM -E`.
-use rcore::json::J;
+use codec::json::J;
 use toolkit::wire;
 
 /// The grammar as the toolkit registers it: read from the tool's output; no image is read.
@@ -82,13 +82,9 @@ mod tests {
         ]);
         let tk = crate::register(toolkit::Toolkit::new(crate::TOOL_TABLE, &[], env).unwrap());
         let answer = tk.machine("{\"key_terms\":[],\"host\":true}").unwrap();
-        let found = aether_writers::contract::Contract::parse(&answer)
-            .unwrap()
-            .0;
+        let found = aether_contract::json::Contract::parse(&answer).unwrap().0;
         let (identity, record) = crate::unit_build::stated_machine(&found).unwrap();
-        let record = aether_writers::contract::Contract::parse(&record)
-            .unwrap()
-            .0;
+        let record = aether_contract::json::Contract::parse(&record).unwrap().0;
         let mut stated = crate::host_state::read_stated(&record).unwrap();
         stated.isa = Some("x86_64".into());
         stated.vector_isa = Some("sse2".into());
