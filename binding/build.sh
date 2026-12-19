@@ -126,7 +126,7 @@ for line in sys.stdin:
             if name == "AERIE_CUDA_TOOLKIT_ROOT":
                 print(value)' < "$here/build/cuda_messages.json")
 if [ -n "$cuda_root" ]; then
-  make -C "$eagle/eagle/door" CUDA="$cuda_root" CXX="${CXX:-g++}" OUT="$here/build" "$here/build/libfixture_device.$ext" "$here/build/libfixture_gemm.$ext"
+  make -C "$eagle/eagle/door" CUDA="$cuda_root" CXX="${CXX:-g++}" INTEGERS_DIR="$raptor/rs/core/include" OUT="$here/build" "$here/build/libfixture_device.$ext" "$here/build/libfixture_gemm.$ext"
 else
   clang $shared -fPIC -std=c11 -I"$eagle" -o "$here/build/libfixture_gemm.$ext" "$eagle/eagle/door/test/fixture_gemm.c"
 fi

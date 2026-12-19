@@ -1,21 +1,28 @@
 #!/bin/sh
 # Prunes the header trees a library embeds to the headers its compiles include.
-# Usage: sh ci/headers.sh <host|device> <source folders, colon separated> <aether checkout> <eagle checkout> <raptor wings cards folder> <out folder>
+# Usage: sh ci/headers.sh <inputs.txt of the library> <aether checkout> <eagle checkout> <raptor wings cards folder> <out folder>
 # Writes <out>/aether and <out>/eagle (include roots holding aether/ and eagle/ + plugin/) and <out>/facts (the library's
-# raptor_facts.h), and prints "<tree> <files> <bytes>" for each. The entry headers are the #include lines of the sources that write the texts (the writers' and the lowering's)
-# (the device texts only for a device library), and every header of the trace arm (aether/raise), which the raise entry compiles; every header they
+# raptor_facts.h), and prints "<tree> <files> <bytes>" for each. The entry headers are the #include lines of the sources of every aether and aerie crate the library's inputs.txt
+# states (the writers of its own arm and the core, and the lowering), and every header of the trace arm (aether/raise), which the raise entry compiles; every header they
 # reach by #include is copied, whatever condition guards the line.
 set -e
-kind=$1; sources=$2; aether=$3; eagle=$4; cards=$5; out=$6
-[ -n "$out" ] || { echo "usage: headers.sh <host|device> <writers src> <aether> <eagle> <cards> <out>" >&2; exit 2; }
+inputs=$1; aether=$2; eagle=$3; cards=$4; out=$5
+[ -n "$out" ] || { echo "usage: headers.sh <inputs.txt> <aether> <eagle> <cards> <out>" >&2; exit 2; }
+# the source folder of each aether and aerie crate the list states; a folder that does not exist is refused by name
+sources=
+for crate in $(awk '$1 == "crate" { print $2 }' "$inputs"); do
+  case $crate in
+    aether/*) dir=$aether/${crate#aether/}/src ;;
+    aerie/*) dir=${crate#aerie/}/src ;;
+    *) continue ;;
+  esac
+  [ -d "$dir" ] || { echo "headers.sh: the crate $crate of $inputs has no source folder $dir" >&2; exit 1; }
+  sources="$sources $dir"
+done
 rm -rf "$out"; mkdir -p "$out/aether" "$out/eagle" "$out/facts"
 queue=$(mktemp); seen=$(mktemp); next=$(mktemp)
 trap 'rm -f "$queue" "$seen" "$next"' EXIT
-if [ "$kind" = host ]; then
-  echo "$sources" | tr ':' '\n' | xargs -I{} find {} -name '*.rs' -not -path '*/unit/device/*' -print0 | xargs -0 cat
-else
-  echo "$sources" | tr ':' '\n' | xargs -I{} find {} -name '*.rs' -print0 | xargs -0 cat
-fi | sed 's/\\"/"/g' | grep -oE '#include [<"](aether|eagle|plugin)/[^>"]+[>"]' | sed -E 's/#include [<"]([^>"]+)[>"]/\1/' | sort -u > "$queue"
+find $sources -name '*.rs' -print0 | xargs -0 cat | sed 's/\\"/"/g' | grep -oE '#include [<"](aether|eagle|plugin)/[^>"]+[>"]' | sed -E 's/#include [<"]([^>"]+)[>"]/\1/' | sort -u > "$queue"
 (cd "$aether" && find aether/raise -type f -name '*.h') >> "$queue"
 sort -u -o "$queue" "$queue"
 # the root that holds a header named relative to an include root

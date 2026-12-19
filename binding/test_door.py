@@ -2433,6 +2433,18 @@ def device_door(backend):
         return None
 
 
+DEVICE_PLAN_ROWS = (
+    "banded slot on a device plan",
+    "device gemm_new, gemm_run",
+    "gemm units on a device plan",
+)
+
+
+def device_rows_not_run(not_run, reason):
+    """Record that the device plan rows of `check_device` did not run, and the true reason."""
+    not_run.extend(f"{row}: {reason}" for row in DEVICE_PLAN_ROWS)
+
+
 def check_device_streams(door, done, raises):
     """A stream the library makes is a handle: used, waited for, freed once.
 
@@ -2561,6 +2573,7 @@ def run(done, raises, not_run, backends):
             assert "states no runtime" in str(refused), str(refused)
             done.append("Door: the cuda library, which states no runtime, refuses by name")
             not_run.append("the device rows: the cuda library is built without the device runtime")
+            device_rows_not_run(not_run, "the cuda library is built without the device runtime")
         else:
             assert sys.platform != "darwin", "a Mac has no CUDA toolkit to build the door with"
             assert built_with.ctx_info()["device"] == -1
@@ -2568,18 +2581,20 @@ def run(done, raises, not_run, backends):
             on_device = device_door(backends["cuda"])
             if on_device is None:
                 not_run.append("the device rows on the cuda library: no device context opens")
+                device_rows_not_run(not_run, "no device context opens on the cuda library")
             elif not os.path.exists(DEVICE_FIXTURE):
                 not_run.append(
                     "the device rows on the cuda library: no device fixture "
                     "(binding/build.sh builds it when the cuda library found a CUDA toolkit)"
                 )
+                device_rows_not_run(not_run, "no device fixture")
             else:
                 check_device(on_device, done, raises)
                 check_device_warp(on_device, done, not_run)
     else:
         not_run.append("Door: the cuda library refuses by name: no CUDA_LIB")
+        device_rows_not_run(not_run, "no cuda library (no CUDA_LIB)")
     door = o.Door(cpu)
-    device = device_door(cpu)
     info = door.ctx_info()
     assert info["abi_major"] == door_major() and info["device"] == -1 and info["stream"] == -1, info
     assert info["capabilities"] & o.EG_CAP_HOST, info
@@ -2839,24 +2854,21 @@ def run(done, raises, not_run, backends):
 
     # ---- the device group on a door built without it: no device is counted, the calls that
     # need one are NOT_WRITTEN, sync answers ----
-    if device is None:
-        assert door.device_count() == 0
-        for call in (
-            lambda: door.device_props(0),
-            lambda: door.stream_use(0),
-        ):
-            e = raises(o.NotWritten, call, "the device group: not built")
-            assert "the device group is not built" in refusal_text(door, e)
-        assert door.sync() is None
-        e = raises(
-            o.NotWritten,
-            lambda: o.Door(cpu, device=0),
-            "Door: a device context without a device",
-        )
-        assert "EG_CTX_DEVICE" in str(e), str(e)
-        done.append("the device group without a device: none counted, NOT_WRITTEN by reason")
-    else:
-        not_run.append("the device group without a device: this door has a device group")
+    assert door.device_count() == 0
+    for call in (
+        lambda: door.device_props(0),
+        lambda: door.stream_use(0),
+    ):
+        e = raises(o.NotWritten, call, "the device group: not built")
+        assert "the device group is not built" in refusal_text(door, e)
+    assert door.sync() is None
+    e = raises(
+        o.NotWritten,
+        lambda: o.Door(cpu, device=0),
+        "Door: a device context without a device",
+    )
+    assert "EG_CTX_DEVICE" in str(e), str(e)
+    done.append("the device group without a device: none counted, NOT_WRITTEN by reason")
 
     # ---- a host context is one queue: it makes no stream, so no stream handle reaches the other
     # calls; a number is no stream handle ----
@@ -3109,15 +3121,12 @@ def run(done, raises, not_run, backends):
     door.launch(plan)
     assert np.array_equal(mine_view, 4.0 * x + 1.0)
     done.append("plane_new, plane_dlpack: numpy sees shape, dtype, zeros and a launch's results")
-    if device is None:
-        for kind in (o.EG_MEM_PINNED, o.EG_MEM_DEVICE):
-            e = raises(
-                o.NotWritten, lambda: door.plane_new([2], 2, 64, kind=kind), "plane_new: no device"
-            )
-            refusal_text(door, e)
-        done.append("plane_new: pinned and device memory refused on a door without a device")
-    else:
-        not_run.append("plane_new on a door without a device: this door has a device group")
+    for kind in (o.EG_MEM_PINNED, o.EG_MEM_DEVICE):
+        e = raises(
+            o.NotWritten, lambda: door.plane_new([2], 2, 64, kind=kind), "plane_new: no device"
+        )
+        refusal_text(door, e)
+    done.append("plane_new: pinned and device memory refused on a door without a device")
     e = raises(
         o.NotWritten, lambda: door.plane_new([2], 2, 16), "plane_new: a dtype it does not run"
     )
@@ -3125,16 +3134,11 @@ def run(done, raises, not_run, backends):
     e = raises(o.BadRequest, lambda: door.plane_new([-1], 2, 64), "plane_new: a negative extent")
     refusal_text(door, e)
     done.append("plane_new: a dtype and an extent refused by reason")
-    if device is None:
-        for member in (o.EG_DEVICE_DEFAULT, 0):
-            door.plane_free(door.plane_new([2], 2, 64, device=member))
-        e = raises(
-            o.BadRequest, lambda: door.plane_new([2], 2, 64, device=1), "plane_new: member 1"
-        )
-        assert "host-only context: it has one member" in refusal_text(door, e)
-        done.append("plane_new: the default member and member 0 made, member 1 refused by name")
-    else:
-        not_run.append("plane_new on member 1 of a host-only context: this door has a device group")
+    for member in (o.EG_DEVICE_DEFAULT, 0):
+        door.plane_free(door.plane_new([2], 2, 64, device=member))
+    e = raises(o.BadRequest, lambda: door.plane_new([2], 2, 64, device=1), "plane_new: member 1")
+    assert "host-only context: it has one member" in refusal_text(door, e)
+    done.append("plane_new: the default member and member 0 made, member 1 refused by name")
     del mine_view, view
     door.plan_free(plan)
     door.plane_free(mine)
@@ -3223,17 +3227,6 @@ def run(done, raises, not_run, backends):
     check_auto_set(door, done, raises)
     check_integer_ranges(door, cpu, done, raises)
     check_handle_lifetime(door, done, raises)
-    if device is None:
-        not_run.extend(
-            f"{row}: no device"
-            for row in (
-                "banded slot on a device plan",
-                "device gemm_new, gemm_run",
-                "gemm units on a device plan",
-            )
-        )
-    else:
-        check_device(device, done, raises)
 
     # ---- handles and the context's end ----
     plane = door.plane_wrap(np.zeros(2))

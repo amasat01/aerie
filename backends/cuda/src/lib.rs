@@ -237,9 +237,9 @@ mod tests {
     }
 
     /// Oracle: the runtime compiler has no system C++ headers, so its served tree holds aether's seven shims under the bare standard
-    /// names and eagle's layout header under the name the units include, with the layout header's own bytes.
+    /// names, the cstdint shim also as stdint.h, and eagle's layout header under the name the units include, with their own bytes.
     #[test]
-    fn the_runtime_tree_holds_the_seven_bare_shims_and_the_layout_alias() {
+    fn the_runtime_tree_holds_the_seven_bare_shims_and_the_two_aliases() {
         let rtc = tree("rtc");
         for shim in [
             "cstddef",
@@ -258,10 +258,12 @@ mod tests {
         let layout =
             file(tree("eagle"), "plugin/gref_layout.h").expect("eagle's layout header is embedded");
         assert_eq!(file(rtc, "plugin/gref_abi.h"), Some(layout));
+        // raptor's integer header is a C header and includes <stdint.h>: the runtime compiler finds the cstdint shim under that name
+        assert_eq!(file(rtc, "stdint.h"), file(rtc, "cstdint"));
         assert_eq!(
             rtc.files.len(),
-            8,
-            "the tree holds the seven shims and the alias, nothing else"
+            9,
+            "the tree holds the seven shims and the two aliases, nothing else"
         );
     }
 
@@ -278,6 +280,7 @@ mod tests {
                 "concepts",
                 "cmath",
                 "atomic",
+                "stdint.h",
             ] {
                 assert!(file(tree(name), bare).is_none(), "{name}/{bare}");
             }

@@ -112,6 +112,8 @@ leg_exports() {
   build_env || return 1
   sh ci/export_rules_test.sh >"$out" 2>&1 || { cat "$out"; echo "RED: ci/export_rules_test.sh"; return 1; }
   echo "examined: $(cat "$out")"
+  sh ci/headers_test.sh "$AERIE_AETHER_SRC" "$AERIE_EAGLE_SRC" >"$out" 2>&1 || { cat "$out"; echo "RED: ci/headers_test.sh"; return 1; }
+  echo "examined: $(cat "$out")"
   sh check_exports.sh >"$out" 2>"$out.err" || { tail -3 "$out" "$out.err"; echo "RED: check_exports.sh"; return 1; }
   n=$(grep -c . "$out"); echo "examined: $n libraries: $(tr '\n' ';' < "$out")"
   want=$(backend_ids | grep -c .)
