@@ -3180,12 +3180,20 @@ static PyObject* host_view_list(
  * list of n borrowed tensors, or NULL entries) as views, under the interpreter lock its caller
  * took; the views are invalidated afterwards. Zero when it returned; else 1, with the exception it
  * raised kept on the node's Door for the FAULT the door answers. The callable is read only once the
- * lock is held: the garbage collector clears it under the lock, on another thread, when the node's
- * cycle is freed. */
+ * lock is held, and in the records section: the garbage collector clears it, on another thread,
+ * when the node's cycle is freed. */
 static int32_t host_call_python(HostNode* node, int vjp, int32_t n,
     struct DLManagedTensorVersioned* const* const* lists, int n_lists)
 {
-    PyObject* callable = vjp ? node->vjp : node->fn;
+    /* the callable is read and given a reference of this call inside the Door's records section:
+     * the collector clears it (Handle_clear) in the same section, and on a free-threaded build
+     * nothing else orders a read of the member against that clear. Nothing runs Python code
+     * inside the section: an increment does not. */
+    PyObject* callable;
+    SECTION_BEGIN(node->records)
+    callable = vjp ? node->vjp : node->fn;
+    Py_XINCREF(callable);
+    SECTION_END
     if (!callable) {
         PyErr_Format(PyExc_RuntimeError,
             "host node '%U': its callables were released by the garbage collector with the cycle "
@@ -3194,7 +3202,6 @@ static int32_t host_call_python(HostNode* node, int vjp, int32_t n,
         kept_store(node->door);
         return 1;
     }
-    Py_INCREF(callable);
     PyObject* made      = PyList_New(0);
     PyObject* call_args = PyTuple_New(n_lists);
     for (int i = 0; made && call_args && i < n_lists; i++) {
@@ -3250,12 +3257,18 @@ static void host_release_trampoline(void* user)
     HostNode* node       = user;
     /* the Door's records' section: the disown changes the owned lists and gc_owner, and this runs
      * on whatever thread drops the node's last reference, perhaps after the Door is gone */
+    PyObject *fn, *vjp;
     SECTION_BEGIN(node->records)
     host_node_disown(node);
+    fn        = node->fn;
+    vjp       = node->vjp;
+    node->fn  = NULL;
+    node->vjp = NULL;
     SECTION_END
+    /* the references are dropped after the section, which no Python code runs inside */
     Py_DECREF(node->records);
-    Py_XDECREF(node->fn);
-    Py_XDECREF(node->vjp);
+    Py_XDECREF(fn);
+    Py_XDECREF(vjp);
     Py_DECREF(node->name);
     PyGILState_Release(gil);
     free(node);
@@ -4480,13 +4493,26 @@ static int Handle_traverse(PyObject* o, visitproc visit, void* arg)
 }
 
 /* Drops the callables of a cycle: the nodes stay in the door until it frees them, and answer by
- * name if something replays them. */
+ * name if something replays them. A free-threaded collector runs this while other threads are live,
+ * so each node's callables are swapped out in the Door's records section (the one a call reads
+ * them in) and dropped after it, where Python code may run; the owned list is walked in the section
+ * too, again from its start after each drop, which may have changed it. */
 static int Handle_clear(PyObject* o)
 {
     Handle* h = (Handle*)o;
-    for (Py_ssize_t i = 0; i < h->n_owned; i++) {
-        Py_CLEAR(h->owned[i]->fn);
-        Py_CLEAR(h->owned[i]->vjp);
+    for (int dropped = 1; dropped;) {
+        PyObject *fn = NULL, *vjp = NULL;
+        SECTION_BEGIN(h->door->records)
+        for (Py_ssize_t i = 0; i < h->n_owned && !fn && !vjp; i++) {
+            fn               = h->owned[i]->fn;
+            vjp              = h->owned[i]->vjp;
+            h->owned[i]->fn  = NULL;
+            h->owned[i]->vjp = NULL;
+        }
+        SECTION_END
+        dropped = fn || vjp;
+        Py_XDECREF(fn);
+        Py_XDECREF(vjp);
     }
     return 0;
 }
@@ -4515,8 +4541,8 @@ static void Handle_dealloc(PyObject* o)
     SECTION_BEGIN(d->records)
     while (h->n_owned)
         host_node_disown(h->owned[0]);
-    SECTION_END
     free(h->owned);
+    SECTION_END
     Py_DECREF((PyObject*)((Handle*)o)->door);
     ((freefunc)PyType_GetSlot(t, Py_tp_free))(o);
     Py_DECREF((PyObject*)t);

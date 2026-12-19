@@ -1,10 +1,12 @@
 //! gen [--header H] [--out F]            writes the generated C of the extension from the door header
 //! gen --check [--header H --template D --generated F --ext SO --door-header H --door-source C]   the gate
 //! gen --policy --template D   check 7 alone (see policy.rs)
+//! gen --sections --template D check 9 alone (see sections.rs)
 //! gen --layout --door H --layouts L --header-check C --rust R [--write-rust]   check 8 alone (see layout.rs)
 //! std only. A prototype the generator does not understand is refused, never skipped.
 mod layout;
 mod policy;
+mod sections;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -1667,6 +1669,23 @@ fn door_wrapped(header: &str, source: &str) -> (bool, String) {
     )
 }
 
+/// Check 9 over the `door.c` of `tdir`: whether it passes and what it read.
+fn sections_statement(tdir: &str) -> (bool, String) {
+    let text = fs::read_to_string(format!("{tdir}/door.c")).unwrap_or_default();
+    let (violations, accesses, held) = sections::check(&text);
+    (
+        violations.is_empty() && accesses > 0 && held > 0,
+        format!(
+            "{accesses} accesses read ({held} inside a section); {}",
+            if violations.is_empty() {
+                "no violation".into()
+            } else {
+                violations.join("; ")
+            }
+        ),
+    )
+}
+
 fn check(hsrc: &str, tdir: &str, genfile: &str, ext: &str, door: Option<(String, String)>) -> bool {
     let mut ok = true;
     let mut report = |name: &str, pass: bool, what: String| {
@@ -1842,6 +1861,12 @@ fn check(hsrc: &str, tdir: &str, genfile: &str, ext: &str, door: Option<(String,
             }
         ),
     );
+    let (pass, what) = sections_statement(tdir);
+    report(
+        "9 every access of a host node's callables and of a handle's owned list sits in the records section",
+        pass,
+        what,
+    );
     ok
 }
 
@@ -1854,6 +1879,42 @@ fn policy_only(template: &str) -> ! {
     }
     let green = violations.is_empty() && files_read == policy::FILES.len();
     println!("{}", if green { "POLICY GREEN" } else { "POLICY RED" });
+    std::process::exit(i32::from(!green));
+}
+
+/// Check 8 alone (`--layout`): prints each red of the door header's layouts and the verdict, and exits with it.
+fn layout_only(paths: &layout::Paths) -> ! {
+    let red = layout::check(paths);
+    for reason in &red {
+        println!("check 8 RED: {reason}");
+    }
+    println!(
+        "{}",
+        if red.is_empty() {
+            "LAYOUT GREEN"
+        } else {
+            "LAYOUT RED"
+        }
+    );
+    std::process::exit(i32::from(!red.is_empty()));
+}
+
+/// Check 9 alone (`--sections`): prints each violation of the face's `door.c` under `template` and the verdict, and exits with it.
+fn sections_only(template: &str) -> ! {
+    let text = fs::read_to_string(format!("{template}/door.c")).unwrap_or_default();
+    let (red, accesses, held) = sections::check(&text);
+    for reason in &red {
+        println!("check 9 RED: {reason}");
+    }
+    let green = red.is_empty() && accesses > 0 && held > 0;
+    println!(
+        "{}",
+        if green {
+            "SECTIONS GREEN"
+        } else {
+            "SECTIONS RED"
+        }
+    );
     std::process::exit(i32::from(!green));
 }
 
@@ -1873,23 +1934,16 @@ fn main() {
         rust: arg("--rust", ""),
         write_rust: a.iter().any(|x| x == "--write-rust"),
     };
-    if a.iter().any(|x| x == "--policy") {
-        policy_only(&arg("--template", ""));
+    for (flag, alone) in [
+        ("--policy", policy_only as fn(&str) -> !),
+        ("--sections", sections_only),
+    ] {
+        if a.iter().any(|x| x == flag) {
+            alone(&arg("--template", ""));
+        }
     }
     if a.iter().any(|x| x == "--layout") {
-        let red = layout::check(&layout_paths());
-        for reason in &red {
-            println!("check 8 RED: {reason}");
-        }
-        println!(
-            "{}",
-            if red.is_empty() {
-                "LAYOUT GREEN"
-            } else {
-                "LAYOUT RED"
-            }
-        );
-        std::process::exit(i32::from(!red.is_empty()));
+        layout_only(&layout_paths());
     }
     // the door header and any further header of C functions (--header may repeat); their text is read as one
     let headers: Vec<String> = a

@@ -47,6 +47,11 @@ struct Code {
     strings: Vec<(usize, String)>,
 }
 
+/// The source with its comments blanked (string and character literals stay).
+pub(crate) fn blanked(src: &str) -> String {
+    read_code(src).text
+}
+
 /// Blanks the comments of a C source and collects its string literals.
 fn read_code(src: &str) -> Code {
     let chars: Vec<char> = src.chars().collect();
@@ -106,7 +111,7 @@ fn read_code(src: &str) -> Code {
 }
 
 /// Every identifier of the code with its byte offset.
-fn identifiers(text: &str) -> Vec<(usize, &str)> {
+pub(crate) fn identifiers(text: &str) -> Vec<(usize, &str)> {
     let mut out = vec![];
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -136,12 +141,12 @@ fn identifiers(text: &str) -> Vec<(usize, &str)> {
 }
 
 /// The line of a byte offset.
-fn line_of(text: &str, at: usize) -> usize {
+pub(crate) fn line_of(text: &str, at: usize) -> usize {
     text[..at].matches('\n').count() + 1
 }
 
 /// The functions defined at file level: name, the offset of the body's opening brace and of its closing brace.
-fn functions(text: &str) -> Vec<(String, usize, usize)> {
+pub(crate) fn functions(text: &str) -> Vec<(String, usize, usize)> {
     let bytes = text.as_bytes();
     let mut out = vec![];
     let (mut depth, mut open, mut i) = (0usize, 0usize, 0usize);
