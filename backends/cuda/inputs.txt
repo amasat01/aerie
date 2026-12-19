@@ -9,6 +9,7 @@ crate aether/rs/contract
 crate aether/rs/writers
 crate aether/rs/writer_device
 crate aether/rs/reader
+crate raptor/rs/codec
 crate raptor/rs/core
 crate raptor/rs/door
 crate raptor/rs/ir
@@ -29,3 +30,4 @@ built raptor/target/release/libraptor_wings.a "cargo build --release -p raptor_i
 runtime core
 runtime host
 runtime device
+env HAWK_NVCC HAWK_DEVICE_COMPILER PATH finds compiler

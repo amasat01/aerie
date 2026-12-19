@@ -49,7 +49,7 @@ fn refusal(roster: &str, targets: &str) -> String {
 
 #[test]
 fn a_plan_reads_back_what_it_writes() {
-    let text = plan(&usual(), r#"["host","src","dev","dev2"]"#).unwrap();
+    let text = plan(&usual(), r#"["host","dev","dev2"]"#).unwrap();
     assert_eq!(Plan::from_json(&text).unwrap().to_json(), text);
 }
 
@@ -62,7 +62,7 @@ fn the_leader_is_the_first_step_and_the_others_follow_it_in_the_order_asked() {
             r#"{"steps":[{"target":"dev","aerie":"lead","companions":["host","dev2"],"follows":null},"#,
             r#"{"target":"host","aerie":"base","companions":["dev","dev2"],"follows":"dev"},"#,
             r#"{"target":"dev2","aerie":"base","companions":["dev","host"],"follows":"dev"}],"#,
-            r#""linker":"base","loads":"base","alone":[{"target":"src","aerie":"text"}]}"#
+            r#""linker":"base","loads":"base","alone":[{"target":"src","aerie":"text"}],"stored":true}"#
         )
     );
 }
@@ -123,11 +123,20 @@ fn without_a_leader_every_step_follows_none_in_the_order_asked() {
 }
 
 #[test]
-fn a_build_of_source_alone_is_linked_by_its_aerie_and_loaded_by_none() {
+fn a_build_of_source_rows_alone_has_them_as_steps_linked_by_their_library_and_loaded_by_none() {
     let text = plan(&usual(), r#"["src"]"#).unwrap();
     assert_eq!(
         text,
-        r#"{"steps":[],"linker":"text","loads":null,"alone":[{"target":"src","aerie":"text"}]}"#
+        r#"{"steps":[{"target":"src","aerie":"text","companions":[],"follows":null}],"linker":"text","loads":null,"alone":[],"stored":false}"#
+    );
+}
+
+#[test]
+fn source_rows_asked_with_linked_rows_stay_alone_and_the_build_is_stored() {
+    let text = plan(&usual(), r#"["src","host"]"#).unwrap();
+    assert!(
+        text.contains(r#""alone":[{"target":"src","aerie":"text"}],"stored":true"#),
+        "{text}"
     );
 }
 
@@ -150,7 +159,7 @@ fn rows_and_asks_outside_the_rules_are_refused_by_name() {
     );
     assert_eq!(
         refusal(&usual(), r#"["nowhere"]"#),
-        "target 'nowhere' is served by no backend of the roster"
+        "target 'nowhere' is served by no backend found; the served targets are ('dev', 'host', 'dev2', 'src') (searched: no folder)"
     );
     assert_eq!(refusal(&usual(), "[]"), "a plan is asked for no target");
     assert_eq!(

@@ -2,17 +2,18 @@
 use crate::manifest;
 use crate::target::canonical;
 use aerie_record::json::{emit, quote};
+use aerie_record::plan::unserved;
 use codec::json::{parse, J};
 use std::borrow::Cow;
 use std::path::Path;
 
 /// The roster of `folders` (a JSON list of paths) as the object `{"aeries": [<checked manifest>, ...], "refused": {<folder>:
 /// <why>}, "searched": [<folder>, ...], "host": <AERIE> | null}`. A folder whose manifest is refused is isolated: the others are kept and its reason is stated. A folder whose
-/// AERIE has the name of an earlier one is skipped. `host` names the AERIE of the first row whose build is entered on the host
-/// (`entry: "host"`), in the order searched, which a door reading host memory loads; none when no row is.
+/// AERIE has the name of an earlier one is skipped. `host` names the AERIE with a row whose build is entered on the host
+/// (`entry: "host"`), which a door reading host memory loads; none when no row is.
 ///
 /// # Errors
-/// The sentence naming the target id and both AERIEs when two AERIEs serve one canonical id, or the one saying `folders` is
+/// The sentence naming both AERIEs when two enter host memory, the one naming the target id and both AERIEs when two AERIEs serve one canonical id, or the one saying `folders` is
 /// not a JSON list of paths.
 pub fn of_folders(folders: &str) -> Result<String, String> {
     let J::Arr(list) = parse(folders)? else {
@@ -35,13 +36,30 @@ pub fn of_folders(folders: &str) -> Result<String, String> {
         }
     }
     owners(&found)?;
-    let host = found
+    let hosts: Vec<&J> = found
         .iter()
-        .find(|aerie| {
+        .filter(|aerie| {
             let rows = aerie.get("targets").map_or(&[][..], J::arr);
             rows.iter()
                 .any(|row| row.get("entry").and_then(J::str) == Some("host"))
         })
+        .collect();
+    if let [first, second, ..] = hosts[..] {
+        let name = |aerie: &J| {
+            aerie
+                .get("name")
+                .and_then(J::str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        return Err(format!(
+            "two libraries enter host memory: {} and {}; remove one from the search path",
+            name(first),
+            name(second)
+        ));
+    }
+    let host = hosts
+        .first()
         .and_then(|aerie| aerie.get("name").cloned())
         .unwrap_or(J::Null);
     Ok(emit(&J::Obj(
@@ -122,64 +140,91 @@ fn retired_refusal(aeries: &[J], id: &str) -> Option<String> {
     })
 }
 
-/// The served targets, as their manifests write them, as a tuple is spelled in a sentence; `none` for no target.
-fn served(words: &[&str]) -> String {
-    match words {
-        [] => "none".into(),
-        [one] => format!("({},)", quote(one)),
-        many => format!(
-            "({})",
-            many.iter().map(|i| quote(i)).collect::<Vec<_>>().join(", ")
-        ),
+/// How the row that states the request `id` is entered (`host`, `device` or `source`); empty for an id no row states.
+fn entry_of<'a>(aeries: &'a [J], id: &str) -> &'a str {
+    aeries
+        .iter()
+        .flat_map(|aerie| aerie.get("targets").map_or(&[][..], J::arr))
+        .find(|row| row.get("request").and_then(J::str) == Some(id))
+        .and_then(|row| row.get("entry").and_then(J::str))
+        .unwrap_or_default()
+}
+
+/// The device targets served, as their manifests write them, comma separated; `none is served` for no device.
+fn devices_served(aeries: &[J], owned: &[(String, String, String)]) -> String {
+    let devices: Vec<&str> = owned
+        .iter()
+        .filter(|(id, _, _)| entry_of(aeries, id) == "device")
+        .map(|(_, _, written)| written.as_str())
+        .collect();
+    if devices.is_empty() {
+        return "none is served".to_string();
     }
+    devices.join(", ")
+}
+
+/// The answer for a place `<id>:<ordinal>`: the id, its AERIE and the ordinal, when the id is a device row served and the ordinal
+/// is decimal digits of a whole number.
+fn placed(aeries: &[J], owned: &[(String, String, String)], place: &str) -> Result<String, String> {
+    let refused = || {
+        format!(
+            "the place {} is not '<target>:<ordinal>' of a device target ({})",
+            quote(place),
+            devices_served(aeries, owned)
+        )
+    };
+    let (id, ordinal) = place.trim().split_once(':').ok_or_else(refused)?;
+    let digits = !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit());
+    let ordinal = ordinal
+        .parse::<u32>()
+        .ok()
+        .filter(|_| digits)
+        .ok_or_else(refused)?;
+    let id = canonical(id).map_err(|_| refused())?;
+    let (id, aerie, _) = owned
+        .iter()
+        .find(|(known, _, _)| *known == id && entry_of(aeries, known) == "device")
+        .ok_or_else(refused)?;
+    Ok(emit(&J::Obj(
+        vec![
+            ("id".into(), J::Str(id.clone().into())),
+            ("aerie".into(), J::Str(aerie.clone().into())),
+            ("ordinal".into(), J::Num(f64::from(ordinal))),
+        ]
+        .into(),
+    )))
 }
 
 /// Which AERIE serves `target` (any spelling of the id), over `roster` as [`of_folders`] answered it: the object `{"id": the
-/// canonical id, "aerie": the AERIE's name}`.
+/// canonical id, "aerie": the AERIE's name}`, with `"ordinal": 0` when the row is entered on a device. A place written
+/// `<id>:<ordinal>` answers the same object with that ordinal.
 ///
 /// # Errors
 /// The sentence of [`canonical`] for a name that is no target id; for an id nobody serves, the sentence naming it, the ids
-/// that are served, the folders searched and every folder refused with its reason.
+/// that are served, the folders searched and every folder refused with its reason; for a place, the sentence naming it and the
+/// device targets served, when its id is no device target served or its ordinal is not decimal digits.
 pub fn serving(roster: &str, target: &str) -> Result<String, String> {
+    if target.contains(':') {
+        let roster = parse(roster)?;
+        let aeries = roster.get("aeries").map_or(&[][..], J::arr);
+        return placed(aeries, &owners(aeries)?, target);
+    }
     let id = canonical(target)?;
     let roster = parse(roster)?;
     let aeries = roster.get("aeries").map_or(&[][..], J::arr);
     let owned = owners(aeries)?;
     if let Some((id, aerie, _)) = owned.iter().find(|(known, _, _)| *known == id) {
-        return Ok(emit(&J::Obj(
-            vec![
-                ("id".into(), J::Str(id.clone().into())),
-                ("aerie".into(), J::Str(aerie.clone().into())),
-            ]
-            .into(),
-        )));
+        let mut members = vec![
+            ("id".into(), J::Str(id.clone().into())),
+            ("aerie".into(), J::Str(aerie.clone().into())),
+        ];
+        if entry_of(aeries, id) == "device" {
+            members.push(("ordinal".into(), J::Num(0.0)));
+        }
+        return Ok(emit(&J::Obj(members.into())));
     }
     if let Some(refusal) = retired_refusal(aeries, &id) {
         return Err(refusal);
     }
-    let words: Vec<&str> = owned
-        .iter()
-        .map(|(_, _, written)| written.as_str())
-        .collect();
-    let mut why = String::new();
-    for (_, reason) in roster.get("refused").map_or(&[][..], J::obj) {
-        why.push_str("; refused: ");
-        why.push_str(reason.str().unwrap_or_default());
-    }
-    let searched: Vec<&str> = roster
-        .get("searched")
-        .map_or(&[][..], J::arr)
-        .iter()
-        .filter_map(J::str)
-        .collect();
-    let searched = if searched.is_empty() {
-        "no folder".to_string()
-    } else {
-        searched.join(", ")
-    };
-    Err(format!(
-        "target {} is served by no backend found; the served targets are {} (searched: {searched}){why}",
-        quote(&id),
-        served(&words)
-    ))
+    Err(unserved(&roster, &id))
 }

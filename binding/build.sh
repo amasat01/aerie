@@ -3,7 +3,7 @@
 # interpreter's own extension name when it is free-threaded (ci/wheels.py extension names it; template/module.h picks the API).
 # Needs PYTHON (an interpreter whose headers the extension is built against; PY_INCLUDE names another header directory, e.g. of an
 # interpreter whose sysconfig points nowhere) and cargo on PATH. A regular interpreter gets the stable-ABI module (Python 3.12 and later); a free-threaded one gets the same sources built against its own API.
-# AERIE_SANITIZE=thread builds the module with ThreadSanitizer (the race gate of hawk loads it into a ThreadSanitizer interpreter; the
+# AERIE_SANITIZE=thread builds the module with ThreadSanitizer (ci/binding_tsan.sh loads it into a ThreadSanitizer interpreter; the
 # libraries of ci/dist.sh read the same variable); any other value is refused. The Rust static library stays uninstrumented.
 # RAPTOR is the raptor checkout (default: the sibling folder of this repository); RX_LIB and RX_INC override its library and header.
 set -e

@@ -22,9 +22,6 @@ use toolkit::{discover, wire, Env};
 
 /// The root of the CUDA toolkit this build can compile with, or `None` when the machine has none.
 fn toolkit_root(here: &Path) -> Option<PathBuf> {
-    for variable in ["HAWK_NVCC", "HAWK_DEVICE_COMPILER", "PATH"] {
-        println!("cargo::rerun-if-env-changed={variable}");
-    }
     let table = std::fs::read_to_string(here.join("facts/tools.json")).expect("facts/tools.json");
     let spec = wire::parse("the tool table", &table).unwrap_or_else(|why| panic!("{why}"));
     let env = Env::process();
@@ -46,12 +43,14 @@ fn main() {
     let mut stated = toolkit::inputs::read_stated(&here.join("inputs.txt"), checkouts)
         .unwrap_or_else(|why| panic!("{why}"));
     let device_toolkit = toolkit_root(&here);
-    if let Some(root) = &device_toolkit {
+    // the list's `env ... finds compiler` line: those names find the tool, and its version (`none` without a toolkit) is a word
+    let version = device_toolkit.as_ref().map(|root| {
         let nvcc = root.join("bin/nvcc").display().to_string();
-        let version =
-            toolkit::inputs::tool_version(&nvcc, "--version").unwrap_or_else(|why| panic!("{why}"));
-        stated.words.push(("nvcc".to_string(), version));
-    }
+        toolkit::inputs::tool_version(&nvcc, "--version").unwrap_or_else(|why| panic!("{why}"))
+    });
+    stated
+        .finds_tool("compiler", version)
+        .unwrap_or_else(|why| panic!("{why}"));
     toolkit::inputs::write_build_facts(&stated, checkouts, &out)
         .unwrap_or_else(|why| panic!("{why}"));
     println!("cargo::rustc-check-cfg=cfg(device_runtime)");

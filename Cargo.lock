@@ -9,7 +9,6 @@ dependencies = [
  "aerie_lowering",
  "aether_contract",
  "aether_raise",
- "aether_writers",
  "codec",
  "raptor_ir",
  "raptor_wings",
@@ -32,9 +31,7 @@ version = "0.0.1"
 dependencies = [
  "aerie_lowering",
  "aether_contract",
- "aether_writers",
  "codec",
- "raptor_ir",
  "raptor_wings",
  "toolkit",
  "writer_device",
@@ -57,8 +54,6 @@ dependencies = [
  "aerie_manifest",
  "aether_contract",
  "codec",
- "raptor_ir",
- "raptor_wings",
  "toolkit",
  "writer_c",
 ]

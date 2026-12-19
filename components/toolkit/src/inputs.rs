@@ -51,6 +51,14 @@ pub enum Input {
     },
     /// A path removed from what the `tree` lines expand to.
     Except(String),
+    /// What the environment decides: with no `finds`, the one variable `names` holds, whose value (empty when unset) is a word of
+    /// the identity; with `finds: Some(tool)`, the variables that find the tool `tool`, whose version is the word `tool`.
+    Env {
+        /// The variable names, in order.
+        names: Vec<String>,
+        /// The tool the names find, when they find one.
+        finds: Option<String>,
+    },
 }
 
 /// The stated inputs of one library: its lines and the words of the build that reads them.
@@ -78,7 +86,8 @@ pub fn parse(text: &str) -> Done<Vec<Input>> {
         let refused = || {
             Refusal::bad(format!(
                 "inputs.txt: the line {line:?} is not one of `crate <path>`, `tree <name> <path>`, `runtime <group>`, \
-                 `file <path>`, `built <path> <command>`, `except <path>`"
+                 `file <path>`, `built <path> <command>`, `except <path>`, `env <NAME>`, \
+                 `env <NAME>... finds <tool>`"
             ))
         };
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -104,6 +113,18 @@ pub fn parse(text: &str) -> Done<Vec<Input>> {
                     .to_string(),
             },
             ["except", path] => Input::Except((*path).to_string()),
+            ["env", name] if *name != "finds" => Input::Env {
+                names: vec![(*name).to_string()],
+                finds: None,
+            },
+            ["env", names @ .., "finds", tool]
+                if !names.is_empty() && !names.contains(&"finds") =>
+            {
+                Input::Env {
+                    names: names.iter().map(|name| (*name).to_string()).collect(),
+                    finds: Some((*tool).to_string()),
+                }
+            }
             _ => return Err(refused()),
         };
         lines.push(input);
@@ -120,6 +141,7 @@ fn named_path(input: &Input) -> &str {
         | Input::Built { path, .. }
         | Input::Except(path) => path,
         Input::Runtime(_) => RUNTIME_LIST,
+        Input::Env { .. } => "",
     }
 }
 
@@ -135,7 +157,7 @@ pub fn read_stated(inputs_txt: &Path, root: &Path) -> Done<Stated> {
     let lines = parse(&text)?;
     for input in &lines {
         let path = named_path(input);
-        if !root.join(path).exists() {
+        if !path.is_empty() && !root.join(path).exists() {
             return Err(Refusal::bad(format!(
                 "{}: the stated input {path} does not exist under {}",
                 inputs_txt.display(),
@@ -154,11 +176,55 @@ pub fn read_stated(inputs_txt: &Path, root: &Path) -> Done<Stated> {
             ))
         })?;
     let runs_compiler = lines.iter().any(|input| matches!(input, Input::Runtime(_)));
+    let mut words = build_words(runs_compiler)?;
+    words.extend(env_words(&lines, |name| std::env::var(name).ok()));
     Ok(Stated {
         backend,
-        words: build_words(runs_compiler)?,
         lines,
+        words,
     })
+}
+
+/// The words the `env` lines of `lines` state without a tool: each variable's value (empty when `lookup` finds none), named by
+/// the variable.
+pub fn env_words(
+    lines: &[Input],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .filter_map(|input| match input {
+            Input::Env { names, finds: None } => Some(names),
+            _ => None,
+        })
+        .flatten()
+        .map(|name| (name.clone(), lookup(name).unwrap_or_default()))
+        .collect()
+}
+
+impl Stated {
+    /// States the word `tool`: the version the build ran of the tool the list's `env ... finds <tool>` line names the finders of,
+    /// or `none` when the machine has no such tool.
+    ///
+    /// # Errors
+    /// Refuses a tool the list has no `finds` line for.
+    pub fn finds_tool(&mut self, tool: &str, version: Option<String>) -> Done<()> {
+        let stated = self
+            .lines
+            .iter()
+            .any(|input| matches!(input, Input::Env { finds: Some(found), .. } if found == tool));
+        if !stated {
+            return Err(Refusal::bad(format!(
+                "inputs.txt of {} has no line `env <NAME>... finds {tool}`: the version of {tool} is not a stated word",
+                self.backend
+            )));
+        }
+        self.words.push((
+            tool.to_string(),
+            version.unwrap_or_else(|| "none".to_string()),
+        ));
+        Ok(())
+    }
 }
 
 /// The value of the variable `name` that cargo sets for a build script.
@@ -318,7 +384,7 @@ pub fn files(stated: &Stated, root: &Path) -> Done<BTreeMap<String, PathBuf>> {
             Input::File(path) => {
                 found.insert(path.clone(), root.join(path));
             }
-            Input::Built { .. } | Input::Except(_) => {}
+            Input::Built { .. } | Input::Except(_) | Input::Env { .. } => {}
         }
     }
     Ok(found)
@@ -391,6 +457,13 @@ pub fn announce(stated: &Stated, root: &Path) -> Done<()> {
     }
     if stated.words.iter().any(|(name, _)| name == "cxx") {
         println!("cargo::rerun-if-env-changed=CXX");
+    }
+    for input in &stated.lines {
+        if let Input::Env { names, .. } = input {
+            for name in names {
+                println!("cargo::rerun-if-env-changed={name}");
+            }
+        }
     }
     Ok(())
 }

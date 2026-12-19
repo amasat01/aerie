@@ -9,6 +9,7 @@
     "auto_segmented_set",
     "team_threads"
   ],
+  "wide_forms": ["auto", "thread"],
   "form": {
     "lazy_leaf_width": 32,
     "rolled_fold_min": 16,

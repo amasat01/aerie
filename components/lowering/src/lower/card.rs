@@ -122,6 +122,8 @@ pub struct BuildNumbers {
     /// The build settings the target declares, by the names a request states them under; a setting no target of a build declares is
     /// refused by name.
     pub settings: Vec<String>,
+    /// The values of the `wide_form` setting the target builds, by the words a user states them in (`auto`, `thread`, `team`).
+    pub wide_forms: Vec<String>,
 }
 
 /// What the placement of wide values reads of the target for one scalar width.
@@ -214,6 +216,35 @@ pub fn setting_names(json: &Json) -> Result<Vec<String>, Refusal> {
                 .ok_or_else(|| fault("facts: settings is not a list of names"))
         })
         .collect()
+}
+
+/// The words of a card's `wide_forms` list: the values of the `wide_form` setting its target builds, each one of `auto`, `thread` and
+/// `team`, none twice, at least one.
+///
+/// # Errors
+/// A sentence naming the file when a value is none of the three, is listed twice, or the list is empty.
+pub fn wide_form_names(json: &Json, file: &str) -> Result<Vec<String>, Refusal> {
+    let mut found: Vec<String> = vec![];
+    for name in json.arr() {
+        let word = name
+            .str()
+            .filter(|word| ["auto", "thread", "team"].contains(word))
+            .ok_or_else(|| {
+                fault(format!(
+                    "facts: {file}: wide_forms lists a value that is not auto, thread or team"
+                ))
+            })?;
+        if found.iter().any(|held| held == word) {
+            return Err(fault(format!(
+                "facts: {file}: wide_forms lists {word} twice"
+            )));
+        }
+        found.push(word.to_string());
+    }
+    if found.is_empty() {
+        return Err(fault(format!("facts: {file}: wide_forms lists no value")));
+    }
+    Ok(found)
 }
 
 /// The two team sizes of the card: the smaller serves a matrix up to its own order, the larger the rest. A card whose larger

@@ -31,7 +31,7 @@ pub fn plan_of(order: &[&str]) -> String {
     };
     let steps: Vec<String> = order.iter().map(step).collect();
     format!(
-        "{{\"steps\":[{}],\"linker\":\"lib_{}\",\"loads\":null,\"alone\":[]}}",
+        "{{\"steps\":[{}],\"linker\":\"lib_{}\",\"loads\":null,\"alone\":[],\"stored\":true}}",
         steps.join(","),
         order[0]
     )

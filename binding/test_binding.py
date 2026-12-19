@@ -1247,6 +1247,16 @@ with tempfile.TemporaryDirectory() as root:
     )
     head = "serving: target 'tpu' is served by no backend found; the served targets are ('host',) "
     assert str(e).startswith(head + f"(searched: {good}, {wings}); refused: "), str(e)
+    e = raises(
+        ValueError,
+        lambda: c.backend_serving(made, "host:0"),
+        "backend_serving: an ordinal on a row not entered on a device is refused",
+    )
+    assert str(e) == (
+        "serving: the place 'host:0' is not '<target>:<ordinal>' of a device target "
+        "(none is served)"
+    ), str(e)
+    done.append("backend_serving: an ordinal is refused on a row not entered on a device")
 
 test_record_entries.run(done, raises, o, c, lib_path)
 test_build_script.run(done)

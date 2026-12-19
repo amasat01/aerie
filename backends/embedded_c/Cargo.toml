@@ -13,8 +13,6 @@ crate-type = ["rlib"]
 [dependencies]
 aerie_lowering = { path = "../../components/lowering" }
 toolkit = { path = "../../components/toolkit" }
-raptor_ir = { path = "../../../raptor/rs/ir" }
-raptor_wings = { path = "../../../raptor/rs/wings" }
 aether_contract = { path = "../../../aether/rs/contract" }
 writer_c = { path = "../../../aether/rs/writer_c" }
 codec = { path = "../../../raptor/rs/codec" }

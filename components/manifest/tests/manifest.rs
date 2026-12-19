@@ -188,18 +188,17 @@ fn a_roster_isolates_a_refused_folder_and_refuses_two_aeries_serving_one_id() {
 }
 
 #[test]
-fn a_roster_names_the_first_aerie_with_a_row_entered_on_the_host_and_none_without_one() {
+fn a_roster_names_the_aerie_with_a_row_entered_on_the_host_and_none_without_one() {
     let source = folder_with(&manifest_of(
         "text",
         &[&row("c").replace(r#""entry":"host""#, r#""entry":"source""#)],
     ));
     let host = folder_with(&manifest_of("base", &[&row("host")]));
-    let later = folder_with(&manifest_of("other", &[&row("host2")]));
     let host_of = |list: &[&Path]| {
         let roster = parse(&roster::of_folders(&folders(list)).unwrap()).unwrap();
         roster.get("host").cloned().expect("the roster states host")
     };
-    assert_eq!(host_of(&[&source, &host, &later]).str(), Some("base"));
+    assert_eq!(host_of(&[&source, &host]).str(), Some("base"));
     assert!(matches!(host_of(&[&source]), J::Null));
     assert!(matches!(host_of(&[]), J::Null));
 }
@@ -351,4 +350,91 @@ fn the_c_face_writes_the_answer_or_the_refusal_into_a_reply_of_the_header_size_o
     let status = unsafe { abi::omf_target_id(name.as_ptr(), &raw mut other) };
     assert_eq!(status, 2);
     assert!(other.text.is_null() && other.keep.is_null());
+}
+
+/// A row of `id` entered as `entry` (`host`, `device` or `source`).
+fn row_entered(id: &str, entry: &str) -> String {
+    row(id).replace(r#""entry":"host""#, &format!(r#""entry":"{entry}""#))
+}
+
+/// The roster of one AERIE holding a host row, a device row and a source row.
+fn three_kinds() -> String {
+    roster::of_folders(&folders(&[&folder_with(&manifest_of(
+        "all",
+        &[
+            &row_entered("host", "host"),
+            &row_entered("dev", "device"),
+            &row_entered("c", "source"),
+        ],
+    ))]))
+    .unwrap()
+}
+
+#[test]
+fn a_device_row_answers_its_ordinal_and_a_host_or_source_row_answers_none() {
+    let made = three_kinds();
+    assert_eq!(
+        roster::serving(&made, "dev:1").unwrap(),
+        r#"{"id":"dev","aerie":"all","ordinal":1}"#
+    );
+    assert_eq!(
+        roster::serving(&made, " Dev:0 ").unwrap(),
+        r#"{"id":"dev","aerie":"all","ordinal":0}"#
+    );
+    assert_eq!(
+        roster::serving(&made, "dev").unwrap(),
+        r#"{"id":"dev","aerie":"all","ordinal":0}"#
+    );
+    for plain in ["host", "c"] {
+        let answer = roster::serving(&made, plain).unwrap();
+        assert!(!answer.contains("ordinal"), "{answer}");
+    }
+}
+
+#[test]
+fn a_place_that_is_no_ordinal_of_a_device_target_is_refused_naming_the_device_targets_served() {
+    let made = three_kinds();
+    let head = "the place '";
+    let tail = "' is not '<target>:<ordinal>' of a device target (dev)";
+    for bad in [
+        "host:0",
+        "c:0",
+        "tpu:0",
+        "dev:",
+        "dev:x",
+        "dev:-1",
+        "dev:1.5",
+        "dev:1:2",
+        "dev:99999999999",
+    ] {
+        assert_eq!(
+            roster::serving(&made, bad).unwrap_err(),
+            format!("{head}{bad}{tail}")
+        );
+    }
+    let no_device = roster::of_folders(&folders(&[&folder_with(&manifest_of(
+        "only",
+        &[&row("host")],
+    ))]))
+    .unwrap();
+    assert_eq!(
+        roster::serving(&no_device, "host:0").unwrap_err(),
+        "the place 'host:0' is not '<target>:<ordinal>' of a device target (none is served)"
+    );
+    assert!(roster::serving(&made, "tpu")
+        .unwrap_err()
+        .starts_with("target 'tpu' is served by no backend found"));
+}
+
+#[test]
+fn two_libraries_entering_host_memory_are_refused_by_name_in_the_order_searched() {
+    let first = folder_with(&manifest_of("base", &[&row("host")]));
+    let second = folder_with(&manifest_of("other", &[&row("host2")]));
+    let why = roster::of_folders(&folders(&[&first, &second])).unwrap_err();
+    assert_eq!(
+        why,
+        "two libraries enter host memory: base and other; remove one from the search path"
+    );
+    let device = folder_with(&manifest_of("dev", &[&row_entered("dev", "device")]));
+    assert!(roster::of_folders(&folders(&[&first, &device])).is_ok());
 }

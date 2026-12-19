@@ -10,6 +10,7 @@ crate aether/rs/contract
 crate aether/rs/writers
 crate aether/rs/writer_c
 crate aether/rs/reader
+crate raptor/rs/codec
 crate raptor/rs/core
 crate raptor/rs/door
 crate raptor/rs/ir

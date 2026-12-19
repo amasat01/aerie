@@ -1,6 +1,6 @@
 #!/bin/sh
 # The gate of the AERIE libraries (components/lowering and every folder of backends/) and the tools that prove them. Usage: sh ci/gate.sh [leg ...]   (no argument: every leg, in this order)
-#   fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders
+#   fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders isolation
 # Environment: PYTHON (the interpreter the binding is built for; the binding leg is red without it), AERIE_EAGLE_SRC (the eagle source root; every leg that builds is red without it), CXX (the C++ compiler of the cpu library's runtime), CLANG_TIDY (the clang-tidy
 # program; the tidy leg is RED without it), the cformat leg skips, saying so, unless clang-format is major version 23, PYTHON_FLOOR and FLOOR_INCLUDE (a Python 3.12 interpreter with NumPy and its headers; the floor leg
 # skips, saying so, when the interpreter is absent; the default is the macOS command line tools' one). The siblings ../raptor and ../aether are inputs (RAPTOR names the first);
@@ -12,8 +12,8 @@
 # and the raptor sibling (RAPTOR);
 # no prebuilt door library is an input. The cuda library also embeds the door's device group when the machine has a CUDA toolkit (nvcc: HAWK_NVCC or PATH; see the header of
 # backends/cuda/build.rs); without one it is built without the door, and the exports leg prints which mode it checked.
-# AERIE_SANITIZE=thread builds the binding and the cpu library's C and C++ objects with ThreadSanitizer (the binding and wheels legs, run
-# by a ThreadSanitizer interpreter: hawk's tests/sanitize/tsan_ft.sh); the Rust code stays uninstrumented, and no other value is accepted.
+# The binding_tsan leg builds the binding and the cpu library's C and C++ objects with ThreadSanitizer (AERIE_SANITIZE=thread; see
+# ci/binding_tsan.sh); the Rust code stays uninstrumented.
 # Each leg prints what it examined and is RED when it examined nothing. The exit status is non-zero when any leg is red.
 cd "$(dirname "$0")/.." || exit 2
 . ./ci/backends.sh
@@ -325,7 +325,19 @@ leg_folders() {
   [ ! -s "$out.hits" ] || { head -8 "$out.hits"; echo "RED: a backend names a path of another backend"; return 1; }
 }
 
-legs=${*:-fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders}
+# The isolation proof of every backend (ci/isolation.sh, which states what each leg measures): the read set of each library's
+# build within its stated inputs and every declared crate named, an edit outside moving nothing and one inside moving it, and the
+# same folder rebuilding the same bytes. It runs over copies under ISOLATION_ROOT (default target/isolation, kept, so a later run
+# rebuilds only what changed). The merge across separately built libraries is replay/tests/wing_split_merge.rs, in the test leg.
+leg_isolation() {
+  # shellcheck disable=SC2046
+  ISOLATION_ROOT=${ISOLATION_ROOT:-$PWD/target/isolation} sh ci/isolation.sh $(backend_ids) >"$out" 2>&1
+  status=$?
+  grep -E '^(== |built:|read set|edges:|outside:|inside:|same folder|RED|GREEN)' "$out" | cut -c1-220
+  return $status
+}
+
+legs=${*:-fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders isolation}
 # a leg that skipped has proven nothing: it is listed as SKIPPED, never as green
 green=; red=; skipped=
 for l in $legs; do

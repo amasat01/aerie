@@ -36,8 +36,10 @@ pub struct Plan {
     pub linker: String,
     /// The backend whose runtime loads the build; none for a build of targets built alone.
     pub loads: Option<String>,
-    /// The targets built alone, in the order asked.
+    /// The targets built alone, in the order asked, when the ask mixes them with rows that are linked.
     pub alone: Vec<Alone>,
+    /// Whether the build is stored: false for an ask made only of source rows, whose steps no library holds.
+    pub stored: bool,
 }
 
 /// How a row's code is entered.
@@ -153,10 +155,57 @@ fn row_of(roster: &J, id: &str) -> Result<Row, Refusal> {
             entry,
         });
     }
-    Err(Refusal::bad_request(format!(
-        "target {} is served by no backend of the roster",
-        quote(id)
-    )))
+    Err(Refusal::bad_request(unserved(roster, id)))
+}
+
+/// The served targets, as their manifests write them, as a tuple is spelled in a sentence; `none` for no target.
+fn served(words: &[&str]) -> String {
+    match words {
+        [] => "none".into(),
+        [one] => format!("({},)", quote(one)),
+        many => format!(
+            "({})",
+            many.iter().map(|i| quote(i)).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+/// The sentence for target `id` when no backend of `roster` serves it: the served targets, the folders searched and every
+/// folder refused with its reason.
+#[must_use]
+pub fn unserved(roster: &J, id: &str) -> String {
+    let words: Vec<&str> = roster
+        .get("aeries")
+        .map_or(&[][..], J::arr)
+        .iter()
+        .flat_map(|aerie| aerie.get("targets").map_or(&[][..], J::arr))
+        .filter_map(|row| {
+            row.get("written")
+                .or_else(|| row.get("request"))
+                .and_then(J::str)
+        })
+        .collect();
+    let mut why = String::new();
+    for (_, reason) in roster.get("refused").map_or(&[][..], J::obj) {
+        why.push_str("; refused: ");
+        why.push_str(reason.str().unwrap_or_default());
+    }
+    let searched: Vec<&str> = roster
+        .get("searched")
+        .map_or(&[][..], J::arr)
+        .iter()
+        .filter_map(J::str)
+        .collect();
+    let searched = if searched.is_empty() {
+        "no folder".to_string()
+    } else {
+        searched.join(", ")
+    };
+    format!(
+        "target {} is served by no backend found; the served targets are {} (searched: {searched}){why}",
+        quote(id),
+        served(&words)
+    )
 }
 
 /// The refusal of two rows that share a role only one of them may hold.
@@ -190,6 +239,24 @@ impl Plan {
         }
         let mut order: Vec<&Row> = leader.into_iter().copied().collect();
         order.extend(stepped.iter().filter(|r| !r.leads));
+        if !alone.is_empty() && order.is_empty() {
+            let steps = alone
+                .iter()
+                .map(|row| Step {
+                    target: row.target.clone(),
+                    aerie: row.aerie.clone(),
+                    companions: vec![],
+                    follows: None,
+                })
+                .collect();
+            return Ok(Plan {
+                steps,
+                linker: alone[0].aerie.clone(),
+                loads: None,
+                alone: vec![],
+                stored: false,
+            });
+        }
         let steps = order
             .iter()
             .map(|row| Step {
@@ -210,10 +277,7 @@ impl Plan {
             .map(|h| &h.aerie)
             .or(order.first().map(|r| &r.aerie))
             .cloned();
-        let linker = loads
-            .clone()
-            .or_else(|| alone.first().map(|r| r.aerie.clone()))
-            .unwrap_or_default();
+        let linker = loads.clone().unwrap_or_default();
         let alone = alone
             .iter()
             .map(|r| Alone {
@@ -226,11 +290,12 @@ impl Plan {
             linker,
             loads,
             alone,
+            stored: true,
         })
     }
 
     /// The plan as JSON text: `{"steps": [{"target", "aerie", "companions", "follows"}], "linker", "loads", "alone":
-    /// [{"target", "aerie"}]}`.
+    /// [{"target", "aerie"}], "stored"}`.
     #[must_use]
     pub fn to_json(&self) -> String {
         let text = |t: &str| J::Str(t.to_string().into());
@@ -271,6 +336,7 @@ impl Plan {
                 ("linker".into(), text(&self.linker)),
                 ("loads".into(), self.loads.as_deref().map_or(J::Null, text)),
                 ("alone".into(), J::Arr(alone)),
+                ("stored".into(), J::Bool(self.stored)),
             ]
             .into(),
         ))
@@ -327,6 +393,10 @@ impl Plan {
             linker: text_at(&value, "linker")?,
             loads: maybe_at(&value, "loads")?,
             alone,
+            stored: match value.get("stored") {
+                Some(J::Bool(stored)) => *stored,
+                _ => return Err(bad("stored")),
+            },
         })
     }
 }

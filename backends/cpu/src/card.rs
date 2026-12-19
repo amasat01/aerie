@@ -4,7 +4,7 @@ use crate::host_facts::host_fusion;
 use aerie_lowering::facts::{CardSet, FusionRow};
 use aerie_lowering::lower::card::{
     box_lanes, card_json, defect, number, setting_names, steps_reverse, team_threads,
-    wide_thresholds, BuildNumbers, ContractionRoute, TargetCards, WarpForm,
+    wide_form_names, wide_thresholds, BuildNumbers, ContractionRoute, TargetCards, WarpForm,
 };
 use aerie_lowering::lower::image::ImageCommand;
 use aerie_lowering::lower::request::{KernelRequest, Keys};
@@ -166,6 +166,11 @@ pub fn host_build(text: &str) -> Result<BuildNumbers, Refusal> {
         settings: setting_names(
             top.req("settings")
                 .map_err(|why| fault(format!("facts: build.json: {why}")))?,
+        )?,
+        wide_forms: wide_form_names(
+            top.req("wide_forms")
+                .map_err(|why| fault(format!("facts: build.json: {why}")))?,
+            "build.json",
         )?,
     };
     for done in [form.done(), lanes.done(), top.done()] {

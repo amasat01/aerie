@@ -252,3 +252,67 @@ fn a_tree_root_is_the_one_folder_its_name_states() {
     let repeated = tree_root(&twice, root, "eagle").unwrap_err().message;
     assert!(repeated.contains("more than one line"), "{repeated}");
 }
+
+#[test]
+fn an_env_line_states_a_variable_whose_value_is_a_word_or_names_that_find_a_tool() {
+    assert_eq!(
+        parse("env STATED_VARIABLE\nenv FIND_ONE PATH finds compiler\n").unwrap(),
+        [
+            Input::Env {
+                names: vec!["STATED_VARIABLE".into()],
+                finds: None
+            },
+            Input::Env {
+                names: vec!["FIND_ONE".into(), "PATH".into()],
+                finds: Some("compiler".into())
+            }
+        ]
+    );
+    for bad in [
+        "env",
+        "env finds compiler",
+        "env A B",
+        "env A finds",
+        "env A finds b c",
+    ] {
+        assert!(
+            parse(bad).unwrap_err().message.contains("inputs.txt"),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn the_version_of_a_found_tool_moves_the_identity_and_no_tool_has_its_own_word() {
+    let scratch = checkouts();
+    let tool = |version: &str| {
+        let path = scratch.0.join(format!("tool-{version}"));
+        fs::write(&path, format!("#!/bin/sh\necho 'release {version}'\n")).unwrap();
+        std::process::Command::new("chmod")
+            .arg("+x")
+            .arg(&path)
+            .status()
+            .unwrap();
+        tool_version(&path.display().to_string(), "--version").unwrap()
+    };
+    let with = |version: Option<String>, list: &str| {
+        let mut stated = Stated {
+            backend: "x".into(),
+            lines: parse(list).unwrap(),
+            words: vec![],
+        };
+        stated
+            .finds_tool("compiler", version)
+            .map(|()| identity(&stated, &scratch.0).unwrap())
+    };
+    let list = format!("{LIST}env FIND_ONE PATH finds compiler\n");
+    let (one, two, none) = (
+        with(Some(tool("12.4")), &list).unwrap(),
+        with(Some(tool("12.6")), &list).unwrap(),
+        with(None, &list).unwrap(),
+    );
+    assert_eq!(one, with(Some(tool("12.4")), &list).unwrap());
+    assert!(one != two && one != none && two != none);
+    // a library whose list does not say the names find that tool states no word for it
+    assert!(with(None, LIST).unwrap_err().message.contains("compiler"));
+}

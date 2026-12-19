@@ -329,6 +329,7 @@ fn shared_numbers() -> BuildNumbers {
         steps_reverse: None,
         wide: wide.to_vec(),
         settings: SETTINGS.map(String::from).to_vec(),
+        wide_forms: ["auto", "thread", "team"].map(String::from).to_vec(),
     }
 }
 

@@ -21,7 +21,7 @@ pub struct Call {
     /// The request as the front end states it, without a machine.
     request: Json,
     /// The dump text of the nodes the request's sinks name.
-    dump: String,
+    pub dump: String,
 }
 
 /// The call with its plane `from` named `to` in the request and in the nodes, as a front end that names it so would state it.

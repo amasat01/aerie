@@ -4,8 +4,8 @@ use crate::image::{command_of_request, form_of};
 use aerie_lowering::facts::{CardSet, FusionRow};
 use aerie_lowering::lower::card::{
     box_lanes, card_json, defect, number, positive, setting_names, steps_reverse, team_threads,
-    text, wide_thresholds, BuildNumbers, ContractionRoute, TargetCards, WarpForm, WideLimits,
-    BOX_LANES_MAX,
+    text, wide_form_names, wide_thresholds, BuildNumbers, ContractionRoute, TargetCards, WarpForm,
+    WideLimits, BOX_LANES_MAX,
 };
 use aerie_lowering::lower::image::ImageCommand;
 use aerie_lowering::lower::request::{KernelRequest, Keys};
@@ -114,6 +114,8 @@ pub struct DeviceCard {
     pub wide_rows: Vec<WideRow>,
     /// The build settings the device declares, by the names a request states them under.
     pub settings: Vec<String>,
+    /// The values of the `wide_form` setting the device builds.
+    pub wide_forms: Vec<String>,
     /// The largest extent a team of threads works on.
     pub linalg_team_max_dim: i64,
     /// The most FP32 lanes per FP64 lane a device may have for a double warp row to be taken.
@@ -511,6 +513,7 @@ impl DeviceCard {
             steps_reverse: Some(self.steps_reverse.clone()),
             wide: self.wide_class(arch)?.limits.clone(),
             settings: self.settings.clone(),
+            wide_forms: self.wide_forms.clone(),
         })
     }
 }
@@ -609,6 +612,11 @@ fn part(top: &mut Keys, key: &'static str, file: &str) -> Result<Json, Refusal> 
         .map_err(|why| fault(format!("facts: {file}: {why}")))
 }
 
+/// The values of `wide_form` the card's `wide_forms` lists.
+fn wide_forms_of(top: &mut Keys, file: &str) -> Result<Vec<String>, Refusal> {
+    wide_form_names(&part(top, "wide_forms", file)?, file)
+}
+
 /// Reads the text of the device build card (`cuda_build.json`).
 pub fn device_build(text: &str) -> Result<DeviceCard, Refusal> {
     let file = "cuda_build.json";
@@ -690,6 +698,7 @@ pub fn device_build(text: &str) -> Result<DeviceCard, Refusal> {
             top.req("settings")
                 .map_err(|why| fault(format!("facts: {file}: {why}")))?,
         )?,
+        wide_forms: wide_forms_of(&mut top, file)?,
     };
     if found.slice_min % found.warp_size != 0 {
         return Err(fault(format!(

@@ -60,7 +60,7 @@ use request::{
     Body, DeclaredSlot, KernelAnswer, KernelRequest, Member, PlaneFacts, RelationKind, Settings,
     TargetText,
 };
-use request::{Steps, UnitAnswer, UnitSet};
+use request::{Steps, UnitAnswer, UnitSet, WideForm};
 
 /// A unit waiting to be written: the body its walk is taken over and what the steps before the write have decided for it.
 pub(super) struct Pending {
@@ -275,6 +275,29 @@ impl Cards {
             }))
     }
 
+    /// Refuses a `wide_form` value this library's own card does not build: the card of the step is the one that decides, whatever
+    /// the card of a leader or a companion declares.
+    fn refuse_unbuilt_wide_form(&self, request: &KernelRequest) -> Result<(), Refusal> {
+        let word = match request.settings.wide_form {
+            WideForm::Auto => "auto",
+            WideForm::Thread => "thread",
+            WideForm::Team => "team",
+        };
+        let builds = &self.target.deciding().wide_forms;
+        if builds.iter().any(|held| held == word) {
+            return Ok(());
+        }
+        Err(bad(format!(
+            "wide_form \"{word}\" is not one the target \"{}\" builds: its card's wide_forms are [{}]",
+            self.served_name,
+            builds
+                .iter()
+                .map(|held| format!("\"{held}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
+    }
+
     /// Refuses a build setting the request states that neither the library's target declares nor, for a library that lowers beside
     /// a leader, the leader's target (the keys its peer record lists).
     fn refuse_undeclared_settings(&self, request: &KernelRequest) -> Result<(), Refusal> {
@@ -327,6 +350,7 @@ pub fn lower<B: Backend>(
     refine_stop_rule(ctx, &request)?;
     let cards = Cards::load(backend, &request, docs)?;
     cards.refuse_undeclared_settings(&request)?;
+    cards.refuse_unbuilt_wide_form(&request)?;
     let mut units = kernel_units(ctx, &request, &cards, docs, request.exports_block)?;
     if !request.derived.is_empty() {
         units.extend(derived_units(ctx, &request, &cards, docs, &units)?);

@@ -10,6 +10,7 @@ crate aether/rs/writers
 crate aether/rs/writer_host
 crate aether/rs/raise
 crate aether/rs/reader
+crate raptor/rs/codec
 crate raptor/rs/core
 crate raptor/rs/door
 crate raptor/rs/ir
@@ -33,5 +34,6 @@ built raptor/target/release/libraptor_wings.a "cargo build --release -p raptor_i
 runtime core
 runtime host
 runtime absent
+env AERIE_SANITIZE
 except eagle/eagle/door/device
 except eagle/eagle/cuda
