@@ -6,12 +6,15 @@
 #
 # Everything runs over COPIES: the repository and its siblings aether, eagle and raptor (RAPTOR names the last; default ../raptor)
 # are copied into ISOLATION_ROOT (default: a new folder under TMPDIR; a folder given again is updated, and its builds are reused),
-# raptor's contract archives are built there, and each backend is built in a target folder of its own (ISOLATION_ROOT/target/<id>),
+# raptor's contract archives are built there, and each backend is built in folders of its own (ISOLATION_ROOT/target/<id>, build/<id>),
 # so every file of that folder belongs to the one library. The checkouts are never edited. Needs CXX and cargo; JOBS (default 2).
+# Nothing here knows where cargo places things inside a target folder: each build prints its messages (--message-format=json)
+# and components/toolkit/examples/read_set.rs (`read_set says`) names from them, with `cargo metadata`, every build script's
+# out folder and every file a compile wrote.
 #
-# Leg 1, READ SET within the stated inputs, for the reads that leave a trace: rustc's dependency file of the library
-# (target/release/lib<name>.d), every `rerun-if-changed` of every build script, every compiler dependency file (*.d) in the
-# scripts' out folders. components/toolkit/examples/read_set.rs runs it: every path is resolved (links followed) and held
+# Leg 1, READ SET within the stated inputs, for the reads that leave a trace: every compiler dependency file (*.d) beside a file
+# a compile wrote, every `rerun-if-changed` of every build script run, every compiler dependency file in the scripts' out
+# folders. components/toolkit/examples/read_set.rs runs it: every path is resolved (links followed) and held
 # against the resolved plain files of the expansion the identity hashes, so a read through a link lands where the link points
 # and a stated link to an unstated file is RED by name; a path outside the copies and under no system root (the Rust
 # toolchain, CARGO_HOME, the C++ compiler's prefix, /usr, /Library, /Applications, /System, /opt) is RED, so a read of the real
@@ -19,8 +22,8 @@
 # `rerun-if-env-changed`) to the ones the identity reads: the names cargo sets, CXX when the list states a runtime group, and the names an `env` line of the
 # list states (the variable's value is a word, or the names find a tool whose version is a word).
 # Then the backend crate is compiled with `-D unused-crate-dependencies`: a crate its Cargo.toml declares and its source never
-# names is RED. Not vacuous: RED when the dependency file is missing or lacks the backend's own src/lib.rs, when no build
-# script output was found, or when the expansion is empty. Not seen: a read that leaves no trace (leg 1b).
+# names is RED. Not vacuous: RED when the read set lacks the backend's own src/lib.rs, when cargo stated no build script
+# run or a run's record of its output is not found, or when the expansion is empty. Not seen: a read that leaves no trace (leg 1b).
 #
 # Leg 2, EDIT OUTSIDE, NOTHING MOVES; EDIT INSIDE, IT MOVES. Measured: the SHA-256 of the built library file and the identity the
 # build wrote (out/identity.txt of the backend crate), before and after. One file of each class outside the library's expansion
@@ -34,11 +37,11 @@
 # the identity equal the first build's. Not vacuous: the build in between (leg 2's inside edit) differed from the first.
 #
 # Leg 1b, UNTRACED READS: every file of the four copies outside the expansion (every one, by the list the read-set leg wrote;
-# build outputs and .git aside) gets one appended newline at once; every build script of the library is made to run again
-# (their run fingerprints are removed) and the library is rebuilt. Its SHA-256, its identity and the digest of every file its
-# build scripts wrote (target/release/build/*/out) must equal the first build's: a build script that read an outside file with
+# build outputs and .git aside) gets one appended newline at once; every package with a build script is cleaned by cargo
+# (cargo clean -p), so each script is compiled and run again, and the library is rebuilt. Its SHA-256, its identity and the
+# digest of every file its build scripts wrote (their out folders, as cargo states them) must equal the first build's: a build script that read an outside file with
 # no trace, whether its bytes reach the library or only its out folder, moves one of them. The copies are then restored. Not
-# vacuous: RED when no outside file was found or when the rebuild ran no build script. Not seen: an untraced read whose bytes
+# vacuous: RED when no outside file was found or when the rebuild compiled fewer build scripts anew than ran before. Not seen: an untraced read whose bytes
 # change nothing written (a read that only decides), and reads in rustc beyond its dependency file. A trace of the whole build's
 # system calls (every path opened, held to the expansion) is the proof of those, and needs a Linux machine (strace).
 #
@@ -68,29 +71,41 @@ cd "$root/aerie" || exit 2
 . ./ci/backends.sh
 CARGO_TARGET_DIR=$root/target/tools cargo build -q --release -p toolkit --example read_set || exit 1
 read_set=$root/target/tools/release/examples/read_set
+metadata=$root/metadata.json
+cargo metadata -q --format-version 1 >"$metadata" || exit 1
 sysroot=$(rustc --print sysroot)
 cxx_prefix=$(dirname "$(dirname "$(command -v "$CXX")")")
 cxx_real=$(cd "$cxx_prefix" && pwd -P)
 system_roots="$sysroot ${CARGO_HOME:-$HOME/.cargo} $HOME/.rustup $cxx_prefix $cxx_real /usr /Library /Applications /System /opt"
 
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -c1-64; }
-# build <id>: builds the library; prints "<sha256> <identity>" of what it built
+# folders <id> <command>...: the command with cargo's folders for <id>: its target folder and a build folder of its own apart
+# from it, so that every run also proves the legs find nothing by a place inside the target folder
+folders() { folders_id=$1; shift; CARGO_TARGET_DIR=$root/target/$folders_id CARGO_BUILD_BUILD_DIR=$root/build/$folders_id "$@"; }
+# says <id> <package> <what>: what cargo said of the last build of <id> (read_set says): the out folder of the package's build
+# script run (out) or the files its compile wrote (file); nothing here knows where cargo places things
+says() { awk -v what="$3" -v package="$2" '$1 == what && $2 == package { sub(/^[^ ]+ [^ ]+ /, ""); print }' "$root/says_$1.txt"; }
+# build <id>: builds the library; prints "<sha256> <identity>" of what it built, or one RED line saying what failed
 build() {
-  target=$root/target/$1
-  CARGO_TARGET_DIR=$target cargo build -q --release -j "$JOBS" -p "$(backend_library "$1")_door" >"$root/build_$1.log" 2>&1 ||
-    { tail -5 "$root/build_$1.log"; return 1; }
-  identity=$(cat "$target"/release/build/"$(backend_library "$1")"-*/out/identity.txt 2>/dev/null)
-  [ -n "$identity" ] || { echo "no identity.txt for $1"; return 1; }
-  echo "$(sha "$target/release/lib$(backend_library "$1").$ext") $identity"
+  built_name=$(backend_library "$1")
+  folders "$1" cargo build -q --release -j "$JOBS" --message-format=json -p "${built_name}_door" \
+    >"$root/messages_$1.json" 2>"$root/build_$1.log" ||
+    { echo "RED: $1 does not build: $(tail -3 "$root/build_$1.log" | tr '\n' ' ')"; return 1; }
+  "$read_set" says "$root/messages_$1.json" "$metadata" >"$root/says_$1.txt" || { echo "$(cat "$root/says_$1.txt")"; return 1; }
+  built_out=$(says "$1" "$built_name" out)
+  [ -f "$built_out/identity.txt" ] ||
+    { echo "RED: $1 built, but its identity file was not found at ${built_out:-<no build script run of $built_name stated>}/identity.txt"; return 1; }
+  built_file=$(says "$1" "${built_name}_door" file | grep "\.$ext\$")
+  [ -f "$built_file" ] || { echo "RED: $1 built, but cargo stated no loadable object of ${built_name}_door"; return 1; }
+  echo "$(sha "$built_file") $(cat "$built_out/identity.txt")"
 }
 # append <file> <text>: one line at the end of a file of the copy
 append() { printf '%s\n' "$2" >>"$1"; }
 
 leg_read_set() { # <id>
-  name=$(backend_library "$1"); target=$root/target/$1
-  cargo metadata -q --format-version 1 --manifest-path "$root/aerie/Cargo.toml" >"$root/metadata.json" || return 1
-  "$read_set" "$root" "$1" "$name" "$target" "$system_roots" "$root/stated_$1.txt" "$root/metadata.json" || return 1
-  CARGO_TARGET_DIR=$target cargo rustc -q --release -j "$JOBS" -p "$name" --lib -- -D unused-crate-dependencies \
+  name=$(backend_library "$1")
+  "$read_set" "$root" "$1" "$name" "$root/messages_$1.json" "$system_roots" "$root/stated_$1.txt" "$metadata" || return 1
+  folders "$1" cargo rustc -q --release -j "$JOBS" -p "$name" --lib -- -D unused-crate-dependencies \
     >"$root/edges_$1.log" 2>&1 || { grep -E "^error" "$root/edges_$1.log" | head -4; echo "RED: $1 declares a crate it never names"; return 1; }
   echo "edges: every crate $name declares is named by its source"
 }
@@ -107,42 +122,45 @@ leg_moves() { # <id> <first build>
     edited=$((edited + 1)); echo "edited outside: $file"
   done
   [ "$edited" -ge 3 ] || { echo "RED: $edited files outside the inputs of $1 were found to edit (want one per class)"; return 1; }
-  after=$(build "$1") || { echo "RED: $1 does not build after the edits outside"; return 1; }
+  after=$(build "$1") || { echo "$after (after the edits outside)"; return 1; }
   for file in $outside; do [ ! -f "$root/$file.isolation" ] || mv "$root/$file.isolation" "$root/$file"; done
   [ "$after" = "$base" ] || { echo "RED: an edit outside the inputs of $1 moved it: $base -> $after"; return 1; }
   echo "outside: $edited files edited, $1 unchanged: $after"
   own=aerie/backends/$1/facts/tools.json
   grep -qx "$root/$own" "$stated" || { echo "RED: $own is not a stated input of $1"; return 1; }
   cp "$root/$own" "$root/$own.isolation" && append "$root/$own" "" || return 1
-  inside=$(build "$1") || { echo "RED: $1 does not build after the edit inside"; return 1; }
+  inside=$(build "$1") || { echo "$inside (after the edit inside)"; return 1; }
   mv "$root/$own.isolation" "$root/$own"
   [ "${inside%% *}" != "${base%% *}" ] || { echo "RED: an edit of $own did not move the bytes of $1"; return 1; }
   [ "${inside#* }" != "${base#* }" ] || { echo "RED: an edit of $own did not move the identity of $1"; return 1; }
   echo "inside: $own moved $1: $base -> $inside"
 }
 
-# out_digest <target>: one digest over every file the library's build scripts wrote, with its path
+# out_digest <id>: one digest over every file the library's build scripts wrote, by package and path within its out folder
 out_digest() {
-  (cd "$1/release/build" && find . -path '*/out/*' -type f | LC_ALL=C sort | while IFS= read -r file; do
-    printf '%s %s\n' "$(sha "$file")" "$file"; done) | sha /dev/stdin
+  awk '$1 == "out" { print $2 }' "$root/says_$1.txt" | LC_ALL=C sort -u | while IFS= read -r package; do
+    (cd "$(says "$1" "$package" out)" && find . -type f | LC_ALL=C sort | while IFS= read -r file; do
+      printf '%s %s %s\n' "$(sha "$file")" "$package" "$file"; done)
+  done | sha /dev/stdin
 }
 
 leg_untraced() { # <id> <first build>
-  target=$root/target/$1
-  before=$(out_digest "$target")
+  before=$(out_digest "$1")
   find "$root/aerie" "$root/aether" "$root/eagle" "$root/raptor" -type f ! -path '*/target/*' ! -path '*/.git/*' \
     | LC_ALL=C sort >"$root/all_$1.txt"
   LC_ALL=C sort "$root/stated_$1.txt" | LC_ALL=C comm -23 "$root/all_$1.txt" - >"$root/outside_$1.txt"
   edited=$(grep -c . "$root/outside_$1.txt")
   [ "$edited" -gt 0 ] || { echo "RED: no file outside the inputs of $1 was found"; return 1; }
   while IFS= read -r file; do printf '\n' >>"$file"; done <"$root/outside_$1.txt"
-  scripts=$(ls "$target"/release/.fingerprint/*/run-build-script-build-script-build 2>/dev/null | grep -c .)
-  rm -f "$target"/release/.fingerprint/*/run-build-script-build-script-build*
+  # every package with a build script is cleaned by cargo, so each script is compiled and run again
+  packages=$(awk '$1 == "out" { print $2 }' "$root/says_$1.txt" | LC_ALL=C sort -u)
+  scripts=$(echo "$packages" | grep -c .)
+  for package in $packages; do folders "$1" cargo clean -q --release -p "$package" || return 1; done
   after=$(build "$1"); built=$?
-  rerun=$(ls "$target"/release/.fingerprint/*/run-build-script-build-script-build 2>/dev/null | grep -c .)
-  outputs=$(out_digest "$target")
+  rerun=$(grep -c '^compiled ' "$root/says_$1.txt")
+  outputs=$(out_digest "$1")
   copies || return 1
-  [ "$built" = 0 ] || { echo "RED: $1 does not build with every outside file edited: $after"; return 1; }
+  [ "$built" = 0 ] || { echo "$after (with every outside file edited)"; return 1; }
   [ "$rerun" -gt 0 ] && [ "$rerun" -ge "$scripts" ] || { echo "RED: the rebuild ran $rerun of $scripts build scripts"; return 1; }
   [ "$after" = "$2" ] || { echo "RED: an untraced read moved $1: $2 -> $after"; return 1; }
   [ "$outputs" = "$before" ] || { echo "RED: an untraced read changed what the build scripts of $1 wrote: $before -> $outputs"; return 1; }
@@ -150,7 +168,7 @@ leg_untraced() { # <id> <first build>
 }
 
 leg_same_bytes() { # <id> <first build>
-  again=$(build "$1") || { echo "RED: $1 does not build after the revert"; return 1; }
+  again=$(build "$1") || { echo "$again (after the revert)"; return 1; }
   [ "$again" = "$2" ] || { echo "RED: the same folder rebuilt $1 to other bytes: $2 -> $again"; return 1; }
   echo "same folder: $1 rebuilt after an edit and its revert: $again"
 }
@@ -158,7 +176,7 @@ leg_same_bytes() { # <id> <first build>
 for id in "$@"; do
   [ -f "backends/$id/inputs.txt" ] || { echo "RED: no backend $id"; red="$red $id"; continue; }
   echo "== $id"
-  first=$(build "$id") || { echo "RED: $id does not build"; red="$red $id"; continue; }
+  first=$(build "$id") || { echo "$first"; red="$red $id"; continue; }
   echo "built: $first"
   for leg in read_set moves same_bytes untraced; do
     if "leg_$leg" "$id" "$first"; then green="$green $id:$leg"; else red="$red $id:$leg"; fi

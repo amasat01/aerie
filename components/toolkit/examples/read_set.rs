@@ -1,20 +1,22 @@
 //! Leg 1 of `ci/isolation.sh`: what the build of one library read, as far as the build left a trace of it, is within the
 //! expansion of its `inputs.txt`, and the environment names it read are the ones its identity reads.
 //!
-//! Usage: `read_set <checkouts root> <backend id> <library name> <target folder> <system roots> <stated list out> <metadata>`
+//! Usage: `read_set <checkouts root> <backend id> <library name> <messages> <system roots> <stated list out> <metadata>`, and
+//! `read_set says <messages> <metadata>` (what cargo said of the build, one line each, for the script).
 //!
-//! The expansion is `toolkit::inputs::files` (the files the identity hashes) and the path of each `built` line; it is written, one
-//! resolved path per line, to `<stated list out>` for the script's other legs. The traces read: the prerequisites of the library's
-//! dependency file `<target>/release/lib<name>.d`, every `rerun-if-changed` path of every build script `output`, and the
-//! prerequisites of every compiler dependency file (`*.d`) in the scripts' out folders, all by `toolkit::depfile`. Every path is
-//! RESOLVED (links followed) before it is tested, and the stated set holds the resolved paths of its plain files only: a read
-//! through a link lands where the link points, and a stated link whose target the list does not state is refused by name (the
-//! identity hashes such a link's target under the link's name). A path under the target folder is the build's own; a path outside
-//! the root and under a system root (space separated) is the machine's; every other path must be stated. A relative
-//! `rerun-if-changed` path is taken from its package's folder, found by the run folder's name in `<metadata>` (`cargo metadata
-//! --format-version 1`): raptor's core crate prints one. A folder read is stated when every file under it is.
+//! Nothing here knows where cargo places things: `<messages>` is what the build printed with `--message-format=json` and
+//! `<metadata>` what `cargo metadata --format-version 1` prints. The expansion is `toolkit::inputs::files` (the files the identity
+//! hashes) and the path of each `built` line; it is written, one resolved path per line, to `<stated list out>` for the script's
+//! other legs. The traces read, all by `toolkit::depfile`: the dependency file cargo writes beside each file it hands out (the
+//! file a `compiler-artifact` names, with `.d`: every source of it and of all it links), and of every build script run (`build-script-executed`) its `rerun-if-changed` paths (from
+//! the `output` record beside the `root-output` that names its out folder; a relative path from its package's folder) and every
+//! compiler dependency file in its out folder. Every path is RESOLVED (links followed) before it is tested, and the stated set
+//! holds the resolved paths of its plain files only: a read through a link lands where the link points, and a stated link whose
+//! target the list does not state is refused by name (the identity hashes such a link's target under the link's name). A path
+//! under an out folder or a folder a compile wrote into is the build's own; a path outside the root and under a system root
+//! (space separated) is the machine's; every other path must be stated. A folder read is stated when every file under it is.
 //!
-//! Environment: the names rustc recorded (`# env-dep:` lines of the crates' dependency files under `<target>/release/deps`) and
+//! Environment: the names rustc recorded (`# env-dep:` lines of its dependency files in the folders a compile wrote into) and
 //! the `rerun-if-env-changed` names of the build scripts. Accepted are the names cargo sets for a build (`OUT_DIR`, `CARGO_*`,
 //! `DEP_*`, `TARGET`, `HOST`, `PROFILE`, `OPT_LEVEL`, `DEBUG`, `NUM_JOBS`, `RUSTC*`), which enter the identity as the build's
 //! words, `CXX` when the list states a `runtime` group (the identity's `cxx` word), and the names an `env` line of the list
@@ -22,8 +24,8 @@
 //! any other name is RED by name.
 //!
 //! Not seen here: a read that leaves no trace (a build script's plain file read with no `rerun-if-changed` line); the `untraced`
-//! leg of the script answers for those whose bytes reach the build. Exit 1 on any RED, and when the dependency file lacks the
-//! backend's own `src/lib.rs`, no build script output was found, or the expansion is empty (the leg examined nothing).
+//! leg of the script answers for those whose bytes reach the build. Exit 1 on any RED, and when the read set lacks the
+//! backend's own `src/lib.rs`, cargo stated no build script run, or the expansion is empty (the leg examined nothing).
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -84,101 +86,194 @@ fn expansion(root: &Path, backend: &str) -> Result<BTreeSet<PathBuf>, String> {
         .collect())
 }
 
-/// The paths a build read, each with where it was read from; the relative `rerun-if-changed` lines no package placed; and the
-/// number of build script outputs read.
-type ReadSet = (Vec<(PathBuf, String)>, Vec<String>, usize);
+use codec::json::J;
 
-/// The read set of the build under `target`: (path, where it was read from), and the relative `rerun-if-changed` lines.
-fn read_set(
-    target: &Path,
-    library: &str,
-    packages: &BTreeMap<String, BTreeSet<PathBuf>>,
-) -> Result<ReadSet, String> {
-    let lib_d = target.join(format!("release/lib{library}.d"));
-    let mut found: Vec<(PathBuf, String)> = depfile::paths(&read(&lib_d)?)
-        .into_iter()
-        .map(|path| (PathBuf::from(path), "rustc".to_string()))
-        .collect();
-    let mut relative = vec![];
-    let mut outputs = 0;
-    let runs = target.join("release/build");
-    let entries =
-        std::fs::read_dir(&runs).map_err(|why| format!("cannot read {}: {why}", runs.display()))?;
-    for run in entries.flatten().map(|entry| entry.path()) {
-        let output = run.join("output");
-        if !output.is_file() {
+/// What cargo said of one build, its `--message-format=json` lines, each package named by `cargo metadata`.
+struct Said {
+    /// Each build script run: its package's name and folder, and the out folder cargo gave it.
+    runs: Vec<(String, PathBuf, PathBuf)>,
+    /// Each file a compile wrote, with its package's name.
+    files: Vec<(String, PathBuf)>,
+    /// The packages whose build script was compiled anew (so run anew) in this build.
+    scripts_compiled: Vec<String>,
+    /// The folder cargo runs the compiler in: a relative path in a compiler dependency file is taken from it.
+    workspace: PathBuf,
+}
+
+/// The text of `key` in `json`.
+fn text<'a>(json: &'a J, key: &str) -> Option<&'a str> {
+    json.get(key).and_then(J::str)
+}
+
+/// What cargo said in `messages`, its packages found in `metadata` (`cargo metadata --format-version 1`) by id.
+fn said(messages: &str, metadata: &str) -> Result<Said, String> {
+    let metadata = codec::json::parse(metadata)?;
+    let mut packages: BTreeMap<&str, (String, PathBuf)> = BTreeMap::new();
+    for package in metadata.get("packages").map(J::arr).unwrap_or_default() {
+        let folder = text(package, "manifest_path").and_then(|path| Path::new(path).parent());
+        if let (Some(id), Some(name), Some(folder)) =
+            (text(package, "id"), text(package, "name"), folder)
+        {
+            packages.insert(id, (name.to_string(), resolved(folder)));
+        }
+    }
+    let mut said = Said {
+        runs: vec![],
+        files: vec![],
+        scripts_compiled: vec![],
+        workspace: PathBuf::from(
+            text(&metadata, "workspace_root").ok_or("cargo metadata states no workspace_root")?,
+        ),
+    };
+    for line in messages.lines().filter(|line| line.starts_with('{')) {
+        let message = codec::json::parse(line)?;
+        let Some((name, folder)) = text(&message, "package_id").and_then(|id| packages.get(id))
+        else {
             continue;
-        }
-        outputs += 1;
-        let script = run
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        for line in read(&output)?.lines() {
-            let Some(path) = line
-                .strip_prefix("cargo::rerun-if-changed=")
-                .or_else(|| line.strip_prefix("cargo:rerun-if-changed="))
-            else {
-                continue;
-            };
-            if Path::new(path).is_absolute() {
-                found.push((PathBuf::from(path), script.clone()));
-                continue;
+        };
+        match text(&message, "reason") {
+            Some("build-script-executed") => {
+                let out =
+                    text(&message, "out_dir").ok_or("a build script run without an out_dir")?;
+                said.runs
+                    .push((name.clone(), folder.clone(), PathBuf::from(out)));
             }
-            let package = script
-                .rsplit_once('-')
-                .map_or(script.as_str(), |(name, _)| name);
-            match packages
-                .get(package)
-                .map(|folders| folders.iter().collect::<Vec<_>>())
-                .as_deref()
-            {
-                Some([folder]) => found.push((folder.join(path), script.clone())),
-                _ => relative.push(format!("{path} ({script}: no one package folder)")),
+            Some("compiler-artifact") => {
+                let files = message.get("filenames").map(J::strs).unwrap_or_default();
+                said.files.extend(
+                    files
+                        .into_iter()
+                        .map(|file| (name.clone(), PathBuf::from(file))),
+                );
+                let kinds = message
+                    .get("target")
+                    .and_then(|target| target.get("kind"))
+                    .map(J::strs)
+                    .unwrap_or_default();
+                if kinds.iter().any(|kind| kind == "custom-build")
+                    && matches!(message.get("fresh"), Some(J::Bool(false)))
+                {
+                    said.scripts_compiled.push(name.clone());
+                }
             }
+            _ => {}
         }
-        let mut folders = vec![run.join("out")];
+    }
+    Ok(said)
+}
+
+/// The record cargo keeps of the build script run that was given `out`: the `output` file beside the `root-output` file that
+/// names `out`, looked for in the folders above `out` (two at most) and never inside an out folder.
+fn run_record(out: &Path) -> Option<PathBuf> {
+    for above in out.ancestors().skip(1).take(2) {
+        let mut folders = vec![above.to_path_buf()];
         while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-                let path = entry.path();
-                if path.is_dir() {
+            for path in std::fs::read_dir(&folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+            {
+                if path.is_dir() && path.file_name().is_some_and(|name| name != "out") {
                     folders.push(path);
-                } else if path.extension().is_some_and(|ext| ext == "d") {
-                    let compile = format!(
-                        "{script}: {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    );
-                    found.extend(
-                        depfile::paths(&read(&path)?)
-                            .into_iter()
-                            .map(|p| (PathBuf::from(p), compile.clone())),
-                    );
+                } else if path.file_name().is_some_and(|name| name == "root-output")
+                    && std::fs::read_to_string(&path)
+                        .is_ok_and(|named| Path::new(named.trim()) == out)
+                {
+                    return Some(path.with_file_name("output"));
                 }
             }
         }
     }
-    Ok((found, relative, outputs))
+    None
 }
 
-/// The folders of the packages of `metadata` (the text `cargo metadata --format-version 1` prints), by package name.
-fn package_folders(metadata: &str) -> Result<BTreeMap<String, BTreeSet<PathBuf>>, String> {
-    let parsed = codec::json::parse(metadata)?;
-    let mut folders: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
-    for package in parsed
-        .get("packages")
-        .map(codec::json::J::arr)
-        .unwrap_or_default()
-    {
-        let name = package.get("name").and_then(codec::json::J::str);
-        let manifest = package.get("manifest_path").and_then(codec::json::J::str);
-        if let (Some(name), Some(folder)) = (name, manifest.and_then(|m| Path::new(m).parent())) {
-            folders
-                .entry(name.to_string())
-                .or_default()
-                .insert(normal(folder));
+/// The paths a build read, each with where it was read from; the environment names it read; the build script runs whose record
+/// was not found.
+type ReadSet = (Vec<(PathBuf, String)>, BTreeSet<String>, Vec<String>);
+
+/// The read set of the build cargo described in `said`: the prerequisites of the dependency file cargo writes beside each file
+/// it hands out, the `# env-dep:` names of every rustc dependency file in a folder a compile wrote into, and of every build script run its `rerun-if-changed` paths (a relative one from its
+/// package's folder), its `rerun-if-env-changed` names and the prerequisites of every compiler dependency file in its out folder.
+fn read_set(said: &Said) -> Result<ReadSet, String> {
+    let (mut found, mut names, mut unrecorded) = (vec![], BTreeSet::new(), vec![]);
+    // the first rule of a make dependency file lists what the compile read
+    let take = |text: &str, source: &str, found: &mut Vec<(PathBuf, String)>| {
+        let first = text.split("\n\n").next().unwrap_or_default();
+        found.extend(
+            depfile::paths(first)
+                .into_iter()
+                .map(|path| (said.workspace.join(path), source.to_string())),
+        );
+    };
+    for (name, file) in &said.files {
+        // the dependency file cargo writes beside each file it hands out: every source of the file and of all it links
+        let cargo_d = file.with_extension("d");
+        if cargo_d.is_file() {
+            take(&read(&cargo_d)?, name, &mut found);
         }
     }
-    Ok(folders)
+    let compiled: BTreeSet<&Path> = said
+        .files
+        .iter()
+        .filter_map(|(_, file)| file.parent())
+        .collect();
+    for folder in compiled {
+        for path in std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+        {
+            // rustc's own dependency files record the environment each compile read
+            if path.extension().is_some_and(|ext| ext == "d") && path.is_file() {
+                let text = read(&path)?;
+                let recorded = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("# env-dep:"));
+                names.extend(
+                    recorded.map(|rest| rest.split('=').next().unwrap_or(rest).to_string()),
+                );
+            }
+        }
+    }
+    for (name, folder, out) in &said.runs {
+        let Some(record) = run_record(out) else {
+            unrecorded.push(format!("{name} ({})", out.display()));
+            continue;
+        };
+        for line in read(&record)?.lines() {
+            let line = line
+                .strip_prefix("cargo::")
+                .or_else(|| line.strip_prefix("cargo:"))
+                .unwrap_or_default();
+            if let Some(path) = line.strip_prefix("rerun-if-changed=") {
+                found.push((folder.join(path), name.clone()));
+            } else if let Some(variable) = line.strip_prefix("rerun-if-env-changed=") {
+                names.insert(variable.to_string());
+            }
+        }
+        let mut folders = vec![out.clone()];
+        while let Some(next) = folders.pop() {
+            for path in std::fs::read_dir(&next)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+            {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "d") {
+                    let compile = format!(
+                        "{name}: {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                    take(&read(&path)?, &compile, &mut found);
+                }
+            }
+        }
+    }
+    Ok((found, names, unrecorded))
 }
 
 /// Whether the folder `folder` holds files and every one of them is stated.
@@ -238,50 +333,12 @@ fn stated_env_names(list: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The environment names the build under `target` read: rustc's `# env-dep:` records of every crate it compiled, and every
-/// `rerun-if-env-changed` of every build script.
-fn environment(target: &Path) -> Result<BTreeSet<String>, String> {
-    let mut names = BTreeSet::new();
-    let mut take = |text: &str, prefixes: &[&str]| {
-        for line in text.lines() {
-            if let Some(rest) = prefixes.iter().find_map(|prefix| line.strip_prefix(prefix)) {
-                names.insert(rest.split('=').next().unwrap_or(rest).to_string());
-            }
-        }
-    };
-    for (folder, file, prefixes) in [
-        ("release/deps", None, &["# env-dep:"][..]),
-        (
-            "release/build",
-            Some("output"),
-            &[
-                "cargo::rerun-if-env-changed=",
-                "cargo:rerun-if-env-changed=",
-            ][..],
-        ),
-    ] {
-        let entries = std::fs::read_dir(target.join(folder))
-            .map_err(|why| format!("cannot read {folder}: {why}"))?;
-        for path in entries.flatten().map(|entry| entry.path()) {
-            let path = match file {
-                Some(name) => path.join(name),
-                None if path.extension().is_some_and(|ext| ext == "d") => path,
-                None => continue,
-            };
-            if path.is_file() {
-                take(&read(&path)?, prefixes);
-            }
-        }
-    }
-    Ok(names)
-}
-
 /// The resolved paths of `found`, each once, and those of them, relative to `root`, that are not stated: neither a stated file nor
-/// a folder whose files are all stated, not under the target folder, and not outside the root under a system root.
+/// a folder whose files are all stated, not under a folder the build wrote (`own`), and not outside the root under a system root.
 fn unstated_reads(
     found: &[(PathBuf, String)],
     stated: &BTreeSet<PathBuf>,
-    target: &Path,
+    own: &[PathBuf],
     root: &Path,
     system: &[PathBuf],
 ) -> (BTreeSet<PathBuf>, Vec<PathBuf>) {
@@ -289,7 +346,10 @@ fn unstated_reads(
     let mut unstated = vec![];
     for (path, _) in found {
         let path = resolved(path);
-        if !seen.insert(path.clone()) || stated.contains(&path) || path.starts_with(target) {
+        if !seen.insert(path.clone())
+            || stated.contains(&path)
+            || own.iter().any(|folder| path.starts_with(folder))
+        {
             continue;
         }
         if path.is_dir() && folder_stated(&path, stated) {
@@ -303,13 +363,11 @@ fn unstated_reads(
     (seen, unstated)
 }
 
-/// Runs the leg; the report lines, and whether it is green.
-fn leg(arguments: &[String]) -> Result<(String, bool), String> {
-    let [root, backend, library, target, roots, stated_out, metadata] = arguments else {
-        return Err("usage: read_set <root> <backend id> <library name> <target> <system roots> <stated list out> <metadata>".into());
-    };
-    let (root, target) = (resolved(Path::new(root)), resolved(Path::new(target)));
-    let expanded = expansion(&root, backend)?;
+/// The resolved plain files of `expanded`, how many links it holds, and each link whose target is not one of those files.
+fn stated_files(
+    expanded: &BTreeSet<PathBuf>,
+    root: &Path,
+) -> (BTreeSet<PathBuf>, usize, Vec<String>) {
     // a stated link stands for its target, which must itself be stated as a plain file
     let (links, plain): (Vec<&PathBuf>, Vec<&PathBuf>) =
         expanded.iter().partition(|path| path.is_symlink());
@@ -320,11 +378,22 @@ fn leg(arguments: &[String]) -> Result<(String, bool), String> {
         .map(|link| {
             format!(
                 "{} -> {}",
-                pathdiff(link, &root).display(),
+                pathdiff(link, root).display(),
                 resolved(link).display()
             )
         })
         .collect();
+    (stated, links.len(), stray_links)
+}
+
+/// Runs the leg; the report lines, and whether it is green.
+fn leg(arguments: &[String]) -> Result<(String, bool), String> {
+    let [root, backend, library, messages, roots, stated_out, metadata] = arguments else {
+        return Err("usage: read_set <root> <backend id> <library name> <messages> <system roots> <stated list out> <metadata>".into());
+    };
+    let root = resolved(Path::new(root));
+    let expanded = expansion(&root, backend)?;
+    let (stated, links, stray_links) = stated_files(&expanded, &root);
     let listed = stated.iter().fold(String::new(), |mut text, path| {
         let _ = writeln!(text, "{}", path.display());
         text
@@ -338,10 +407,22 @@ fn leg(arguments: &[String]) -> Result<(String, bool), String> {
         .split_whitespace()
         .map(|r| normal(Path::new(r)))
         .collect();
-    let packages = package_folders(&read(Path::new(metadata))?)?;
-    let (found, relative, outputs) = read_set(&target, library, &packages)?;
-    let (seen, unstated) = unstated_reads(&found, &stated, &target, &root, &system);
-    let names: BTreeSet<String> = environment(&target)?
+    let said = said(&read(Path::new(messages))?, &read(Path::new(metadata))?)?;
+    let (found, read_names, unrecorded) = read_set(&said)?;
+    // what the build wrote: every out folder cargo gave a build script, every folder a compile wrote into
+    let own: Vec<PathBuf> = said
+        .runs
+        .iter()
+        .map(|(_, _, out)| resolved(out))
+        .chain(
+            said.files
+                .iter()
+                .filter_map(|(_, file)| file.parent().map(resolved)),
+        )
+        .collect();
+    let outputs = said.runs.len();
+    let (seen, unstated) = unstated_reads(&found, &stated, &own, &root, &system);
+    let names: BTreeSet<String> = read_names
         .into_iter()
         .filter(|name| {
             !build_word(name) && (!runs_compiler || name != "CXX") && !stated_names.contains(name)
@@ -359,18 +440,22 @@ fn leg(arguments: &[String]) -> Result<(String, bool), String> {
     let red = [
         (!seen.contains(&own)).then(|| {
             format!(
-                "the read set lacks {}: the dependency file is not the library's",
+                "the read set lacks {}: the build described is not the library's",
                 own.display()
             )
         }),
         (outputs == 0 || stated.is_empty()).then(|| {
             format!(
-                "{outputs} build script outputs, {} stated files: the leg examined nothing",
+                "{outputs} build script runs, {} stated files: the leg examined nothing",
                 stated.len()
             )
         }),
-        (!relative.is_empty())
-            .then(|| format!("relative rerun-if-changed paths: {}", relative.join(", "))),
+        (!unrecorded.is_empty()).then(|| {
+            format!(
+                "build script runs cargo stated with no record of their output found: {}",
+                unrecorded.join(", ")
+            )
+        }),
         (!unstated.is_empty()).then(|| {
             format!(
                 "{} paths read by the build of {library} are not stated inputs: {}",
@@ -393,10 +478,10 @@ fn leg(arguments: &[String]) -> Result<(String, bool), String> {
         }),
     ];
     let mut report = format!(
-        "read set of {library}: {} paths from lib{library}.d, {outputs} build script outputs and their compiler files; stated: {} files, {} links\n",
+        "read set of {library}: {} paths from its compiler dependency files and {outputs} build script runs; stated: {} files, {} links\n",
         seen.len(),
         stated.len(),
-        links.len()
+        links
     );
     for line in red.iter().flatten() {
         let _ = writeln!(report, "RED: {line}");
@@ -410,9 +495,33 @@ fn pathdiff(path: &Path, root: &Path) -> PathBuf {
         .map_or_else(|_| Path::new("..").join(path), Path::to_path_buf)
 }
 
+/// `says <messages> <metadata>`: what cargo said of a build, one line each, for the script: `out <package> <out folder>` per
+/// build script run, `file <package> <path>` per file a compile wrote, `compiled <package>` per build script compiled anew.
+fn says(arguments: &[String]) -> Result<(String, bool), String> {
+    let [messages, metadata] = arguments else {
+        return Err("usage: read_set says <messages> <metadata>".into());
+    };
+    let said = said(&read(Path::new(messages))?, &read(Path::new(metadata))?)?;
+    let mut lines = String::new();
+    for (name, _, out) in &said.runs {
+        let _ = writeln!(lines, "out {name} {}", out.display());
+    }
+    for (name, file) in &said.files {
+        let _ = writeln!(lines, "file {name} {}", file.display());
+    }
+    for name in &said.scripts_compiled {
+        let _ = writeln!(lines, "compiled {name}");
+    }
+    Ok((lines, true))
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    match leg(&arguments) {
+    let answer = match arguments.split_first() {
+        Some((mode, rest)) if mode == "says" => says(rest),
+        _ => leg(&arguments),
+    };
+    match answer {
         Ok((report, green)) => {
             print!("{report}");
             if green {

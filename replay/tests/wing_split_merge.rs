@@ -29,45 +29,73 @@ extern "C" {
 /// `RTLD_NOW | RTLD_LOCAL`: each library keeps its own symbols, as the loader opens it.
 const NOW_LOCAL: i32 = 2;
 
-/// The loadable objects of the cpu and the cuda library, built by this test with the cargo and the profile that run it (into the
-/// folder of this test binary's profile), so that the test relies on no earlier step and never on a library of another build.
+/// The loadable objects of the cpu and the cuda library, built by this test with the cargo that runs it and the profile its own
+/// code was compiled with (`dev` with debug assertions, else `release`), found where cargo says it wrote them (the
+/// `compiler-artifact` messages), so that the test relies on no earlier step, on no folder layout and never on a library of
+/// another build.
 fn built_libraries() -> [PathBuf; 2] {
-    // the test binary lives in <target>/<profile folder>/deps; the libraries are built into <target>/<profile folder>
-    let folder = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let profile = match folder.file_name().and_then(|name| name.to_str()) {
-        Some("debug") => "dev".to_string(),
-        Some(name) => name.to_string(),
-        None => panic!("{} names no profile folder", folder.display()),
+    let profile = if cfg!(debug_assertions) {
+        "dev"
+    } else {
+        "release"
     };
     let cargo = std::env::var("CARGO").expect("run under cargo");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../Cargo.toml");
     let built = Command::new(cargo)
         .args([
             "build",
+            "--message-format=json",
             "--profile",
-            &profile,
+            profile,
             "-p",
             "aerie_cpu_door",
             "-p",
             "aerie_cuda_door",
-            "--manifest-path",
         ])
+        .arg("--manifest-path")
         .arg(&manifest)
-        .status()
+        .stderr(std::process::Stdio::inherit())
+        .output()
         .unwrap();
-    assert!(built.success(), "the two loadable libraries do not build");
-    let ext = if cfg!(target_os = "macos") {
-        "dylib"
-    } else {
-        "so"
-    };
-    ["aerie_cpu", "aerie_cuda"].map(|name| folder.join(format!("lib{name}.{ext}")))
+    assert!(
+        built.status.success(),
+        "the two loadable libraries do not build"
+    );
+    let messages = String::from_utf8(built.stdout).unwrap();
+    ["aerie_cpu", "aerie_cuda"].map(|name| {
+        let mut found = vec![];
+        for line in messages.lines() {
+            let message = codec::json::parse(line).unwrap();
+            let target = message.get("target");
+            let kinds = target
+                .map(|t| t.get("kind").map(codec::json::J::strs).unwrap_or_default())
+                .unwrap_or_default();
+            if message.get("reason").and_then(codec::json::J::str) == Some("compiler-artifact")
+                && target
+                    .and_then(|t| t.get("name"))
+                    .and_then(codec::json::J::str)
+                    == Some(name)
+                && kinds.iter().any(|kind| kind == "cdylib")
+            {
+                let files = message
+                    .get("filenames")
+                    .map(codec::json::J::strs)
+                    .unwrap_or_default();
+                found.extend(files.into_iter().filter(|file| {
+                    std::path::Path::new(file)
+                        .extension()
+                        .is_some_and(|ext| ext == "dylib" || ext == "so")
+                }));
+            }
+        }
+        match found.as_slice() {
+            [path] => PathBuf::from(path),
+            other => panic!(
+                "cargo states {} loadable objects of {name}: {other:?}",
+                other.len()
+            ),
+        }
+    })
 }
 
 /// The entry table the loadable object at `path` exports.
