@@ -969,14 +969,19 @@ stated_host = {
 facts = c.backend_facts(lib, "host", "c++ || clang version 21.0.0 || 0", json.dumps(stated_host))
 assert json.loads(facts)["writer"] == json.loads(writer), (facts, writer)
 done.append("backend_writer")
-cuda_folder = folder_of("CUDA_LIB")
-test_sideways.run(
-    done,
-    o,
-    raises,
-    {"cpu": lib_path, "cuda": cuda_folder},
-    lambda opened: render_in(c3, every, opened, json.dumps(UNIT)),
-)
+# a platform with no cuda wheel gives no CUDA_LIB: the rows that need that library are
+# listed as not run
+cuda_folder = folder_of("CUDA_LIB") if os.environ.get("CUDA_LIB") else None
+if cuda_folder is None:
+    not_run.append("the rows of the cpu and cuda libraries opened side by side: no CUDA_LIB")
+else:
+    test_sideways.run(
+        done,
+        o,
+        raises,
+        {"cpu": lib_path, "cuda": cuda_folder},
+        lambda opened: render_in(c3, every, opened, json.dumps(UNIT)),
+    )
 dist = os.environ.get("AERIE_DIST")
 if not dist:
     sys.exit("test_binding: AERIE_DIST is not set: it names the folder of the built backends")
@@ -1262,9 +1267,10 @@ test_record_entries.run(done, raises, o, c, lib_path)
 test_build_script.run(done)
 
 # the door is the runtime of the cpu library: two opened handles of it, and the cuda
-# library's, which has none
+# library's, which has none, when that library is given
 backends = {"cpu": c.backend_open(lib_path), "second": c.backend_open(lib_path)}
-backends["cuda"] = c.backend_open(folder_of("CUDA_LIB"))
+if cuda_folder is not None:
+    backends["cuda"] = c.backend_open(cuda_folder)
 test_door.run(done, raises, not_run, backends)
 
 test_door_serving.run(done, raises, not_run, backends)
