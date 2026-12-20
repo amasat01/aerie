@@ -4229,12 +4229,24 @@ static XLA_FFI_Error* no_member(const XLA_FFI_Api* api, const Family* f, int32_t
         (long long)f->number, (int)device, cards);
 }
 
-/* One call of a family: a host family runs its one member and asks no card; a device family asks
- * the framework for its card FIRST and runs the member of that card, which is the one prepared
- * for it, whatever card was current when the program was lowered. The caller holds the read
- * lock. */
-static XLA_FFI_Error* run_family(XLA_FFI_CallFrame* frame, Family* f)
+/* How a context's kind is said in a refusal: a host context or a device context. */
+static const char* context_kind(int32_t device_type)
 {
+    return device_type == kDLCPU ? "a host" : "a device";
+}
+
+/* One call of a family: a call on a host runs only a host family and a call on a device only a
+ * device family, before any buffer is read (the framework hands the handler no word for its
+ * platform, so each platform is registered with the handler of its kind). A host family runs its
+ * one member and asks no card; a device family asks the framework for its card FIRST and runs the
+ * member of that card, which is the one prepared for it, whatever card was current when the
+ * program was lowered. The caller holds the read lock. */
+static XLA_FFI_Error* run_family(XLA_FFI_CallFrame* frame, Family* f, int on_device)
+{
+    if ((f->device_type != kDLCPU) != on_device)
+        return call_refused(frame->api, XLA_FFI_Error_Code_INVALID_ARGUMENT,
+            "launch recipe %lld runs on %s; a call on %s cannot run it", (long long)f->number,
+            context_kind(f->device_type), on_device ? "a device" : "a host");
     if (f->device_type == kDLCPU)
         return f->members[0] ? run_recipe(frame, f->members[0], 0) : no_member(frame->api, f, -1);
     XLA_FFI_DeviceOrdinal_Get_Args ords
@@ -4248,7 +4260,7 @@ static XLA_FFI_Error* run_family(XLA_FFI_CallFrame* frame, Family* f)
 }
 
 /* The handler the framework registers as a call target: looks the family up and runs its member. */
-static XLA_FFI_Error* launch_target_handler(XLA_FFI_CallFrame* frame)
+static XLA_FFI_Error* launch_target_handler(XLA_FFI_CallFrame* frame, int on_device)
 {
     if (frame->extension_start && frame->extension_start->type == XLA_FFI_Extension_Metadata)
         return answer_metadata(frame->api, (XLA_FFI_Metadata_Extension*)frame->extension_start);
@@ -4258,7 +4270,7 @@ static XLA_FFI_Error* launch_target_handler(XLA_FFI_CallFrame* frame)
         return error;
     pthread_rwlock_rdlock(&recipe_lock);
     Family* family = recipe_find(number);
-    error          = family ? run_family(frame, family)
+    error          = family ? run_family(frame, family, on_device)
                             : call_refused(frame->api, XLA_FFI_Error_Code_NOT_FOUND,
                                   "launch recipe %lld is not registered (it was freed, or never "
                                   "made)",
@@ -4267,13 +4279,27 @@ static XLA_FFI_Error* launch_target_handler(XLA_FFI_CallFrame* frame)
     return error;
 }
 
-/* launch_target(): the handler as the capsule a framework registers as a foreign-function
- * target (the name is the one XLA reads). */
+static XLA_FFI_Error* launch_target_host(XLA_FFI_CallFrame* frame)
+{
+    return launch_target_handler(frame, 0);
+}
+
+static XLA_FFI_Error* launch_target_device(XLA_FFI_CallFrame* frame)
+{
+    return launch_target_handler(frame, 1);
+}
+
+/* launch_target(on_device): the handler of a host platform (false) or of a device platform
+ * (true) as the capsule a framework registers as a foreign-function target (the name is the one
+ * XLA reads). */
 static PyObject* m_launch_target(PyObject* self, PyObject* args)
 {
     (void)self;
-    (void)args;
-    return PyCapsule_New((void*)launch_target_handler, "xla._CUSTOM_CALL_TARGET", NULL);
+    int on_device;
+    if (!PyArg_ParseTuple(args, "p:launch_target", &on_device))
+        return NULL;
+    return PyCapsule_New((void*)(on_device ? launch_target_device : launch_target_host),
+        "xla._CUSTOM_CALL_TARGET", NULL);
 }
 
 /* The slot a Python value names: an int, or None (-1) where `allow_none`. */
@@ -4473,12 +4499,6 @@ static int family_room(Family* f, int32_t at)
     f->members  = grown;
     f->capacity = capacity;
     return 1;
-}
-
-/* How a context's kind is said in a refusal: a host context or a device context. */
-static const char* context_kind(int32_t device_type)
-{
-    return device_type == kDLCPU ? "a host" : "a device";
 }
 
 /* Why a member may not join family `f` with a place `at`, as an exception set, or 0 when it may:
@@ -5254,7 +5274,7 @@ int aerie_backend_take(PyObject* o, ob_backend** lib)
     return 0;
 }
 
-static PyMethodDef module_functions[] = { { "launch_target", m_launch_target, METH_NOARGS, NULL },
+static PyMethodDef module_functions[] = { { "launch_target", m_launch_target, METH_VARARGS, NULL },
     { "library_info", m_library_info, METH_VARARGS, NULL },
     { "door_at", m_door_at, METH_VARARGS, NULL },
     { "door_serving", m_door_serving, METH_VARARGS, NULL },

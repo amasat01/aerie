@@ -29,6 +29,7 @@ FIXTURE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "build", f"libfixture_unit.{EXT}"
 )
 TARGET = "aerie_launch_recipe"
+MISPLACED = "aerie_launch_recipe_misplaced"
 EPS = np.finfo(np.float64).eps
 N = 1000
 
@@ -38,10 +39,10 @@ def digest(byte):
     return bytes([byte]) * o.EG_DIGEST_BYTES
 
 
-def call(number, shapes, *operands, **options):
+def call(number, shapes, *operands, target=TARGET, **options):
     """The results of the recipe `number` called through jax's foreign-function interface."""
     types = [jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in shapes]
-    function = jax.ffi.ffi_call(TARGET, types, **options)
+    function = jax.ffi.ffi_call(target, types, **options)
     return function(*operands, recipe=np.int64(number))
 
 
@@ -282,6 +283,32 @@ def check_refusals(door, done, raises):
     kernel.close()
 
 
+def check_call_kind(door, done, raises):
+    """A call refuses a recipe of the other kind before it reads a buffer.
+
+    A host family called by the handler of a device platform: the handler is registered here under
+    another name for the host platform, so that the host's own buffers reach it.
+    """
+    kernel = Kernel(door, "axpb", 0xA1, N)
+    door.bind(kernel.plan, [], [], [2, 3], [2.0, 1.0])
+    number = door.launch_recipe(kernel.plan, [kernel.slot["x"]], [kernel.slot["y"]])
+    platform = door.ctx_info()["platform"]
+    jax.ffi.register_ffi_target(MISPLACED, o.launch_target(True), platform=platform)
+    x = jnp.arange(float(N))
+    shape = [((N,), np.float64)]
+    e = raises(
+        jax.errors.JaxRuntimeError,
+        lambda: np.asarray(call(number, shape, x, target=MISPLACED)[0]),
+        "launch_recipe: a host recipe called by the handler of a device platform",
+    )
+    assert f"launch recipe {number} runs on a host; a call on a device cannot run it" in str(e), e
+    (got,) = call(number, shape, x)
+    assert np.array_equal(np.asarray(got), 2.0 * np.asarray(x) + 1.0), "the host handler still runs"
+    done.append("launch_recipe: a call refuses a recipe of the other kind before it reads a buffer")
+    door.launch_recipe_free(number)
+    kernel.close()
+
+
 def check_key(door, done, raises):
     """Row (h): a recipe registered under the caller's key is called by that key and no other."""
     kernel = Kernel(door, "axpb", 0xA1, N)
@@ -456,7 +483,7 @@ class DeviceKernel:
         self.unit = door.unit_load(test_door.DEVICE_FIXTURE, "axpy", digest(0xC1))
         self.slot = {n: i for i, n in enumerate(door.unit_slot_names(self.unit))}
         self.plan = door.plan_new(self.unit, o.EG_STRUCTURE_DEVICE, o.EG_REDUCE_COMPENSATED, N)
-        self.vector = test_door.to_device(door, np.zeros(2))
+        self.vector = test_door.to_device(door, np.zeros((2, N)))
         door.bind(self.plan, [self.slot["v"]], [self.vector], [self.slot["a"]], [a])
 
     def member(self, key):
@@ -542,7 +569,7 @@ def check_device_family(backends, done, raises, not_run):
         not_run.append(f"launch_recipe: a family with a member per card: {why}")
         return
     platform = doors[0].ctx_info()["platform"]
-    jax.ffi.register_ffi_target(TARGET, o.launch_target(), platform=platform)
+    jax.ffi.register_ffi_target(TARGET, o.launch_target(True), platform=platform)
     cards = jax.devices(platform.lower())
     key = (1 << 62) + 11
     kernels = check_device_kinds(doors, backends, key, raises, done)
@@ -560,7 +587,7 @@ def check_device_family(backends, done, raises, not_run):
     done.append("launch_recipe_free: freeing one member leaves the family answering")
     e = raises(
         Exception,
-        lambda: function(jax.device_put(x, cards[0])),
+        lambda: function(jax.device_put(x, cards[0])).block_until_ready(),
         "launch_recipe: a call on a card whose member was freed",
     )
     want = f"launch recipe {key} has no member for device 0: it was prepared for devices 1"
@@ -568,6 +595,15 @@ def check_device_family(backends, done, raises, not_run):
     done.append(
         "launch_recipe: a call on a card whose member was freed is refused naming the device"
     )
+    jax.ffi.register_ffi_target(MISPLACED, o.launch_target(False), platform=platform)
+    misplaced = jax.ffi.ffi_call(MISPLACED, jax.ShapeDtypeStruct((N,), np.float64))
+    e = raises(
+        Exception,
+        lambda: misplaced(jax.device_put(x, cards[1]), recipe=np.int64(key)).block_until_ready(),
+        "launch_recipe: a card recipe called by the handler of a host platform",
+    )
+    assert f"launch recipe {key} runs on a device; a call on a host cannot run it" in str(e), e
+    done.append("launch_recipe: a card recipe refuses the handler of a host platform")
     doors[1].launch_recipe_free(key)
     for kernel in kernels:
         kernel.close()
@@ -608,15 +644,24 @@ def run(done, raises, not_run, backends):
     # the door states the framework's word for its context's arrays; the binding passes it on
     platform = door.ctx_info()["platform"]
     assert platform == "cpu", platform
-    jax.ffi.register_ffi_target(TARGET, o.launch_target(), platform=platform)
+    jax.ffi.register_ffi_target(TARGET, o.launch_target(False), platform=platform)
     done.append("ctx_info: the platform word of a host context is the door's own")
-    check_formula(door, done)
-    check_plan_after_call(door, done, raises)
-    check_sum(door, done)
-    check_state(door, done, raises)
-    check_refusals(door, done, raises)
-    check_key(door, done, raises)
-    check_family_refusals(backends, done, raises)
-    check_one_function_on_every_device(door, done)
-    check_device_family(backends, done, raises, not_run)
-    check_threads(door, done)
+    # the target is registered for the host: the arrays the rows make, in every thread, are made
+    # on a host device, also where jax's default device is a card (the card rows put theirs on each
+    # card); a `jax.default_device` block would hold for this thread only
+    previous = jax.config.jax_default_device
+    jax.config.update("jax_default_device", jax.devices("cpu")[0])
+    try:
+        check_formula(door, done)
+        check_plan_after_call(door, done, raises)
+        check_sum(door, done)
+        check_state(door, done, raises)
+        check_refusals(door, done, raises)
+        check_key(door, done, raises)
+        check_call_kind(door, done, raises)
+        check_family_refusals(backends, done, raises)
+        check_one_function_on_every_device(door, done)
+        check_device_family(backends, done, raises, not_run)
+        check_threads(door, done)
+    finally:
+        jax.config.update("jax_default_device", previous)
