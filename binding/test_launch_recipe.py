@@ -9,6 +9,13 @@ import os
 import sys
 import threading
 
+# two host devices, so that one jit function can be called on both (jax reads this once, at its
+# first use)
+if "xla_force_host_platform_device_count" not in os.environ.get("XLA_FLAGS", ""):
+    os.environ["XLA_FLAGS"] = (
+        os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=2"
+    ).strip()
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -290,7 +297,7 @@ def check_key(door, done, raises):
         lambda: door.launch_recipe(kernel.plan, [slot["x"]], [slot["y"]], key=key),
         "launch_recipe: a key in use",
     )
-    assert f"launch recipe key {key} is registered already" in str(e), str(e)
+    assert f"launch recipe {key} has a member on device -1 already" in str(e), str(e)
     raises(
         ValueError,
         lambda: door.launch_recipe(kernel.plan, [slot["x"]], [slot["y"]], key=-1),
@@ -307,6 +314,263 @@ def check_key(door, done, raises):
         "launch_recipe: a key names its recipe, a key in use is refused, a freed key is free"
     )
     kernel.close()
+
+
+def two_doors_with_kernels(backends):
+    """Two doors on host contexts of one opened library, each with the axpb kernel and its plan."""
+    doors = [o.Door(backends["cpu"]), o.Door(backends["cpu"])]
+    kernels = [Kernel(d, "axpb", 0xA1, N) for d in doors]
+    for d, k in zip(doors, kernels, strict=True):
+        d.bind(k.plan, [], [], [k.slot["a"], k.slot["b"]], [2.0, 1.0])
+    return doors, kernels
+
+
+def close_all(doors, kernels):
+    """Close the kernels and free the contexts."""
+    for k in kernels:
+        k.close()
+    for d in doors:
+        d.ctx_free()
+
+
+def check_family_refusals(backends, done, raises):
+    """A key a family holds takes a door's member only on a device it has none on, with the slots
+    of the first, of one library; a member is freed by its own door, and the number goes with the
+    last one.
+    """
+    doors, kernels = two_doors_with_kernels(backends)
+    (first, second), (k1, k2) = doors, kernels
+    key = (1 << 62) + 9
+
+    def member(door, kernel, operands=None, results=None, zero=(), aliases=((1, 0),)):
+        """Register `door`'s member under `key`; the default states the family's first convention:
+        an operand and a carried one, two results, the second operand aliased to the first result.
+        """
+        slot = kernel.slot
+        operands = operands if operands is not None else [slot["x"], None]
+        results = results if results is not None else [slot["y"], slot["a"]]
+        return door.launch_recipe(
+            kernel.plan, operands, results, zero=zero, aliases=aliases, key=key
+        )
+
+    assert member(first, k1) == key
+    e = raises(
+        ValueError, lambda: member(second, k2), "launch_recipe: a second member, same device"
+    )
+    assert str(e) == f"launch recipe {key} has a member on device -1 already", str(e)
+    done.append("launch_recipe: a second member on a door of the same device is refused by name")
+    # the same convention reaches the device check above, so each variation below is refused for
+    # the convention alone: the slots, the counts of operands and of results, the cleared results
+    # and the aliases each have a refused case
+    slot = k2.slot
+    variations = {
+        "an operand slot": dict(operands=[slot["b"], None]),
+        "a result slot": dict(results=[slot["y"], slot["b"]]),
+        "the operand count": dict(operands=[slot["x"], None, None]),
+        "the result count": dict(results=[slot["y"]]),
+        "a cleared result": dict(zero=[1], aliases=()),
+        "the alias target": dict(aliases=((1, 1),)),
+        "no alias": dict(aliases=()),
+    }
+    want = f"launch recipe {key} binds other slots: a member binds the slots, cleared results and"
+    for what, changed in variations.items():
+        e = raises(
+            ValueError, lambda c=changed: member(second, k2, **c), f"a member binding {what}"
+        )
+        assert str(e).startswith(want), (what, str(e))
+    done.append("launch_recipe: a member binding other slots is refused by name")
+    # the host has one library with a runtime: a second open of its file is another opened library
+    # (the check compares opened libraries); a library of another name is a device row
+    other = o.Door(backends["second"])
+    kernel = Kernel(other, "axpb", 0xA1, N)
+    e = raises(ValueError, lambda: member(other, kernel), "launch_recipe: a door of another open")
+    assert (
+        str(e) == f"launch recipe {key} runs on library cpu; a door of library cpu cannot join it"
+    )
+    kernel.close()
+    other.ctx_free()
+    done.append("launch_recipe: a door of another opened library cannot join a family")
+    e = raises(
+        ValueError,
+        lambda: second.launch_recipe_free(key),
+        "launch_recipe_free: a door with no member",
+    )
+    assert str(e) == f"launch recipe {key} has no member on this door", str(e)
+    first.launch_recipe_free(key)
+    e = raises(
+        ValueError, lambda: first.launch_recipe_free(key), "launch_recipe_free: the last gone"
+    )
+    assert f"launch recipe {key} is not registered" in str(e), str(e)
+    x = np.random.default_rng(8).standard_normal(N)
+    raises(
+        Exception,
+        lambda: call(key, [((N,), np.float64)], jnp.asarray(x)),
+        "launch_recipe: a number whose last member was freed",
+    )
+    assert member(second, k2) == key
+    second.launch_recipe_free(key)
+    done.append("launch_recipe_free: a door frees its own member and the number goes with the last")
+    close_all(doors, kernels)
+
+
+def check_one_function_on_every_device(door, done):
+    """One jit function lowers once and its calls on host devices 0, 1, 0 equal the formula.
+
+    It pins what a host family does: its one member serves a call on any host device, the family
+    asks no ordinal, and JAX lowers once. It holds before the family existed too, so it is not a
+    red-first row of the family; the refusals above are.
+    """
+    kernel = Kernel(door, "axpb", 0xA1, N)
+    door.bind(kernel.plan, [], [], [kernel.slot["a"], kernel.slot["b"]], [2.0, 1.0])
+    number = door.launch_recipe(kernel.plan, [kernel.slot["x"]], [kernel.slot["y"]])
+    lowerings = []
+
+    @jax.jit
+    def function(v):
+        lowerings.append(1)
+        return call(number, [((N,), np.float64)], v)[0] + 0.0
+
+    devices = jax.devices("cpu")
+    assert len(devices) >= 2, devices
+    x = np.random.default_rng(9).standard_normal(N)
+    want = 2.0 * x + 1.0
+    bound = EPS * (np.abs(2.0 * x) + 1.0)
+    for index in (0, 1, 0):
+        got = function(jax.device_put(x, devices[index]))
+        assert got.devices() == {devices[index]}, (index, got.devices())
+        assert (np.abs(np.asarray(got) - want) <= bound).all(), index
+    assert len(lowerings) == 1, f"the function lowered {len(lowerings)} times"
+    done.append("launch_recipe: one jit function on host devices 0, 1, 0 equals the formula")
+    door.launch_recipe_free(number)
+    kernel.close()
+
+
+class DeviceKernel:
+    """The device fixture's axpy unit on a card: y = a * x while its vector plane holds zeros."""
+
+    def __init__(self, door, a):
+        """Load the unit, make its plan over N samples and bind what the calls do not carry."""
+        import test_door
+
+        self.door = door
+        self.unit = door.unit_load(test_door.DEVICE_FIXTURE, "axpy", digest(0xC1))
+        self.slot = {n: i for i, n in enumerate(door.unit_slot_names(self.unit))}
+        self.plan = door.plan_new(self.unit, o.EG_STRUCTURE_DEVICE, o.EG_REDUCE_COMPENSATED, N)
+        self.vector = test_door.to_device(door, np.zeros(2))
+        door.bind(self.plan, [self.slot["v"]], [self.vector], [self.slot["a"]], [a])
+
+    def member(self, key):
+        """Register this card's member under `key`: x in, y out."""
+        return self.door.launch_recipe(self.plan, [self.slot["x"]], [self.slot["y"]], key=key)
+
+    def close(self):
+        """Free the plan, the vector plane and the unit."""
+        self.door.plan_free(self.plan)
+        self.door.plane_free(self.vector)
+        self.door.unit_free(self.unit)
+
+
+def device_doors(backends):
+    """Return `(doors, why)`: two doors of the cuda library on its cards 0 and 1, or None and the
+    reason the rows cannot run here.
+    """
+    import test_door
+
+    if "cuda" not in backends:
+        return None, "no cuda library (no CUDA_LIB)"
+    try:
+        doors = [o.Door(backends["cuda"], device=k) for k in (0, 1)]
+    except (o.NotWritten, o.BadRequest) as refused:
+        return None, f"the cuda library has no two cards to open here: {refused}"
+    if not os.path.exists(test_door.DEVICE_FIXTURE):
+        return None, "no device fixture (binding/build.sh builds it with a CUDA toolkit)"
+    return doors, None
+
+
+def check_device_kinds(doors, backends, key, raises, done):
+    """A family holds one kind of context and one library: a host context of the cuda library and
+    a door of the cpu library cannot join a family of cards, and a card cannot join a host family.
+    """
+    kernels = [DeviceKernel(d, 2.0) for d in doors]
+    for kernel in kernels:
+        assert kernel.member(key) == key
+    host = o.Door(backends["cuda"])
+    host_kernel = Kernel(host, "axpb", 0xA1, N)
+    slots = [host_kernel.slot["x"]], [host_kernel.slot["y"]]
+    e = raises(
+        ValueError,
+        lambda: host.launch_recipe(host_kernel.plan, *slots, key=key),
+        "launch_recipe: a host context joining a family of cards",
+    )
+    assert str(e) == f"launch recipe {key} runs on a device; a door of a host cannot join it", str(
+        e
+    )
+    cpu_door = o.Door(backends["cpu"])
+    cpu_kernel = Kernel(cpu_door, "axpb", 0xA1, N)
+    e = raises(
+        ValueError,
+        lambda: cpu_door.launch_recipe(cpu_kernel.plan, *slots, key=key),
+        "launch_recipe: a door of another library joining a family of cards",
+    )
+    assert str(e).startswith(f"launch recipe {key} runs on library cuda; a door of library cpu"), e
+    cpu_kernel.close()
+    cpu_door.ctx_free()
+    host_key = key + 1
+    assert host.launch_recipe(host_kernel.plan, *slots, key=host_key) == host_key
+    e = raises(
+        ValueError,
+        lambda: kernels[1].member(host_key),
+        "launch_recipe: a card joining a family of a host context",
+    )
+    assert str(e) == f"launch recipe {host_key} runs on a host; a door of a device cannot join it"
+    host.launch_recipe_free(host_key)
+    host_kernel.close()
+    host.ctx_free()
+    done.append("launch_recipe: a family has one kind of context, one library, one member per card")
+    return kernels
+
+
+def check_device_family(backends, done, raises, not_run):
+    """A family with a member per card, on the cuda library's cards 0 and 1 (a device machine).
+
+    One jit function runs on each card, in the order 0, 1, 0; freeing one member leaves the family
+    answering on the other card; a call on the card whose member was freed is refused naming the
+    device.
+    """
+    doors, why = device_doors(backends)
+    if doors is None:
+        not_run.append(f"launch_recipe: a family with a member per card: {why}")
+        return
+    platform = doors[0].ctx_info()["platform"]
+    jax.ffi.register_ffi_target(TARGET, o.launch_target(), platform=platform)
+    cards = jax.devices(platform.lower())
+    key = (1 << 62) + 11
+    kernels = check_device_kinds(doors, backends, key, raises, done)
+    x = np.random.default_rng(10).standard_normal(N)
+    bound = EPS * (np.abs(2.0 * x) + 1.0)
+    function = jax.jit(lambda v: call(key, [((N,), np.float64)], v)[0])
+    for index in (0, 1, 0):
+        got = function(jax.device_put(x, cards[index]))
+        assert got.devices() == {cards[index]}, (index, got.devices())
+        assert (np.abs(np.asarray(got) - 2.0 * x) <= bound).all(), index
+    done.append("launch_recipe: one jit function on cards 0, 1, 0 runs each card's member")
+    doors[0].launch_recipe_free(key)
+    got = function(jax.device_put(x, cards[1]))
+    assert (np.abs(np.asarray(got) - 2.0 * x) <= bound).all()
+    done.append("launch_recipe_free: freeing one member leaves the family answering")
+    e = raises(
+        Exception,
+        lambda: function(jax.device_put(x, cards[0])),
+        "launch_recipe: a call on a card whose member was freed",
+    )
+    want = f"launch recipe {key} has no member for device 0: it was prepared for devices 1"
+    assert want in str(e), str(e)
+    done.append(
+        "launch_recipe: a call on a card whose member was freed is refused naming the device"
+    )
+    doors[1].launch_recipe_free(key)
+    for kernel in kernels:
+        kernel.close()
 
 
 def check_threads(door, done):
@@ -338,7 +602,7 @@ def check_threads(door, done):
     kernel.close()
 
 
-def run(done, raises, backends):
+def run(done, raises, not_run, backends):
     """Run every row on a host context of the cpu library; `raises` is the harness's check."""
     door = o.Door(backends["cpu"])
     # the door states the framework's word for its context's arrays; the binding passes it on
@@ -352,4 +616,7 @@ def run(done, raises, backends):
     check_state(door, done, raises)
     check_refusals(door, done, raises)
     check_key(door, done, raises)
+    check_family_refusals(backends, done, raises)
+    check_one_function_on_every_device(door, done)
+    check_device_family(backends, done, raises, not_run)
     check_threads(door, done)

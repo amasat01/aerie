@@ -160,7 +160,7 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
             "figures",
             checked.get("figures").cloned().unwrap_or(J::Null),
         ),
-        ("report", J::Null),
+        ("report", checked.get("report").cloned().unwrap_or(J::Null)),
         ("link_recipe", J::Null),
     ])))
 }

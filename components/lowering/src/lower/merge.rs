@@ -83,7 +83,7 @@ pub fn merge(input: &str) -> Result<String, Refusal> {
             .sort_by_key(|record| place(&order, &record.key));
         unit.texts.sort_by_key(|text| place(&order, &text.key));
         if let Some(description) = &unit.description {
-            let stated = state_build(description, plan.loads.as_deref(), &costs)?;
+            let stated = state_build(description, plan.loads_backend.as_deref(), &costs)?;
             unit.description = Some(stated);
         }
     }
@@ -160,6 +160,7 @@ fn builds_of(
             ]);
             calls.push(BuildCall {
                 aerie: step.aerie.clone(),
+                backend: step.backend.clone(),
                 unit: unit.meta.name.clone(),
                 ask,
             });

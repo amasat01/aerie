@@ -193,6 +193,11 @@ const char* ob_name(const ob_backend* lib);
    ob_close. NULL for lib NULL. */
 const char* ob_identity(const ob_backend* lib);
 
+/* The word a user reads for the backend: its name with each underscore written as a dash
+   ("embedded_c" is shown "embedded-c"). The name stays what files and symbols are named by. Valid
+   as long as the handle; NULL for a NULL lib. */
+const char* ob_shown(const ob_backend* lib);
+
 /* The runtime side. A library that carries a runtime exports that runtime's door functions beside
    aerie_v1 (they are named eg_*). This returns the address of one of them, or NULL when the
    library does not export it, when lib is NULL or closed, and for a name that is NULL or outside
@@ -316,23 +321,27 @@ int32_t ob_target_id(const char* name, ob_answer** out);
    [<rows, request in its canonical spelling>]}, ...] ("name" is the machine form that stems the
    library's file and entry point, "shown" the same with each underscore written as a dash, the
    form a user reads), "refused": {<folder>: <sentence>}, "searched": [<the
-   folders given>]}: a folder whose manifest is refused is listed in "refused" and the others are
-   kept; a folder whose backend has the name of an earlier one is skipped. Two backends serving
-   one canonical target id are refused by name, and so are two backends that enter host memory:
-   "two libraries enter host memory: <a> and <b>; remove one from the search path". */
+   folders given>], "host": <the name of the backend that enters host memory> | null,
+   "host_backend": <its "shown"> | null}: a folder whose manifest is refused is listed in "refused"
+   and the others are kept; a folder whose backend has the name of an earlier one is skipped. Two
+   backends serving one canonical target id are refused by name, and so are two backends that enter
+   host memory: "two libraries enter host memory: <a> and <b>; remove one from the search path". */
 int32_t ob_roster(const char* folders, ob_answer** out);
 
 /* The backend that serves a target, over a roster as ob_roster answered it: {"id": <canonical id>,
-   "aerie": <its name>}, with "ordinal": 0 when the row is entered on a device. target is any
-   spelling of the id; a name that is no target id, and an id nobody serves, are refused (the second
-   names the served ids, the folders searched and every refused folder with its reason). target
+   "aerie": <its name, the machine form that stems files>, "backend": <the same as a user reads
+   it>}, with "ordinal": 0 when the row is entered on a device. target is any spelling of the id; a
+   name that is no target id, and an id nobody serves, are refused (the second names the served ids,
+   the folders searched and every refused folder with its reason). target
    "<id>:<ordinal>" names the place of a device row and answers its ordinal; a place whose id is no
    device row served, or whose ordinal is not decimal digits, is refused naming the place and the
    device targets served. */
 int32_t ob_serving(const char* roster, const char* target, ob_answer** out);
 
 /* The plan of a build over a roster as ob_roster answered it: targets is a JSON list of target
-   ids. The answer is the steps of the build, its linker and its loader; a target the
+   ids. The answer is the steps of the build, its linker and its loader, each backend stated twice:
+   by its machine name ("aerie", "linker", "loads": what files and symbols are named by) and by the
+   word a user reads ("backend", "linker_backend", "loads_backend"); a target the
    roster does not serve, and a plan that has two leading steps, are refused by name (bad_request).
    The answer also states "stored": false for an ask made only of rows made as source text (those
    rows are its steps, with no companions, following none, linked by their backend, loaded by none)

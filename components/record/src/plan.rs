@@ -10,8 +10,10 @@ use codec::json::{parse, J};
 pub struct Step {
     /// The target id of the step.
     pub target: String,
-    /// The backend that serves it.
+    /// The machine name of the backend that serves it: the stem of its files.
     pub aerie: String,
+    /// The same backend as a user reads it.
+    pub backend: String,
     /// The target ids of the other steps, in step order.
     pub companions: Vec<String>,
     /// The leader's target id, when the step follows a leader.
@@ -23,8 +25,10 @@ pub struct Step {
 pub struct Alone {
     /// The target id.
     pub target: String,
-    /// The backend that serves it.
+    /// The machine name of the backend that serves it.
     pub aerie: String,
+    /// The same backend as a user reads it.
+    pub backend: String,
 }
 
 /// The plan of one build.
@@ -32,10 +36,14 @@ pub struct Alone {
 pub struct Plan {
     /// The steps, the leader first, the others in the order asked.
     pub steps: Vec<Step>,
-    /// The backend that merges, links and publishes.
+    /// The machine name of the backend that merges, links and publishes.
     pub linker: String,
-    /// The backend whose runtime loads the build; none for a build of targets built alone.
+    /// The same backend as a user reads it.
+    pub linker_backend: String,
+    /// The machine name of the backend whose runtime loads the build; none for a build of targets built alone.
     pub loads: Option<String>,
+    /// The same backend as a user reads it.
+    pub loads_backend: Option<String>,
     /// The targets built alone, in the order asked, when the ask mixes them with rows that are linked.
     pub alone: Vec<Alone>,
     /// Whether the build is stored: false for an ask made only of source rows, whose steps no library holds.
@@ -58,8 +66,10 @@ enum Entry {
 struct Row {
     /// The target id.
     target: String,
-    /// The backend that serves it.
+    /// The machine name of the backend that serves it.
     aerie: String,
+    /// The same backend as a user reads it.
+    backend: String,
     /// Whether the row leads.
     leads: bool,
     /// How its code is entered.
@@ -148,9 +158,16 @@ fn row_of(roster: &J, id: &str) -> Result<Row, Refusal> {
                 )))
             }
         };
+        let backend = aerie.get("shown").and_then(J::str).ok_or_else(|| {
+            Refusal::bad_request(format!(
+                "the manifest of {} states no shown name",
+                quote(name)
+            ))
+        })?;
         return Ok(Row {
             target: id.to_string(),
             aerie: name.to_string(),
+            backend: backend.to_string(),
             leads,
             entry,
         });
@@ -241,6 +258,7 @@ impl Plan {
                 .map(|row| Step {
                     target: row.target.clone(),
                     aerie: row.aerie.clone(),
+                    backend: row.backend.clone(),
                     companions: vec![],
                     follows: None,
                 })
@@ -248,7 +266,9 @@ impl Plan {
             return Ok(Plan {
                 steps,
                 linker: alone[0].aerie.clone(),
+                linker_backend: alone[0].backend.clone(),
                 loads: None,
+                loads_backend: None,
                 alone: vec![],
                 stored: false,
             });
@@ -258,6 +278,7 @@ impl Plan {
             .map(|row| Step {
                 target: row.target.clone(),
                 aerie: row.aerie.clone(),
+                backend: row.backend.clone(),
                 companions: order
                     .iter()
                     .filter(|o| o.target != row.target)
@@ -268,30 +289,34 @@ impl Plan {
                     .map(|l| l.target.clone()),
             })
             .collect::<Vec<_>>();
-        let loads = hosts
-            .first()
-            .map(|h| &h.aerie)
-            .or(order.first().map(|r| &r.aerie))
-            .cloned();
+        let runtime_row = hosts.first().copied().or(order.first());
+        let loads = runtime_row.map(|r| r.aerie.clone());
+        let loads_backend = runtime_row.map(|r| r.backend.clone());
         let linker = loads.clone().unwrap_or_default();
+        let linker_backend = loads_backend.clone().unwrap_or_default();
         let alone = alone
             .iter()
             .map(|r| Alone {
                 target: r.target.clone(),
                 aerie: r.aerie.clone(),
+                backend: r.backend.clone(),
             })
             .collect();
         Ok(Plan {
             steps,
             linker,
+            linker_backend,
             loads,
+            loads_backend,
             alone,
             stored: true,
         })
     }
 
-    /// The plan as JSON text: `{"steps": [{"target", "aerie", "companions", "follows"}], "linker", "loads", "alone":
-    /// [{"target", "aerie"}], "stored"}`.
+    /// The plan as JSON text: `{"steps": [{"target", "aerie", "backend", "companions", "follows"}], "linker",
+    /// "linker_backend", "loads", "loads_backend", "alone": [{"target", "aerie", "backend"}], "stored"}`: each backend is stated
+    /// as its machine name (`aerie`, `linker`, `loads`: what files and symbols are named by) and as the word a user reads
+    /// (`backend`, `linker_backend`, `loads_backend`).
     #[must_use]
     pub fn to_json(&self) -> String {
         let text = |t: &str| J::Str(t.to_string().into());
@@ -303,6 +328,7 @@ impl Plan {
                     vec![
                         ("target".into(), text(&s.target)),
                         ("aerie".into(), text(&s.aerie)),
+                        ("backend".into(), text(&s.backend)),
                         (
                             "companions".into(),
                             J::Arr(s.companions.iter().map(|c| text(c)).collect()),
@@ -321,6 +347,7 @@ impl Plan {
                     vec![
                         ("target".into(), text(&a.target)),
                         ("aerie".into(), text(&a.aerie)),
+                        ("backend".into(), text(&a.backend)),
                     ]
                     .into(),
                 )
@@ -330,7 +357,12 @@ impl Plan {
             vec![
                 ("steps".into(), J::Arr(steps)),
                 ("linker".into(), text(&self.linker)),
+                ("linker_backend".into(), text(&self.linker_backend)),
                 ("loads".into(), self.loads.as_deref().map_or(J::Null, text)),
+                (
+                    "loads_backend".into(),
+                    self.loads_backend.as_deref().map_or(J::Null, text),
+                ),
                 ("alone".into(), J::Arr(alone)),
                 ("stored".into(), J::Bool(self.stored)),
             ]
@@ -371,6 +403,7 @@ impl Plan {
             steps.push(Step {
                 target: text_at(s, "target")?,
                 aerie: text_at(s, "aerie")?,
+                backend: text_at(s, "backend")?,
                 companions,
                 follows: maybe_at(s, "follows")?,
             });
@@ -381,13 +414,16 @@ impl Plan {
                 Ok(Alone {
                     target: text_at(a, "target")?,
                     aerie: text_at(a, "aerie")?,
+                    backend: text_at(a, "backend")?,
                 })
             })
             .collect::<Result<_, Refusal>>()?;
         Ok(Plan {
             steps,
             linker: text_at(&value, "linker")?,
+            linker_backend: text_at(&value, "linker_backend")?,
             loads: maybe_at(&value, "loads")?,
+            loads_backend: maybe_at(&value, "loads_backend")?,
             alone,
             stored: match value.get("stored") {
                 Some(J::Bool(stored)) => *stored,

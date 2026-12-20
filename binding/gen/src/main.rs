@@ -878,7 +878,7 @@ fn wrapper(p: &Proto) -> String {
         Some(P::OutNode) => tail += &format!("  rx_node oh = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_wrap_node(s, oh);\n", call(&["&oh"])),
         Some(P::OutInt) => tail += &format!("  int oi = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyBool_FromLong(oi);\n", call(&["&oi"])),
         Some(P::OutParts) => tail += &format!("  size_t lens[4] = {{0}}; size_t cap = (size_t)1 << 20; char* hb = PyMem_Malloc(cap);\n  if (!hb) {{ PyErr_NoMemory(); goto done; }}\n  st = {};\n  if (st == RX_TRUNC) {{ cap = lens[0] + lens[1] + lens[2] + lens[3]; char* grown = PyMem_Realloc(hb, cap ? cap : 1); if (!grown) {{ PyErr_NoMemory(); PyMem_Free(hb); goto done; }} hb = grown; st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hb); goto done; }}\n  res = aerie_parts_tuple(hb, lens);\n  PyMem_Free(hb);\n", call(&["hb", "cap", "lens"]), call(&["hb", "cap", "lens"])),
-        Some(P::OutHandle) => tail += &format!("  ob_backend* ob = NULL;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_backend_new(ob, ob_name(ob));\n  if (!res) (void)ob_close(s->c, ob);\n", call(&["&ob"])),
+        Some(P::OutHandle) => tail += &format!("  ob_backend* ob = NULL;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_backend_new(ob, ob_name(ob), ob_shown(ob));\n  if (!res) (void)ob_close(s->c, ob);\n", call(&["&ob"])),
         Some(P::OutWalk) => tail += &format!("  rx_walk ow = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyLong_FromUnsignedLong(ow);\n", call(&["&ow"])),
         Some(P::OutCode) => tail += &format!("  int oc = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyLong_FromLong(oc);\n", call(&["&oc"])),
         Some(P::OutI64) => tail += &format!("  int64_t oi = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyLong_FromLongLong(oi);\n", call(&["&oi"])),
@@ -996,7 +996,7 @@ fn door_wrapper(name: &str, text: &str, params: &[D], returns_text: bool) -> Str
     let tail = if returns_text {
         format!("  const char* got = {name}(a_lib);\n  if (!got) {{ PyErr_SetString(aerie_errors[1], \"{}: no backend given\"); goto done; }}\n  res = PyUnicode_FromString(got);\n", &name[3..])
     } else if name == "ob_open" {
-        "  ob_backend* ob = NULL;\n  st = ".to_string() + &call + ";\n  if (st != RX_OK) { aerie_answer(an, 1, 1); goto done; }\n  ob_answer_free(an);\n  res = aerie_backend_new(ob, ob_name(ob));\n  if (!res) { ob_answer* closed = NULL; (void)ob_close(ob, &closed); ob_answer_free(closed); }\n"
+        "  ob_backend* ob = NULL;\n  st = ".to_string() + &call + ";\n  if (st != RX_OK) { aerie_answer(an, 1, 1); goto done; }\n  ob_answer_free(an);\n  res = aerie_backend_new(ob, ob_name(ob), ob_shown(ob));\n  if (!res) { ob_answer* closed = NULL; (void)ob_close(ob, &closed); ob_answer_free(closed); }\n"
     } else if name == "ob_close" {
         format!("  st = {call};\n  if (st != RX_OK) {{ aerie_answer(an, 1, 0); goto done; }}\n  ob_answer_free(an);\n  Py_INCREF(Py_None); res = Py_None;\n")
     } else {

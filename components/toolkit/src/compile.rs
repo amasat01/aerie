@@ -268,6 +268,12 @@ fn digest(parts: &[&str]) -> String {
     sha256::hex(parts.join("\0").as_bytes())
 }
 
+/// The non-empty lines of a tool's complaint, at most [`COMPLAINT_CHARS`] characters of them, joined by newlines.
+fn complaint_text(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.join("\n").chars().take(COMPLAINT_CHARS).collect()
+}
+
 /// What the report of a published tool run states.
 pub(crate) fn report_of(meta: &J) -> J {
     wire::obj(vec![
@@ -278,12 +284,16 @@ pub(crate) fn report_of(meta: &J) -> J {
             "complaint_lines",
             meta.get("complaint_lines").cloned().unwrap_or(J::Null),
         ),
+        (
+            "complaint",
+            meta.get("complaint").cloned().unwrap_or(J::Null),
+        ),
     ])
 }
 
 impl Toolkit {
     /// Builds one unit: the request (JSON; see the module text) gives the unit; the answer is
-    /// `{"files": {"output": path}, "key", "hit", "figures", "report": {"argv", "seconds", "elf"}}`; with `keep_source` the files
+    /// `{"files": {"output": path}, "key", "hit", "figures", "report": {"argv", "seconds", "elf", "complaint_lines", "complaint"}}`; with `keep_source` the files
     /// also hold `"source"`. A second call for the same unit runs no tool.
     ///
     /// # Errors
@@ -492,6 +502,7 @@ impl Toolkit {
                 "complaint_lines",
                 wire::n(done.stderr.lines().filter(|l| !l.trim().is_empty()).count() as u64),
             ),
+            ("complaint", wire::s(&complaint_text(&done.stderr))),
         ]);
         let mut files = vec![output];
         if job.keep_source {

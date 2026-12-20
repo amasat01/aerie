@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 /// The roster of `folders` (a JSON list of paths) as the object `{"aeries": [<checked manifest>, ...], "refused": {<folder>:
-/// <why>}, "searched": [<folder>, ...], "host": <AERIE> | null}`. A folder whose manifest is refused is isolated: the others are kept and its reason is stated. A folder whose
+/// <why>}, "searched": [<folder>, ...], "host": <AERIE> | null, "host_backend": <the host's `shown`> | null}`. A folder whose manifest is refused is isolated: the others are kept and its reason is stated. A folder whose
 /// AERIE has the name of an earlier one is skipped. `host` names the AERIE with a row whose build is entered on the host
 /// (`entry: "host"`), which a door reading host memory loads; none when no row is.
 ///
@@ -58,16 +58,20 @@ pub fn of_folders(folders: &str) -> Result<String, String> {
             name(second)
         ));
     }
-    let host = hosts
-        .first()
-        .and_then(|aerie| aerie.get("name").cloned())
-        .unwrap_or(J::Null);
+    let host_of = |member: &str| {
+        hosts
+            .first()
+            .and_then(|aerie| aerie.get(member).cloned())
+            .unwrap_or(J::Null)
+    };
+    let (host, host_backend) = (host_of("name"), host_of("shown"));
     Ok(emit(&J::Obj(
         vec![
             ("aeries".into(), J::Arr(found.into())),
             ("refused".into(), J::Obj(refused.into())),
             ("searched".into(), J::Arr(list)),
             ("host".into(), host),
+            ("host_backend".into(), host_backend),
         ]
         .into(),
     )))
@@ -188,14 +192,25 @@ fn placed(aeries: &[J], owned: &[(String, String)], place: &str) -> Result<Strin
         vec![
             ("id".into(), J::Str(id.clone().into())),
             ("aerie".into(), J::Str(aerie.clone().into())),
+            ("backend".into(), J::Str(shown_of(aeries, aerie).into())),
             ("ordinal".into(), J::Num(f64::from(ordinal))),
         ]
         .into(),
     )))
 }
 
+/// The word a user reads for the AERIE named `name`, which its checked manifest states as `shown`.
+fn shown_of(aeries: &[J], name: &str) -> String {
+    aeries
+        .iter()
+        .find(|aerie| aerie.get("name").and_then(J::str) == Some(name))
+        .and_then(|aerie| aerie.get("shown").and_then(J::str))
+        .unwrap_or(name)
+        .to_string()
+}
+
 /// Which AERIE serves `target` (any spelling of the id), over `roster` as [`of_folders`] answered it: the object `{"id": the
-/// canonical id, "aerie": the AERIE's name}`, with `"ordinal": 0` when the row is entered on a device. A place written
+/// canonical id, "aerie": the AERIE's name (a file stem), "backend": the same as a user reads it}`, with `"ordinal": 0` when the row is entered on a device. A place written
 /// `<id>:<ordinal>` answers the same object with that ordinal.
 ///
 /// # Errors
@@ -216,6 +231,7 @@ pub fn serving(roster: &str, target: &str) -> Result<String, String> {
         let mut members = vec![
             ("id".into(), J::Str(id.clone().into())),
             ("aerie".into(), J::Str(aerie.clone().into())),
+            ("backend".into(), J::Str(shown_of(aeries, aerie).into())),
         ];
         if entry_of(aeries, id) == "device" {
             members.push(("ordinal".into(), J::Num(0.0)));

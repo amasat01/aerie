@@ -156,7 +156,7 @@ fn a_target_record_with_part_of_the_build_members_is_refused() {
     let planted = edited(&text, r#","measured":{"registers":32}"#, "");
     assert_eq!(
         refusal(&planted),
-        "the description of target 'host' states format, figures, measured and stated together or none of them"
+        "the description of target 'host' states format, figures, measured, stated, seconds and complaint together or none of them"
     );
     let planted = edited(
         &text,

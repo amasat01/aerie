@@ -15,7 +15,8 @@ import tempfile
 ROSTER = {
     "aeries": [
         {
-            "name": "a",
+            "name": "a_b",
+            "shown": "a-b",
             "targets": [
                 {"request": "x", "cut": "leads", "entry": "device"},
                 {"request": "y", "cut": "follows", "entry": "host"},
@@ -59,10 +60,12 @@ def refused_by_name(o, raises, what, call, step, code, words):
 def run_plan_and_key(done, raises, o, c):
     """The two entries that answer from their texts alone."""
     plan = json.loads(c.backend_plan(json.dumps(ROSTER), json.dumps(["x", "y"])))
-    assert [(s["target"], s["aerie"], s["follows"]) for s in plan["steps"]] == [
-        ("x", "a", None),
-        ("y", "a", "x"),
+    assert [(s["target"], s["aerie"], s["backend"], s["follows"]) for s in plan["steps"]] == [
+        ("x", "a_b", "a-b", None),
+        ("y", "a_b", "a-b", "x"),
     ], plan
+    assert (plan["linker"], plan["linker_backend"]) == ("a_b", "a-b"), plan
+    assert (plan["loads"], plan["loads_backend"]) == ("a_b", "a-b"), plan
     done.append("backend_plan: the leader first, the follower after it with the leader's id")
     both = json.loads(json.dumps(ROSTER))
     both["aeries"][0]["targets"][1]["cut"] = "leads"

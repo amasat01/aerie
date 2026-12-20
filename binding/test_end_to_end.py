@@ -462,6 +462,9 @@ def check_published_corpus_kernel(c, lib, folder_of_lib, machine, work, root, do
         built = description["targets"]["host"]
         assert built["stated"] == machine["stated"], (unit["name"], built.get("stated"))
         assert built["format"], (unit["name"], built)
+        assert isinstance(built["seconds"], float) and built["seconds"] > 0, (unit["name"], built)
+        assert isinstance(built["complaint"], str), (unit["name"], built)
+        assert "argv" not in built and "report" not in built, (unit["name"], built)
     done.append(f"end to end: {name} of the corpus is published through the merge's own asks")
 
 

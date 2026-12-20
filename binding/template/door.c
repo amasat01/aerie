@@ -157,6 +157,8 @@ typedef struct {
     _Atomic Py_ssize_t holders;
     /* the backend's name, its manifest's: the loader's copy, valid for the process (ob_name) */
     const char* name;
+    /* the word a user reads for the name, the loader's copy (ob_shown) */
+    const char* shown;
 } Backend;
 
 static PyTypeObject* backend_type = NULL;
@@ -3837,15 +3839,16 @@ static PyObject* m_gemm_free(PyObject* self, PyObject* args)
 
 /* A framework that runs compiled programs (XLA, through jax) calls one handler of this module for
  * every kernel. A recipe states what one call runs: the plan of the kernel and which slot each of
- * the call's buffers binds. The call names its recipe by number, so a lowered program holds no
- * address. The handler runs on the framework's thread without the interpreter lock: it calls no
- * Python API, and it uses the Door, the plan and the arrays below only while the recipe stands,
- * which the references taken at registration and the locks below guarantee. */
+ * the call's buffers binds. The call names its recipe by number, and a number names a FAMILY: the
+ * members are the recipes of one convention, one per card, so a lowered program holds no address
+ * and no card. The handler runs on the framework's thread without the interpreter lock: it calls
+ * no Python API, and it uses the Door, the plan and the arrays below only while the member
+ * stands, which the references taken at registration and the locks below guarantee. */
 
 typedef struct {
     Door* door;        /* strong reference */
     Handle* plan;      /* strong reference; the door's plan is not freed under the recipe */
-    int64_t number;    /* what the call's attribute names: the caller's key, or one made here */
+    int32_t device;    /* eg_ctx_info.device: the card the member runs on, -1 on a host */
     eg_plan* plan_ptr; /* the door pointer of the plan, read once under the interpreter lock */
     int32_t n_args;    /* operands come first among the buffers, then the results */
     int32_t n_buffers; /* operands and results */
@@ -3866,25 +3869,44 @@ typedef struct {
     int32_t n_bound; /* slots the call bound to the framework's buffers, unbound at its end */
 } Recipe;
 
-/* The table holds the live recipes, each under its number. A number made here is never given
- * twice, so a freed one is refused, never answered by another recipe; a number the caller chose
- * (its key) is free again once its recipe is freed. A call holds the read lock for its whole run,
- * so a recipe is freed only when no call is running it. The table is searched in order: a process
- * holds a handful of recipes. */
+/* The members of one number: one convention, one library, at most one member per card. A host
+ * family has its one member at 0; a device family holds the member of card k at members[k]. The
+ * array is grown only under the write lock, so a call, which holds the read lock, never sees it
+ * move. */
+typedef struct {
+    int64_t number;       /* what the call's attribute names: the caller's key, or one made here */
+    Backend* backend;     /* the library the members run on; each member's Door holds it alive */
+    int32_t device_type;  /* DLPack device type of the members' planes */
+    Recipe** members;     /* by card; NULL where the family has none */
+    int32_t capacity;     /* length of members */
+    int32_t member_count; /* members present; the family is freed with its last */
+} Family;
+
+/* The table holds the live families, each under its number. A number made here is never given
+ * twice, so a freed one is refused, never answered by another family; a number the caller chose
+ * (its key) is free again once its family is freed. A call holds the read lock for its whole run,
+ * so a member is freed only when no call is running it. The table is searched in order: a process
+ * holds a handful of families. */
 static pthread_rwlock_t recipe_lock = PTHREAD_RWLOCK_INITIALIZER;
-static Recipe** recipe_table        = NULL;
+static Family** recipe_table        = NULL;
 static size_t recipe_count          = 0;
 static size_t recipe_capacity       = 0;
 static int64_t recipe_next          = 0; /* the next number made here */
 
-/* The live recipe of a number, or NULL; the caller holds the lock. */
-static Recipe* recipe_find(int64_t number)
+/* The live family of a number, or NULL; the caller holds the lock. */
+static Family* recipe_find(int64_t number)
 {
     for (size_t i = 0; i < recipe_count; ++i) {
         if (recipe_table[i]->number == number)
             return recipe_table[i];
     }
     return NULL;
+}
+
+/* Where a member of card `device` stands in its family: a host family has one place. */
+static int32_t member_place(int32_t device_type, int32_t device)
+{
+    return device_type == kDLCPU ? 0 : device;
 }
 
 /* Takes the table for writing, without the interpreter lock: the calls that hold the read lock
@@ -4019,23 +4041,16 @@ static XLA_FFI_Error* wrap_buffer(const XLA_FFI_Api* api, Recipe* r, int32_t i, 
 
 /* Gives the door the framework's stream on a device (the call must not wait for it: the framework
  * orders what follows on that stream), and nothing on a host. */
-static XLA_FFI_Error* adopt_stream(const XLA_FFI_CallFrame* frame, Recipe* r, int32_t* device_id)
+static XLA_FFI_Error* adopt_stream(const XLA_FFI_CallFrame* frame, Recipe* r)
 {
-    *device_id = 0;
     if (r->device_type == kDLCPU)
         return NULL;
     const XLA_FFI_Api* api = frame->api;
-    XLA_FFI_DeviceOrdinal_Get_Args ords
-        = { .struct_size = XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE, .ctx = frame->ctx };
-    XLA_FFI_Error* error = api->XLA_FFI_DeviceOrdinal_Get(&ords);
-    if (error)
-        return error;
     XLA_FFI_Stream_Get_Args stream
         = { .struct_size = XLA_FFI_Stream_Get_Args_STRUCT_SIZE, .ctx = frame->ctx };
-    error = api->XLA_FFI_Stream_Get(&stream);
+    XLA_FFI_Error* error = api->XLA_FFI_Stream_Get(&stream);
     if (error)
         return error;
-    *device_id   = ords.device_ordinal;
     Door* d      = r->door;
     eg_status st = d->fn.eg_stream_use(d->ctx, (uint64_t)(uintptr_t)stream.stream);
     return st == EG_OK ? NULL : door_failure(api, d, st);
@@ -4136,16 +4151,16 @@ static XLA_FFI_Error* gather_buffers(const XLA_FFI_CallFrame* frame, Recipe* r)
     return NULL;
 }
 
-/* One call of a recipe, from adopting the stream to putting it back. */
-static XLA_FFI_Error* run_recipe(XLA_FFI_CallFrame* frame, Recipe* r)
+/* One call of a member, from adopting the stream to putting it back; device_id is the card the
+ * framework reports, which the planes name. */
+static XLA_FFI_Error* run_recipe(XLA_FFI_CallFrame* frame, Recipe* r, int32_t device_id)
 {
     const XLA_FFI_Api* api = frame->api;
     Door* d                = r->door;
     pthread_mutex_lock(&d->launch_lock);
-    int32_t device_id    = 0;
     XLA_FFI_Error* error = gather_buffers(frame, r);
     if (!error)
-        error = adopt_stream(frame, r, &device_id);
+        error = adopt_stream(frame, r);
     int adopted = !error && r->device_type != kDLCPU;
     for (int32_t i = 0; !error && i < r->n_buffers; ++i)
         if (r->slots[i] >= 0)
@@ -4199,7 +4214,40 @@ static XLA_FFI_Error* answer_metadata(const XLA_FFI_Api* api, XLA_FFI_Metadata_E
     return NULL;
 }
 
-/* The handler the framework registers as a call target: looks the recipe up and runs it. */
+/* The refusal of a call on a card the family has no member on, naming the cards it has. */
+static XLA_FFI_Error* no_member(const XLA_FFI_Api* api, const Family* f, int32_t device)
+{
+    char cards[96] = "";
+    size_t at      = 0;
+    for (int32_t k = 0; k < f->capacity && at + 12 < sizeof cards; ++k)
+        if (f->members[k])
+            at += (size_t)snprintf(
+                cards + at, sizeof cards - at, at ? ", %d" : "%d", (int)f->members[k]->device);
+    return call_refused(api, XLA_FFI_Error_Code_NOT_FOUND,
+        "launch recipe %lld has no member for device %d: it was prepared for devices %s; lower the "
+        "function again in this process",
+        (long long)f->number, (int)device, cards);
+}
+
+/* One call of a family: a host family runs its one member and asks no card; a device family asks
+ * the framework for its card FIRST and runs the member of that card, which is the one prepared
+ * for it, whatever card was current when the program was lowered. The caller holds the read
+ * lock. */
+static XLA_FFI_Error* run_family(XLA_FFI_CallFrame* frame, Family* f)
+{
+    if (f->device_type == kDLCPU)
+        return f->members[0] ? run_recipe(frame, f->members[0], 0) : no_member(frame->api, f, -1);
+    XLA_FFI_DeviceOrdinal_Get_Args ords
+        = { .struct_size = XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE, .ctx = frame->ctx };
+    XLA_FFI_Error* error = frame->api->XLA_FFI_DeviceOrdinal_Get(&ords);
+    if (error)
+        return error;
+    int32_t device = ords.device_ordinal;
+    Recipe* member = device >= 0 && device < f->capacity ? f->members[device] : NULL;
+    return member ? run_recipe(frame, member, device) : no_member(frame->api, f, device);
+}
+
+/* The handler the framework registers as a call target: looks the family up and runs its member. */
 static XLA_FFI_Error* launch_target_handler(XLA_FFI_CallFrame* frame)
 {
     if (frame->extension_start && frame->extension_start->type == XLA_FFI_Extension_Metadata)
@@ -4209,11 +4257,12 @@ static XLA_FFI_Error* launch_target_handler(XLA_FFI_CallFrame* frame)
     if (error)
         return error;
     pthread_rwlock_rdlock(&recipe_lock);
-    Recipe* r = recipe_find(number);
-    error     = r ? run_recipe(frame, r)
-                  : call_refused(frame->api, XLA_FFI_Error_Code_NOT_FOUND,
-                        "launch recipe %lld is not registered (it was freed, or never made)",
-                        (long long)number);
+    Family* family = recipe_find(number);
+    error          = family ? run_family(frame, family)
+                            : call_refused(frame->api, XLA_FFI_Error_Code_NOT_FOUND,
+                                  "launch recipe %lld is not registered (it was freed, or never "
+                                  "made)",
+                                  (long long)number);
     pthread_rwlock_unlock(&recipe_lock);
     return error;
 }
@@ -4389,40 +4438,137 @@ static Recipe* recipe_parse(
     return r;
 }
 
-/* Puts the recipe in the table under the caller's key, or under a number made here when there is
- * no key; 0 with an exception set when the key is taken or memory is out. */
-static int recipe_register(Recipe* r, const long long* key)
+/* Whether two members state one convention: the same buffers, slots, cleared results and aliases.
+ */
+static int same_convention(const Recipe* a, const Recipe* b)
 {
-    recipe_write_lock();
-    int stored = 1;
-    if (key && recipe_find(*key)) {
-        pthread_rwlock_unlock(&recipe_lock);
-        PyErr_Format(PyExc_ValueError, "launch recipe key %lld is registered already", *key);
+    return a->n_args == b->n_args && a->n_buffers == b->n_buffers && a->n_clear == b->n_clear
+        && a->n_alias == b->n_alias
+        && memcmp(a->slots, b->slots, (size_t)a->n_buffers * sizeof *a->slots) == 0
+        && memcmp(a->clear, b->clear, (size_t)a->n_clear * sizeof *a->clear) == 0
+        && memcmp(a->alias_from, b->alias_from, (size_t)a->n_alias * sizeof *a->alias_from) == 0
+        && memcmp(a->alias_to, b->alias_to, (size_t)a->n_alias * sizeof *a->alias_to) == 0;
+}
+
+/* Any member of the family: all of them state the family's convention. */
+static const Recipe* family_member(const Family* f)
+{
+    for (int32_t k = 0; k < f->capacity; ++k)
+        if (f->members[k])
+            return f->members[k];
+    return NULL;
+}
+
+/* The members array of `f` grown to hold place `at`; 0 when memory is out. Under the write lock. */
+static int family_room(Family* f, int32_t at)
+{
+    if (at < f->capacity)
+        return 1;
+    int32_t capacity = at + 1 > 8 ? at + 1 : 8;
+    Recipe** grown   = (Recipe**)realloc((void*)f->members, (size_t)capacity * sizeof *grown);
+    if (!grown)
+        return 0;
+    for (int32_t k = f->capacity; k < capacity; ++k)
+        grown[k] = NULL;
+    f->members  = grown;
+    f->capacity = capacity;
+    return 1;
+}
+
+/* How a context's kind is said in a refusal: a host context or a device context. */
+static const char* context_kind(int32_t device_type)
+{
+    return device_type == kDLCPU ? "a host" : "a device";
+}
+
+/* Why a member may not join family `f` with a place `at`, as an exception set, or 0 when it may:
+ * another library, another kind of context (a family holds one device type, and a host family
+ * only its one member), another convention, a card that has a member already. The caller holds the
+ * write lock and releases it. */
+static int refuse_join(const Family* f, const Recipe* r, int32_t at)
+{
+    const Recipe* first = family_member(f);
+    if (r->door->backend != f->backend) {
+        PyErr_Format(PyExc_ValueError,
+            "launch recipe %lld runs on library %s; a door of library %s cannot join it",
+            (long long)f->number, f->backend->name, r->door->backend->name);
+    } else if (r->device_type != f->device_type) {
+        PyErr_Format(PyExc_ValueError, "launch recipe %lld runs on %s; a door of %s cannot join it",
+            (long long)f->number, context_kind(f->device_type), context_kind(r->device_type));
+    } else if (first && !same_convention(first, r)) {
+        PyErr_Format(PyExc_ValueError,
+            "launch recipe %lld binds other slots: a member binds the slots, cleared results and "
+            "aliases of the first",
+            (long long)f->number);
+    } else if (at < f->capacity && f->members[at]) {
+        PyErr_Format(PyExc_ValueError, "launch recipe %lld has a member on device %d already",
+            (long long)f->number, (int)r->device);
+    } else {
         return 0;
     }
-    if (recipe_count == recipe_capacity) {
+    return 1;
+}
+
+/* A family of the number `key`, or of one made here when there is none, that holds `r` at `at`;
+ * NULL with the write lock held and nothing changed when memory is out. */
+static Family* family_make(const long long* key, Recipe* r)
+{
+    Family* f = calloc(1, sizeof *f);
+    if (f && recipe_count == recipe_capacity) {
         size_t capacity = recipe_capacity ? 2 * recipe_capacity : 16;
-        Recipe** grown  = (Recipe**)realloc((void*)recipe_table, capacity * sizeof *grown);
-        stored          = grown != NULL;
-        if (stored) {
+        Family** grown  = (Family**)realloc((void*)recipe_table, capacity * sizeof *grown);
+        if (grown) {
             recipe_table    = grown;
             recipe_capacity = capacity;
+        } else {
+            free(f);
+            f = NULL;
         }
     }
-    if (stored) {
-        if (key) {
-            r->number = *key;
-        } else {
-            while (recipe_find(recipe_next))
-                ++recipe_next;
-            r->number = recipe_next++;
+    if (!f)
+        return NULL;
+    if (key) {
+        f->number = *key;
+    } else {
+        while (recipe_find(recipe_next))
+            ++recipe_next;
+        f->number = recipe_next++;
+    }
+    f->backend                   = r->door->backend;
+    f->device_type               = r->device_type;
+    recipe_table[recipe_count++] = f;
+    return f;
+}
+
+/* Puts the member in the family of the caller's key, which a key no family holds makes, or in a
+ * new family under a number made here when there is no key; answers the number, or -1 with an
+ * exception set when the key's family refuses it or memory is out. */
+static long long recipe_register(Recipe* r, const long long* key)
+{
+    recipe_write_lock();
+    int32_t at       = member_place(r->device_type, r->device);
+    Family* f        = key ? recipe_find(*key) : NULL;
+    int refused      = f && refuse_join(f, r, at);
+    int stored       = 0;
+    long long number = -1;
+    if (!refused) {
+        int made = f == NULL;
+        f        = made ? family_make(key, r) : f;
+        stored   = f && family_room(f, at);
+        if (stored) {
+            f->members[at] = r;
+            f->member_count++;
+            number = f->number;
+        } else if (made && f) {
+            recipe_table[--recipe_count] = NULL;
+            free(f->members);
+            free(f);
         }
-        recipe_table[recipe_count++] = r;
     }
     pthread_rwlock_unlock(&recipe_lock);
-    if (!stored)
+    if (!refused && !stored)
         PyErr_NoMemory();
-    return stored;
+    return number;
 }
 
 /* launch_recipe(plan, operands, results, zero=(), aliases=(), key=None): registers what one foreign
@@ -4461,17 +4607,20 @@ static PyObject* m_launch_recipe(PyObject* self, PyObject* args, PyObject* kw)
         return NULL;
     /* the recipe holds the plan's count now, so the plan is not freed: the pointer is read after
      * the take */
-    r->plan_ptr    = atomic_load(&((Handle*)oplan)->ptr);
-    r->device_type = info.device_type != 0 ? info.device_type : kDLCPU;
-    if (!recipe_register(r, key_object != Py_None ? &key : NULL)) {
+    r->plan_ptr      = atomic_load(&((Handle*)oplan)->ptr);
+    r->device_type   = info.device_type != 0 ? info.device_type : kDLCPU;
+    r->device        = r->device_type == kDLCPU ? -1 : info.device;
+    long long number = recipe_register(r, key_object != Py_None ? &key : NULL);
+    if (number < 0) {
         recipe_destroy(r);
         return NULL;
     }
-    return PyLong_FromLongLong(r->number);
+    return PyLong_FromLongLong(number);
 }
 
-/* launch_recipe_free(number): drops a recipe of this Door, after the calls running it; its plan
- * may be freed again. A number is never reused. */
+/* launch_recipe_free(number): drops this Door's member of the family, after the calls running it;
+ * its plan may be freed again. The family and its number go with its last member, and a number
+ * is never reused. */
 static PyObject* m_launch_recipe_free(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
@@ -4479,21 +4628,32 @@ static PyObject* m_launch_recipe_free(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "L", &number))
         return NULL;
     recipe_write_lock();
-    Recipe* r = recipe_find(number);
-    if (r && r->door == d) {
+    Family* f = recipe_find(number);
+    Recipe* r = NULL;
+    for (int32_t k = 0; f && !r && k < f->capacity; ++k)
+        if (f->members[k] && f->members[k]->door == d) {
+            r             = f->members[k];
+            f->members[k] = NULL;
+        }
+    Family* dead = NULL;
+    if (r && --f->member_count == 0) {
         size_t at = 0;
-        while (recipe_table[at] != r)
+        while (recipe_table[at] != f)
             ++at;
         recipe_table[at] = recipe_table[--recipe_count];
+        dead             = f;
     }
     pthread_rwlock_unlock(&recipe_lock);
     if (!r) {
-        PyErr_Format(PyExc_ValueError, "launch recipe %lld is not registered", number);
+        if (f)
+            PyErr_Format(PyExc_ValueError, "launch recipe %lld has no member on this door", number);
+        else
+            PyErr_Format(PyExc_ValueError, "launch recipe %lld is not registered", number);
         return NULL;
     }
-    if (r->door != d) {
-        PyErr_Format(PyExc_ValueError, "launch recipe %lld belongs to another Door", number);
-        return NULL;
+    if (dead) {
+        free(dead->members);
+        free(dead);
     }
     recipe_destroy(r);
     Py_RETURN_NONE;
@@ -4687,8 +4847,15 @@ static void Handle_dealloc(PyObject* o)
     Py_DECREF((PyObject*)t);
 }
 
-/* Door.backend: the name of the door's backend, its manifest's. */
+/* Door.backend: the backend as a user reads it ("embedded-c"). */
 static PyObject* Door_backend(PyObject* self, void* closure)
+{
+    (void)closure;
+    return PyUnicode_FromString(((Door*)self)->backend->shown);
+}
+
+/* Door.machine_name: the name its manifest states, which files and symbols are named by. */
+static PyObject* Door_machine_name(PyObject* self, void* closure)
 {
     (void)closure;
     return PyUnicode_FromString(((Door*)self)->backend->name);
@@ -4708,6 +4875,7 @@ static PyObject* Door_stream(PyObject* self, void* closure)
 
 static PyGetSetDef door_getset[] = {
     { "backend", Door_backend, NULL, NULL, NULL },
+    { "machine_name", Door_machine_name, NULL, NULL, NULL },
     { "stream", Door_stream, NULL, NULL, NULL },
     { NULL, NULL, NULL, NULL, NULL },
 };
@@ -4999,12 +5167,13 @@ static void Backend_dealloc(PyObject* o)
     Py_DECREF((PyObject*)t);
 }
 
-PyObject* aerie_backend_new(ob_backend* lib, const char* name)
+PyObject* aerie_backend_new(ob_backend* lib, const char* name, const char* shown)
 {
     Backend* b = (Backend*)PyType_GenericAlloc(backend_type, 0);
     if (b) {
-        b->lib  = lib;
-        b->name = name;
+        b->lib   = lib;
+        b->name  = name;
+        b->shown = shown;
     }
     return (PyObject*)b;
 }

@@ -85,6 +85,11 @@ pub struct Built {
     pub measured: J,
     /// What the target's machine stated of itself for the build.
     pub stated: J,
+    /// The seconds the build call took (`null` when it did not state them). Never part of the build's key.
+    pub seconds: J,
+    /// What the build's compiler said while it succeeded, warnings and notes as text (`null` when it kept none). The command
+    /// it ran is not kept: it holds the machine's paths.
+    pub complaint: J,
 }
 
 /// What one target makes of a unit, as the library serving that target states it.
@@ -113,7 +118,7 @@ pub struct Description {
     pub reads_first: Vec<String>,
     /// Every plane the kernel binds, over all its stages and group members, sorted.
     pub planes: Vec<String>,
-    /// The backend whose runtime door loads the unit.
+    /// The backend whose runtime door loads the unit, as a user reads its name.
     pub loads: String,
     /// The record of each target of the build, sorted by target id.
     pub targets: Vec<(String, TargetEntry)>,
@@ -122,7 +127,14 @@ pub struct Description {
 /// The members a target's record states before a build.
 const TARGET_MEMBERS: [&str; 4] = ["entry", "box", "steps_reverse", "facts"];
 /// The members the publish of a build adds to a target's record.
-const BUILT_MEMBERS: [&str; 4] = ["format", "figures", "measured", "stated"];
+const BUILT_MEMBERS: [&str; 6] = [
+    "format",
+    "figures",
+    "measured",
+    "stated",
+    "seconds",
+    "complaint",
+];
 
 impl Description {
     /// The description as JSON text: the kept members in their order, then `address_bytes`, `reads_first`, `planes`,
@@ -223,6 +235,8 @@ impl TargetEntry {
             members.push(("figures".into(), built.figures.clone()));
             members.push(("measured".into(), built.measured.clone()));
             members.push(("stated".into(), built.stated.clone()));
+            members.push(("seconds".into(), built.seconds.clone()));
+            members.push(("complaint".into(), built.complaint.clone()));
         }
         J::Obj(members.into())
     }
@@ -267,15 +281,17 @@ impl TargetEntry {
         }
         let built = match BUILT_MEMBERS.iter().filter(|m| member(m).is_some()).count() {
             0 => None,
-            4 => Some(Built {
+            6 => Some(Built {
                 format: text_of("format", &stated("format")?)?,
                 figures: stated("figures")?,
                 measured: stated("measured")?,
                 stated: stated("stated")?,
+                seconds: stated("seconds")?,
+                complaint: stated("complaint")?,
             }),
             _ => {
                 return Err(Refusal::bad_request(format!(
-                    "{whose} states format, figures, measured and stated together or none of them"
+                    "{whose} states format, figures, measured, stated, seconds and complaint together or none of them"
                 )))
             }
         };

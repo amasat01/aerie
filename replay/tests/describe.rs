@@ -455,14 +455,16 @@ fn the_merged_description_has_the_targets_by_id_and_the_backend_that_loads_from_
     let (d, h) = (device.to_json(), host.to_json());
     for order in [["cuda", "host"], ["host", "cuda"]] {
         let input = merge_input::input(&order, &[&h, &d])
-            .replace("\"loads\":null", "\"loads\":\"lib_loader\"");
+            .replace("\"loads\":null", "\"loads\":\"lib_loader\"")
+            .replace("\"loads_backend\":null", "\"loads_backend\":\"lib-loader\"");
         let merged =
             KernelAnswer::from_json(&aerie_lowering::lower::merge(&input).unwrap()).unwrap();
         let description = description_of(&merged.units[0]);
         assert_eq!(keys(description.get("targets").unwrap()), ["cuda", "host"]);
         assert_eq!(
             description.get("loads").and_then(J::str),
-            Some("lib_loader")
+            Some("lib-loader"),
+            "the description states the backend as a user reads it"
         );
     }
 }

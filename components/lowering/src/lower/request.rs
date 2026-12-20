@@ -682,8 +682,10 @@ pub struct KernelAnswer {
 /// One build of the merged answer: the backend that builds, the unit and the ask it is handed, unread by the caller.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildCall {
-    /// The backend that builds.
+    /// The machine name of the backend that builds.
     pub aerie: String,
+    /// The same backend as a user reads it.
+    pub backend: String,
     /// The unit's name.
     pub unit: String,
     /// The input of the backend's build entry.
@@ -1895,6 +1897,7 @@ impl KernelAnswer {
             let calls = self.builds.iter().map(|call| {
                 Json::Obj(vec![
                     ("aerie".into(), Json::Str(call.aerie.clone())),
+                    ("backend".into(), Json::Str(call.backend.clone())),
                     ("unit".into(), Json::Str(call.unit.clone())),
                     ("ask".into(), call.ask.clone()),
                 ])
@@ -1991,6 +1994,7 @@ impl KernelAnswer {
                 let mut k = Keys::of(call, "build call")?;
                 let found = BuildCall {
                     aerie: text_of(k.req("aerie")?, "aerie")?,
+                    backend: text_of(k.req("backend")?, "backend")?,
                     unit: text_of(k.req("unit")?, "unit")?,
                     ask: k.req("ask")?.clone(),
                 };
@@ -2419,6 +2423,7 @@ mod tests {
                 machine: Some("{}".into()),
                 builds: vec![BuildCall {
                     aerie: "lib".into(),
+                    backend: "lib".into(),
                     unit: "k".into(),
                     ask: Json::Obj(vec![]),
                 }],

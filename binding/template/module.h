@@ -48,11 +48,11 @@ int aerie_add_door(PyObject* module);
 /* Adds the run door's integer constants, generated from its header (eg_door.h). */
 int aerie_add_door_constants(PyObject* module);
 /* The backend handles (door.c): the object backend_open answers for an opened library. new takes
- * the record ob_open made and its name, ob_name (NULL with the error raised when out of memory);
- * lib gives the record of an open backend and take, for backend_close, empties its door cache and
- * marks it closed unless a Door, a DLPack export or a call holds it; both refuse, by name, an
- * object that is no backend and a closed one. */
-PyObject* aerie_backend_new(ob_backend* lib, const char* name);
+ * the record ob_open made, its name, ob_name, and the word a user reads for it, ob_shown (NULL with
+ * the error raised when out of memory); lib gives the record of an open backend and take, for
+ * backend_close, empties its door cache and marks it closed unless a Door, a DLPack export or a
+ * call holds it; both refuse, by name, an object that is no backend and a closed one. */
+PyObject* aerie_backend_new(ob_backend* lib, const char* name, const char* shown);
 int aerie_backend_lib(PyObject* o, ob_backend** lib);
 int aerie_backend_take(PyObject* o, ob_backend** lib);
 /* The library of an open backend for a call made with the interpreter lock released: the call is

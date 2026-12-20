@@ -202,6 +202,56 @@ def free_rows(done, backend):
     )
 
 
+def context_free_round(backend, order=None):
+    """One round of a free racing calls on one context; return `(x, y, launched)`.
+
+    `order` is None for the race itself, "free first" to free the context before any thread
+    launches, or "launch first" to run one launch before the race begins: the two outcomes the
+    race may end in, each forced. `launched` says whether any launch reached the door.
+    """
+    busy = "the context is in use by a call"
+    launches = 20
+    door = o.Door(backend)
+    unit = door.unit_load(FIXTURE, "axpb", digest(0xA1))
+    x, y = np.arange(float(RACE_COUNT)), np.zeros(RACE_COUNT)
+    px, py = door.plane_wrap(x), door.plane_wrap(y)
+    plan = door.plan_new(unit, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, RACE_COUNT)
+    door.bind(plan, [0, 1], [py, px], [2, 3], [2.0, 1.0])
+    reached = []  # one entry for each launch that returned
+    if order == "launch first":
+        door.launch(plan)
+        reached.append(True)
+    if order == "free first":
+        door.ctx_free()
+
+    def race(index):
+        """Thread 0 frees the context; the others call it: answer what each saw, in order."""
+        seen = ["freed"] if index == 0 and order == "free first" else []
+        while index == 0 and not seen:
+            try:
+                door.ctx_free()
+                seen.append("freed")
+            except ValueError as refusal:
+                assert str(refusal).startswith(busy), str(refusal)
+        while index != 0 and len(seen) < launches and "refused" not in seen:
+            try:
+                door.launch(plan)
+                reached.append(True)
+                door.ctx_info()
+                seen.append("ran")
+            except ValueError as refusal:
+                assert str(refusal) == "the context is freed", str(refusal)
+                seen.append("refused")
+        return seen
+
+    outcomes = threaded("counts", "ctx_free_race", race)
+    assert outcomes[0] == ["freed"], outcomes[0]
+    for seen in outcomes[1:]:
+        ran = seen.count("ran")
+        assert seen[:ran] == ["ran"] * ran and seen[ran:] in ([], ["refused"]), seen
+    return x, y, bool(reached)
+
+
 def context_free_rows(done, backend):
     """A free racing calls on one context: each call runs or is refused as freed, never between.
 
@@ -209,43 +259,18 @@ def context_free_rows(done, backend):
     a plan and read the context's facts LAUNCHES times each, or until a call is refused as freed. A
     call that read the context before the free and reached the door after it would be refused by
     the door itself (BadRequest) or read a freed context: the context's in-use count makes the free
-    wait for the calls and the binding refuse every call after it.
+    wait for the calls and the binding refuse every call after it. The values follow the outcome:
+    when no launch reached the door the output is all zeros, and when one did it is exactly
+    2x+1. Both outcomes are forced once each round of the race, so both branches run every time.
     """
-    busy = "the context is in use by a call"
-    launches = 20
+    forced = {"free first": False, "launch first": True}
+    for order, want in forced.items():
+        x, y, launched = context_free_round(backend, order)
+        assert launched == want, (order, launched)
+        assert np.array_equal(y, 2.0 * x + 1.0 if launched else np.zeros_like(y)), order
     for _ in range(ROUNDS // 10):
-        door = o.Door(backend)
-        unit = door.unit_load(FIXTURE, "axpb", digest(0xA1))
-        x, y = np.arange(float(RACE_COUNT)), np.zeros(RACE_COUNT)
-        px, py = door.plane_wrap(x), door.plane_wrap(y)
-        plan = door.plan_new(unit, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, RACE_COUNT)
-        door.bind(plan, [0, 1], [py, px], [2, 3], [2.0, 1.0])
-
-        def race(index, door=door, plan=plan):
-            """Thread 0 frees the context; the others call it: answer what each saw, in order."""
-            seen = []
-            while index == 0 and not seen:
-                try:
-                    door.ctx_free()
-                    seen.append("freed")
-                except ValueError as refusal:
-                    assert str(refusal).startswith(busy), str(refusal)
-            while index != 0 and len(seen) < launches and "refused" not in seen:
-                try:
-                    door.launch(plan)
-                    door.ctx_info()
-                    seen.append("ran")
-                except ValueError as refusal:
-                    assert str(refusal) == "the context is freed", str(refusal)
-                    seen.append("refused")
-            return seen
-
-        outcomes = threaded("counts", "ctx_free_race", race)
-        assert outcomes[0] == ["freed"], outcomes[0]
-        for seen in outcomes[1:]:
-            ran = seen.count("ran")
-            assert seen[:ran] == ["ran"] * ran and seen[ran:] in ([], ["refused"]), seen
-        assert np.array_equal(y, 2.0 * x + 1.0)
+        x, y, launched = context_free_round(backend)
+        assert np.array_equal(y, 2.0 * x + 1.0 if launched else np.zeros_like(y)), launched
     done.append("a free racing calls on one context waits for them; the calls after it are refused")
 
 

@@ -45,6 +45,7 @@ fn the_merge_states_one_build_per_unit_and_step_in_the_plans_order_with_the_ask_
         for (at, call) in merged.builds.iter().enumerate() {
             let step = order[at % order.len()];
             assert_eq!(call.aerie, format!("lib_{step}"));
+            assert_eq!(call.backend, format!("lib-{step}"), "the word a user reads");
             assert_eq!(member(&call.ask, "key").str(), Some(step));
             assert_eq!(member(&call.ask, "opt_level").str(), Some("O3"));
             assert_eq!(member(&call.ask, "block").int(), Some(128));

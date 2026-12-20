@@ -1244,7 +1244,11 @@ with tempfile.TemporaryDirectory() as root:
     )
     assert str(e) == "roster: target 'host' is served by both 'cpu' and 'twin'; keep one", str(e)
     made = c.backend_roster(json.dumps([good, wings]))
-    assert json.loads(c.backend_serving(made, "HOST")) == {"id": "host", "aerie": "cpu"}
+    assert json.loads(c.backend_serving(made, "HOST")) == {
+        "id": "host",
+        "aerie": "cpu",
+        "backend": "cpu",
+    }
     done.append("backend_serving: the AERIE that serves a target in any spelling")
     e = raises(
         ValueError,
@@ -1272,6 +1276,18 @@ test_build_script.run(done)
 backends = {"cpu": c.backend_open(lib_path), "second": c.backend_open(lib_path)}
 if cuda_folder is not None:
     backends["cuda"] = c.backend_open(cuda_folder)
+# a backend states its machine name (the stem of its files) and the word a user reads, which an
+# opened door states too
+underscored = c.backend_open(os.path.join(dist, "aerie_embedded_c"))
+assert (c.backend_name(underscored), c.backend_shown(underscored)) == ("embedded_c", "embedded-c")
+assert (c.backend_shown(backends["cpu"]), c.backend_shown(backends["second"])) == ("cpu", "cpu")
+host_door = o.Door(backends["cpu"])
+assert (host_door.backend, host_door.machine_name) == ("cpu", "cpu")
+host_door.ctx_free()
+del host_door
+gc.collect()
+c.backend_close(underscored)
+done.append("backend_shown, Door.backend: the word a user reads, with Door.machine_name beside it")
 test_door.run(done, raises, not_run, backends)
 
 test_door_serving.run(done, raises, not_run, backends)
@@ -1289,7 +1305,7 @@ except ImportError:
 else:
     import test_launch_recipe
 
-    test_launch_recipe.run(done, raises, backends)
+    test_launch_recipe.run(done, raises, not_run, backends)
 # a library is not unloaded under a context: the doors the rows dropped are collected first
 gc.collect()
 for opened in backends.values():

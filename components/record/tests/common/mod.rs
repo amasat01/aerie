@@ -52,6 +52,8 @@ pub fn built() -> Built {
         figures: parse(r#"{"seconds":0.5}"#).unwrap(),
         measured: parse(r#"{"registers":32}"#).unwrap(),
         stated: parse(r#"{"cores":14}"#).unwrap(),
+        seconds: parse("0.5").unwrap(),
+        complaint: J::Str("k.c:1:5: warning: unused".into()),
     }
 }
 

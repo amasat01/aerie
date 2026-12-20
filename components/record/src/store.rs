@@ -136,7 +136,7 @@ pub struct BuildRecord {
     pub key: String,
     /// The file name of the set library in the folder.
     pub library: String,
-    /// The backend whose runtime loads the build.
+    /// The backend whose runtime loads the build, as a user reads its name.
     pub loads: String,
     /// Every unit of the build, in the answer's order.
     pub units: Vec<UnitRecord>,
@@ -1022,6 +1022,12 @@ fn built_unit(units: &mut [UnitRecord], call: &J, build: &J) -> Result<String, R
         figures: member("figures"),
         measured: member("launch"),
         stated: machine.get("stated").cloned().unwrap_or(J::Null),
+        seconds: member("seconds"),
+        complaint: build
+            .get("report")
+            .and_then(|r| r.get("complaint"))
+            .cloned()
+            .unwrap_or(J::Null),
     });
     Ok(name.to_string())
 }

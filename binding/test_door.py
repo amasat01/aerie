@@ -2879,10 +2879,11 @@ def run(done, raises, not_run, backends):
         assert str(e) == "expected a stream handle", str(e)
     done.append("stream_new: a host context refuses it by name; a stream is a handle, not a number")
 
-    # ---- the door's attributes: the backend's name and the context's stream ----
-    assert door.backend == "cpu", door.backend  # the name the cpu folder's manifest states
+    # ---- the door's attributes: the backend as a user reads it and the context's stream ----
+    assert door.backend == "cpu", door.backend  # the word a user reads; cpu has no underscore
+    assert door.machine_name == "cpu", door.machine_name  # the name the manifest states
     assert door.stream == door.ctx_info()["stream"] == -1, door.stream
-    done.append("Door.backend is the manifest's name, Door.stream is the context's stream")
+    done.append("Door.backend is the word a user reads, Door.stream is the context's stream")
 
     # ---- events: a host context stamps a steady clock; an event never recorded is refused by name
     # ----

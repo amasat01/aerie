@@ -14,7 +14,8 @@ fn roster(aeries: &[(&str, &[String])]) -> String {
         .iter()
         .map(|(name, rows)| {
             format!(
-                r#"{{"name":"{name}","version":"0","targets":[{}]}}"#,
+                r#"{{"name":"{name}","shown":"{}","version":"0","targets":[{}]}}"#,
+                name.replace('_', "-"),
                 rows.join(",")
             )
         })
@@ -59,10 +60,11 @@ fn the_leader_is_the_first_step_and_the_others_follow_it_in_the_order_asked() {
     assert_eq!(
         text,
         concat!(
-            r#"{"steps":[{"target":"dev","aerie":"lead","companions":["host","dev2"],"follows":null},"#,
-            r#"{"target":"host","aerie":"base","companions":["dev","dev2"],"follows":"dev"},"#,
-            r#"{"target":"dev2","aerie":"base","companions":["dev","host"],"follows":"dev"}],"#,
-            r#""linker":"base","loads":"base","alone":[{"target":"src","aerie":"text"}],"stored":true}"#
+            r#"{"steps":[{"target":"dev","aerie":"lead","backend":"lead","companions":["host","dev2"],"follows":null},"#,
+            r#"{"target":"host","aerie":"base","backend":"base","companions":["dev","dev2"],"follows":"dev"},"#,
+            r#"{"target":"dev2","aerie":"base","backend":"base","companions":["dev","host"],"follows":"dev"}],"#,
+            r#""linker":"base","linker_backend":"base","loads":"base","loads_backend":"base","#,
+            r#""alone":[{"target":"src","aerie":"text","backend":"text"}],"stored":true}"#
         )
     );
 }
@@ -127,7 +129,7 @@ fn a_build_of_source_rows_alone_has_them_as_steps_linked_by_their_library_and_lo
     let text = plan(&usual(), r#"["src"]"#).unwrap();
     assert_eq!(
         text,
-        r#"{"steps":[{"target":"src","aerie":"text","companions":[],"follows":null}],"linker":"text","loads":null,"alone":[],"stored":false}"#
+        r#"{"steps":[{"target":"src","aerie":"text","backend":"text","companions":[],"follows":null}],"linker":"text","linker_backend":"text","loads":null,"loads_backend":null,"alone":[],"stored":false}"#
     );
 }
 
@@ -135,7 +137,9 @@ fn a_build_of_source_rows_alone_has_them_as_steps_linked_by_their_library_and_lo
 fn source_rows_asked_with_linked_rows_stay_alone_and_the_build_is_stored() {
     let text = plan(&usual(), r#"["src","host"]"#).unwrap();
     assert!(
-        text.contains(r#""alone":[{"target":"src","aerie":"text"}],"stored":true"#),
+        text.contains(
+            r#""alone":[{"target":"src","aerie":"text","backend":"text"}],"stored":true"#
+        ),
         "{text}"
     );
 }
@@ -170,4 +174,26 @@ fn rows_and_asks_outside_the_rules_are_refused_by_name() {
         refusal(&usual(), r#"{"t":1}"#),
         "the targets are not a JSON list of target ids"
     );
+}
+
+#[test]
+fn a_plan_states_each_backend_as_its_machine_name_and_as_the_word_a_user_reads() {
+    let usual = roster(&[
+        ("lead_c", &[row("dev", "leads", "device")]),
+        ("base_c", &[row("host", "follows", "host")]),
+    ]);
+    let text = plan(&usual, r#"["host","dev"]"#).unwrap();
+    let read = Plan::from_json(&text).unwrap();
+    assert_eq!(read.linker, "base_c");
+    assert_eq!(read.linker_backend, "base-c");
+    assert_eq!(read.loads_backend.as_deref(), Some("base-c"));
+    assert_eq!(read.steps[0].aerie, "lead_c");
+    assert_eq!(read.steps[0].backend, "lead-c");
+}
+
+#[test]
+fn a_row_of_an_aerie_that_states_no_shown_name_is_refused_by_name() {
+    let bare = r#"{"aeries":[{"name":"lead","version":"0","targets":[{"request":"dev","cut":"leads","entry":"device","about":"a"}]}],"refused":{},"searched":[]}"#;
+    let why = plan(bare, r#"["dev"]"#).expect_err("refused");
+    assert!(why.message.contains("shown"), "{}", why.message);
 }

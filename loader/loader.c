@@ -28,6 +28,7 @@ struct ob_backend {
     const ob_table* table;
     _Atomic uint64_t word;
     char name[64];
+    char shown[64]; /* the word a user reads for name */
     char identity[65];
 };
 
@@ -376,6 +377,7 @@ static int32_t answer_failure(ob_backend* lib, const failure* f, ob_answer** out
    with this file, in a table member's form and protocol; omf_name answers the name a backend
    folder's manifest states. */
 int32_t omf_name(const char* folder, ob_reply* reply);
+int32_t omf_shown(const char* name, ob_reply* reply);
 int32_t omf_target_id(const char* name, ob_reply* reply);
 int32_t omf_roster(const char* folders, ob_reply* reply);
 int32_t omf_serving(const char* roster, const char* target, ob_reply* reply);
@@ -404,8 +406,14 @@ int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out)
         return answer_reply(NULL, omf_release, "open", status, &reply, 1, out);
     char path[4096];
     snprintf(path, sizeof path, "%s/libaerie_%s.%s", folder, reply.text, LIBRARY_SUFFIX);
-    char name[64];
+    char name[64], shown[64];
     snprintf(name, sizeof name, "%s", reply.text);
+    omf_release(&reply);
+    reply  = fresh_reply();
+    status = omf_shown(name, &reply);
+    if (status != RX_OK)
+        return answer_reply(NULL, omf_release, "open", status, &reply, 1, out);
+    snprintf(shown, sizeof shown, "%s", reply.text);
     omf_release(&reply);
     FILE* present = fopen(path, "rb");
     if (!present)
@@ -446,6 +454,7 @@ int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out)
     made->table  = table;
     atomic_init(&made->word, 0);
     snprintf(made->name, sizeof made->name, "%s", name);
+    snprintf(made->shown, sizeof made->shown, "%s", shown);
     snprintf(made->identity, sizeof made->identity, "%s", table->identity ? table->identity : "");
     *lib = made;
     *out = &EMPTY;
@@ -475,6 +484,11 @@ int32_t ob_close(ob_backend* lib, ob_answer** out)
 const char* ob_name(const ob_backend* lib)
 {
     return lib ? lib->name : NULL;
+}
+
+const char* ob_shown(const ob_backend* lib)
+{
+    return lib ? lib->shown : NULL;
 }
 
 const char* ob_identity(const ob_backend* lib)

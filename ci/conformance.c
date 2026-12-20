@@ -1,10 +1,10 @@
 /* The door checks every backend library must pass on any machine, driven through the loader the way
    hawk reaches a backend. Usage: conformance <backend folder> <runtime: 1 when the library carries
-   the runtime door> <device: 1 when its target is a device> <folder of the door-number-1 fixture> <folder of the
-   replies fixture> <folder for built units> Prints one line per check: `PASS <check>`, `FAIL
-   <check>: <why>` or `NOT RUN <check>: <why>`; ci/conformance.sh counts them. A check that needs
-   the backend's own machine (a device, a toolchain) is NOT RUN where the machine lacks it, never a
-   pass. */
+   the runtime door> <device: 1 when its target is a device> <folder of the door-number-1 fixture>
+   <folder of the replies fixture> <folder for built units> Prints one line per check: `PASS
+   <check>`, `FAIL <check>: <why>` or `NOT RUN <check>: <why>`; ci/conformance.sh counts them. A
+   check that needs the backend's own machine (a device, a toolchain) is NOT RUN where the machine
+   lacks it, never a pass. */
 #define _POSIX_C_SOURCE 200809L
 #include "aerie.h"
 #include "eagle/door/eg_door.h"
@@ -182,8 +182,8 @@ struct null_entry {
     int has_lib;
 };
 
-/* The walk declaration of a unit with no declared slot: it states the kernel's index width once, and
-   these kernels state none, so it is 32 bits. */
+/* The walk declaration of a unit with no declared slot: it states the kernel's index width once,
+   and these kernels state none, so it is 32 bits. */
 static const char NO_SLOTS[] = "(IndexWidth(bits=32),)";
 
 static int32_t call_render(ob_backend* lib, int missing, ob_answer** out)
@@ -429,13 +429,15 @@ static int open_close_cells(const char* folder, const char* own, ob_backend* ope
 static int pointer_cells(
     ob_backend* open, ob_backend* closed, const char* closed_name, char* why, size_t why_size)
 {
-    int ok = ob_name(NULL) == NULL && ob_identity(NULL) == NULL
+    int ok = ob_name(NULL) == NULL && ob_identity(NULL) == NULL && ob_shown(NULL) == NULL
         && strcmp(ob_name(closed), closed_name) == 0 && ob_identity(closed) != NULL
+        && ob_shown(closed) != NULL && ob_shown(open) != NULL
         && ob_runtime_symbol(NULL, "eg_library_info") == NULL
         && ob_runtime_symbol(closed, "eg_library_info") == NULL
         && ob_runtime_symbol(open, NULL) == NULL && ob_runtime_symbol(open, "aerie_v1") == NULL;
     if (!ok)
-        snprintf(why, why_size, "ob_name, ob_identity or ob_runtime_symbol: a cell differs");
+        snprintf(
+            why, why_size, "ob_name, ob_identity, ob_shown or ob_runtime_symbol: a cell differs");
     return ok;
 }
 
@@ -894,7 +896,8 @@ static char* json_string(char* out, const char* end, const char* text, size_t le
 
 /* A machine that has the library's tools builds a unit through them: the unit is rendered by the
    library (the same one the threads render), its text is built, an artifact is answered, and a
-   second call for the same unit and machine is a hit that runs no tool. A machine without the
+   second call for the same unit and machine is a hit that runs no tool. The first answer states the
+   seconds of the build and a report that holds the compiler's complaint. A machine without the
    tools, and a library that serves a device target (whose unit needs a device), are NOT RUN rows
    with the reason. */
 static void check_build(ob_backend* lib, const char* own, const char* units)
@@ -923,8 +926,8 @@ static void check_build(ob_backend* lib, const char* own, const char* units)
     const rx_node sinks[] = { 3 };
     snprintf(contract, sizeof contract, RENDER_CONTRACT, "conformance_unit");
     static char rendered[1 << 16], unit[1 << 21];
-    if (ASK(&r, ob_render, lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", NO_SLOTS, NULL, "[]", sinks, 1,
-            contract, strlen(contract))
+    if (ASK(&r, ob_render, lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", NO_SLOTS, NULL, "[]",
+            sinks, 1, contract, strlen(contract))
         != RX_OK) {
         fail(check, r.text);
         return;
@@ -948,6 +951,11 @@ static void check_build(ob_backend* lib, const char* own, const char* units)
     }
     if (!strstr(r.text, "\"artifact\":\"") || !strstr(r.text, "\"hit\":false")) {
         fail(check, "the first build answered no artifact, or a hit");
+        return;
+    }
+    if (!strstr(r.text, "\"seconds\":") || strstr(r.text, "\"seconds\":null")
+        || !strstr(r.text, "\"report\":{") || !strstr(r.text, "\"complaint\":")) {
+        fail(check, "the first build kept no seconds, or no report with the compiler's complaint");
         return;
     }
     if (ASK(&r, ob_build, lib, unit, (size_t)(at - unit), units) != RX_OK
@@ -1041,16 +1049,19 @@ static void check_publish(ob_backend* lib, const char* units)
     verdict(&read_back, back, "the published record is read back as the publish answered it");
     char by_key[160];
     snprintf(by_key, sizeof by_key, "{\"key\": \"%.64s\"}", strstr(inputs, "\"key\":\"") + 7);
-    int keyed
-        = ASK(&read_back, ob_published, root, by_key) == RX_OK && strcmp(read_back.text, r.text) == 0;
-    verdict(&read_back, keyed, "a build is read back by its key from the root it was published under");
+    int keyed = ASK(&read_back, ob_published, root, by_key) == RX_OK
+        && strcmp(read_back.text, r.text) == 0;
+    verdict(
+        &read_back, keyed, "a build is read back by its key from the root it was published under");
     int absent = ASK(&read_back, ob_published, root, "{\"key\": \"nobody\"}") == RX_OK
         && strcmp(read_back.text, "{\"place\":null}") == 0;
     verdict(&read_back, absent, "a key nobody published answers a null place, not a refusal");
     ASK(&again, ob_published, root, "{\"key\": \"a\", \"unit\": \"b\"}");
-    check_refused(&again, "published|published ask|at most one", "an ask naming a key and a unit is refused by name");
+    check_refused(&again, "published|published ask|at most one",
+        "an ask naming a key and a unit is refused by name");
     ASK(&again, ob_published, root, "{\"Unit\": \"b\"}");
-    check_refused(&again, "published|published ask|'Unit'", "an ask with an unknown member is refused naming it");
+    check_refused(&again, "published|published ask|'Unit'",
+        "an ask with an unknown member is refused naming it");
     ASK(&again, ob_publish, lib, "{}", 2, root);
     check_refused(
         &again, "publish|publish inputs|where", "a malformed publish text is refused by name");
@@ -1067,18 +1078,25 @@ static void check_publish(ob_backend* lib, const char* units)
 static void check_plan_and_key(const char* own, const char* name)
 {
     static reading r, other;
-    char roster[256], targets[96], want_target[96], want_aerie[96];
+    char roster[256], targets[96], want_target[96], want_aerie[96], want_shown[96], shown[64];
+    /* the word a user reads is the machine name with each underscore written as a dash */
+    snprintf(shown, sizeof shown, "%s", name);
+    for (char* at = shown; *at; at++)
+        if (*at == '_')
+            *at = '-';
     snprintf(roster, sizeof roster,
-        "{\"aeries\":[{\"name\":\"%s\",\"targets\":[{\"request\":\"%s\",\"cut\":\"leads\","
-        "\"entry\":\"device\"}]}]}",
-        name, own);
+        "{\"aeries\":[{\"name\":\"%s\",\"shown\":\"%s\",\"targets\":[{\"request\":\"%s\","
+        "\"cut\":\"leads\",\"entry\":\"device\"}]}]}",
+        name, shown, own);
     snprintf(targets, sizeof targets, "[\"%s\"]", own);
     snprintf(want_target, sizeof want_target, "\"target\":\"%s\"", own);
     snprintf(want_aerie, sizeof want_aerie, "\"aerie\":\"%s\"", name);
+    snprintf(want_shown, sizeof want_shown, "\"backend\":\"%s\"", shown);
     int planned = ASK(&r, ob_plan, roster, targets) == RX_OK && strstr(r.text, want_target)
-        && strstr(r.text, want_aerie);
+        && strstr(r.text, want_aerie) && strstr(r.text, want_shown);
     verdict(&r, planned,
-        "the plan over a roster of the library's own target names the target and the library");
+        "the plan over a roster of the library's own target names the target and the library, "
+        "by machine name and as a user reads it");
     static const char KEY_INPUTS[] = "{\"steps\":[{\"identity\":\"i\",\"machine_key\":\"m\"}],"
                                      "\"requests\":[\"%s\"],\"dumps\":[\"d\"]}";
     char first[160], second[160];

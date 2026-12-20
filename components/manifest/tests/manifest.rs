@@ -222,6 +222,10 @@ fn a_roster_names_the_aerie_with_a_row_entered_on_the_host_and_none_without_one(
         roster.get("host").cloned().expect("the roster states host")
     };
     assert_eq!(host_of(&[&source, &host]).str(), Some("base"));
+    let underscored = folder_with(&manifest_of("base_c", &[&row("host")]));
+    let roster = parse(&roster::of_folders(&folders(&[&underscored])).unwrap()).unwrap();
+    assert_eq!(roster.get("host").and_then(J::str), Some("base_c"));
+    assert_eq!(roster.get("host_backend").and_then(J::str), Some("base-c"));
     assert!(matches!(host_of(&[&source]), J::Null));
     assert!(matches!(host_of(&[]), J::Null));
 }
@@ -233,7 +237,7 @@ fn a_target_in_any_spelling_resolves_and_an_unserved_one_lists_the_served_and_th
     let made = roster::of_folders(&folders(&[&good, &broken])).unwrap();
     assert_eq!(
         roster::serving(&made, " Host ").unwrap(),
-        r#"{"id":"host","aerie":"first"}"#
+        r#"{"id":"host","aerie":"first","backend":"first"}"#
     );
     let why = roster::serving(&made, "tpu").unwrap_err();
     let searched = format!("(searched: {}, {})", good.display(), broken.display());
@@ -259,7 +263,7 @@ fn a_target_nobody_serves_lists_the_served_targets_as_their_manifests_write_them
     .unwrap();
     assert_eq!(
         roster::serving(&made, "Embedded_C").unwrap(),
-        r#"{"id":"embedded-c","aerie":"both"}"#
+        r#"{"id":"embedded-c","aerie":"both","backend":"both"}"#
     );
     let why = roster::serving(&made, "c").unwrap_err();
     assert!(
@@ -289,7 +293,7 @@ fn a_retired_request_word_is_refused_with_the_word_that_replaced_it_and_never_re
     }
     assert_eq!(
         roster::serving(&made, "embedded-c").unwrap(),
-        r#"{"id":"embedded-c","aerie":"both"}"#
+        r#"{"id":"embedded-c","aerie":"both","backend":"both"}"#
     );
 }
 
@@ -367,6 +371,14 @@ fn the_c_face_writes_the_answer_or_the_refusal_into_a_reply_of_the_header_size_o
         text.starts_with("the target id '9x' is not a target id"),
         "{text}"
     );
+    let underscored = CString::new("embedded_c").unwrap_or_else(|e| panic!("{e}"));
+    let mut said = reply();
+    // SAFETY: as above.
+    let status = unsafe { abi::omf_shown(underscored.as_ptr(), &raw mut said) };
+    assert_eq!(
+        read(status, said),
+        (0, String::new(), "embedded-c".to_owned())
+    );
     let mut other = reply();
     other.struct_size += 8;
     // SAFETY: as above; a reply of another size is not written.
@@ -398,15 +410,15 @@ fn a_device_row_answers_its_ordinal_and_a_host_or_source_row_answers_none() {
     let made = three_kinds();
     assert_eq!(
         roster::serving(&made, "dev:1").unwrap(),
-        r#"{"id":"dev","aerie":"all","ordinal":1}"#
+        r#"{"id":"dev","aerie":"all","backend":"all","ordinal":1}"#
     );
     assert_eq!(
         roster::serving(&made, " Dev:0 ").unwrap(),
-        r#"{"id":"dev","aerie":"all","ordinal":0}"#
+        r#"{"id":"dev","aerie":"all","backend":"all","ordinal":0}"#
     );
     assert_eq!(
         roster::serving(&made, "dev").unwrap(),
-        r#"{"id":"dev","aerie":"all","ordinal":0}"#
+        r#"{"id":"dev","aerie":"all","backend":"all","ordinal":0}"#
     );
     for plain in ["host", "c"] {
         let answer = roster::serving(&made, plain).unwrap();

@@ -37,7 +37,15 @@ fn inputs(work: &Path) -> String {
                         .into(),
                     ),
                 ),
-                ("figures".into(), parse(r#"{"seconds":0.5}"#).unwrap()),
+                ("figures".into(), parse("{}").unwrap()),
+                ("seconds".into(), parse("0.5").unwrap()),
+                (
+                    "report".into(),
+                    parse(
+                        r#"{"argv":["/machine/cc","k.c"],"seconds":0.5,"complaint_lines":2,"complaint":"k.c:1:5: warning: unused variable\nnote: here"}"#,
+                    )
+                    .unwrap(),
+                ),
                 ("launch".into(), parse(r#"{"registers":32}"#).unwrap()),
             ]
             .into(),
@@ -1359,4 +1367,63 @@ fn a_damaged_place_of_the_key_published_is_replaced_in_a_work_folder_and_nothing
         before,
         "no other place and no name entry changed"
     );
+}
+
+/// The record's `targets` member of the unit `unit` in the published answer `text`.
+fn built_of(text: &str, unit: &str, target: &str) -> J {
+    let answer = parse(text).unwrap();
+    let units = answer.get("units").unwrap().arr().to_vec();
+    let found = units
+        .iter()
+        .find(|u| u.get("name").and_then(J::str) == Some(unit))
+        .unwrap();
+    found
+        .get("description")
+        .unwrap()
+        .get("targets")
+        .unwrap()
+        .get(target)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn a_published_record_keeps_each_build_calls_seconds_and_the_compilers_complaint_but_not_its_command(
+) {
+    let (_root, folder, work) = work_folder("seconds");
+    let answer = publish(
+        &inputs_of(&work, &"a1".repeat(32), &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    for read in [answer.clone(), published(&folder, &Ask::Any).unwrap()] {
+        let host = built_of(&read, "alpha", "host");
+        assert_eq!(host.get("seconds").map(emit).as_deref(), Some("0.5"));
+        assert_eq!(
+            host.get("complaint").and_then(J::str),
+            Some("k.c:1:5: warning: unused variable\nnote: here")
+        );
+        assert!(
+            host.get("report").is_none() && !emit(&host).contains("/machine/cc"),
+            "no command in the record"
+        );
+    }
+}
+
+#[test]
+fn two_publishes_of_one_key_with_different_seconds_keep_the_first_place_and_answer_its_seconds() {
+    let (_root, folder, work) = work_folder("seconds_twice");
+    let key = "a1".repeat(32);
+    let first = inputs_of(&work, &key, &["alpha", "alpha_1"], "folder");
+    let slower = first.replace(r#""seconds":0.5"#, r#""seconds":9.5"#);
+    assert_ne!(first, slower);
+    assert_eq!(
+        parse(&first).unwrap().get("key"),
+        parse(&slower).unwrap().get("key")
+    );
+    let kept = publish(&first, &folder).unwrap();
+    let again = publish(&slower, &folder).unwrap();
+    assert_eq!(again, kept, "the place of the key answers its own build");
+    let host = built_of(&again, "alpha", "host");
+    assert_eq!(host.get("seconds").map(emit).as_deref(), Some("0.5"));
 }
