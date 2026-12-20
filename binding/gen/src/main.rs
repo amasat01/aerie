@@ -1,12 +1,12 @@
 //! gen [--header H] [--out F]            writes the generated C of the extension from the door header
 //! gen --check [--header H --template D --generated F --ext SO --door-header H --door-source C]   the gate
 //! gen --policy --template D   check 7 alone (see policy.rs)
-//! gen --sections --template D check 9 alone (see sections.rs)
+//! gen --callables --template D check 9 alone (see callables.rs)
 //! gen --layout --door H --layouts L --header-check C --rust R [--write-rust]   check 8 alone (see layout.rs)
 //! std only. A prototype the generator does not understand is refused, never skipped.
+mod callables;
 mod layout;
 mod policy;
-mod sections;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -1670,13 +1670,13 @@ fn door_wrapped(header: &str, source: &str) -> (bool, String) {
 }
 
 /// Check 9 over the `door.c` of `tdir`: whether it passes and what it read.
-fn sections_statement(tdir: &str) -> (bool, String) {
+fn callables_statement(tdir: &str) -> (bool, String) {
     let text = fs::read_to_string(format!("{tdir}/door.c")).unwrap_or_default();
-    let (violations, accesses, held) = sections::check(&text);
+    let (violations, accesses, held) = callables::check(&text);
     (
         violations.is_empty() && accesses > 0 && held > 0,
         format!(
-            "{accesses} accesses read ({held} inside a section); {}",
+            "{accesses} accesses read ({held} of the held call); {}",
             if violations.is_empty() {
                 "no violation".into()
             } else {
@@ -1861,9 +1861,9 @@ fn check(hsrc: &str, tdir: &str, genfile: &str, ext: &str, door: Option<(String,
             }
         ),
     );
-    let (pass, what) = sections_statement(tdir);
+    let (pass, what) = callables_statement(tdir);
     report(
-        "9 every access of a host node's callables and of a handle's owned list sits in the records section",
+        "9 a host node's callables are reached only through the weak reference and the holders' counted ones",
         pass,
         what,
     );
@@ -1899,10 +1899,10 @@ fn layout_only(paths: &layout::Paths) -> ! {
     std::process::exit(i32::from(!red.is_empty()));
 }
 
-/// Check 9 alone (`--sections`): prints each violation of the face's `door.c` under `template` and the verdict, and exits with it.
-fn sections_only(template: &str) -> ! {
+/// Check 9 alone (`--callables`): prints each violation of the face's `door.c` under `template` and the verdict, and exits with it.
+fn callables_only(template: &str) -> ! {
     let text = fs::read_to_string(format!("{template}/door.c")).unwrap_or_default();
-    let (red, accesses, held) = sections::check(&text);
+    let (red, accesses, held) = callables::check(&text);
     for reason in &red {
         println!("check 9 RED: {reason}");
     }
@@ -1910,9 +1910,9 @@ fn sections_only(template: &str) -> ! {
     println!(
         "{}",
         if green {
-            "SECTIONS GREEN"
+            "CALLABLES GREEN"
         } else {
-            "SECTIONS RED"
+            "CALLABLES RED"
         }
     );
     std::process::exit(i32::from(!green));
@@ -1936,7 +1936,7 @@ fn main() {
     };
     for (flag, alone) in [
         ("--policy", policy_only as fn(&str) -> !),
-        ("--sections", sections_only),
+        ("--callables", callables_only),
     ] {
         if a.iter().any(|x| x == flag) {
             alone(&arg("--template", ""));

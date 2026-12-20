@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 
 import numpy as np
 
@@ -98,6 +99,10 @@ def run(done, backends, lib_path):
         f" free {THREADS * ROUNDS} planes while {NODE_THREADS} run a host node {ROUNDS} times,"
         " on one context, without a deadlock"
     )
+    runner_keeps_the_callables_of_its_graph(done, backends["cpu"])
+    recording_keeps_the_callables_of_a_dropped_node(done, backends["cpu"])
+    runner_reads_its_steps_once(done, backends["cpu"])
+    abandoned_recording_is_collected(done, backends["cpu"])
     replay_in_child(lib_path)
     done.append(
         f"host_call: {REPLAY_ROUNDS} runners replay a host node while the collector frees its cycle"
@@ -106,15 +111,157 @@ def run(done, backends, lib_path):
     )
 
 
+def runner_keeps_the_callables_of_its_graph(done, backend):
+    """The door runs a host node through a runner while every Python reference to its graph and
+    callable is a cycle: the collector must leave it, and free it once the runner is gone.
+    """
+    door = o.Door(backend)
+    unit = door.unit_load(FIXTURE, "count1", digest(0xD1))
+    cell = door.plane_wrap(np.zeros(1))
+    steps = []
+    owner = Owner()
+    node = door.host_node("kept", Step(owner, steps))
+    door.record_begin()
+    door.host_call(node, [cell], [o.EG_ACCESS_READ])
+    owner.graph = door.record_end()
+    door.host_node_free(node)
+    index = np.arange(200)
+    arrays = [np.zeros(200), (2 + index % 9).astype(float), np.zeros(200, dtype=np.bool_)]
+    plan = door.plan_new(unit, o.EG_STRUCTURE_HOST_SERIAL, 0, 200)
+    door.bind(plan, [0, 1, 2], [door.plane_wrap(a) for a in arrays])
+    runner = door.runner_new([plan], 1000, steps=[(owner.graph, 0)])
+    gone = weakref.ref(owner)
+    del owner, node
+    gc.collect()
+    assert gone() is not None, "the collector freed the cycle while a runner can still run it"
+    door.run(runner)
+    assert steps, "the runner ran no host node: the callable was released under it"
+    door.runner_free(runner)
+    del runner
+    gc.collect()
+    assert gone() is None, "the cycle is not collected once no runner can run it"
+    door.ctx_free()
+    done.append(
+        "runner_new: a runner keeps the callables of its step graphs, so a collection leaves a"
+        " cycle the door can still run and frees it once the runner is gone"
+    )
+
+
+def recording_keeps_the_callables_of_a_dropped_node(done, backend):
+    """A node handle dropped inside an open recording leaves its callables to the recording, and
+    then to the graph, which runs them (a caller that records through a local handle).
+    """
+    door = o.Door(backend)
+    cell = door.plane_wrap(np.zeros(1))
+    steps = []
+
+    def record():
+        node = door.host_node("local", Step(None, steps))
+        door.host_call(node, [cell], [o.EG_ACCESS_READ])
+
+    door.record_begin()
+    record()
+    gc.collect()
+    graph = door.record_end()
+    door.graph_launch(graph)
+    assert steps == [1], "the graph did not run the callable of a node dropped while recording"
+    door.graph_free(graph)
+    door.record_begin()
+    record()
+    door.record_abort()
+    door.ctx_free()
+    done.append(
+        "host_call, record_end: a node handle dropped inside a recording leaves its callables to"
+        " the graph, which runs them"
+    )
+
+
+def abandoned_recording_is_collected(done, backend):
+    """A door abandoned in an open recording whose node callable reaches the door is freed."""
+
+    class Step:
+        """A callable that holds its door."""
+
+        def __init__(self, door):
+            """Hold the door."""
+            self.door = door
+
+        def __call__(self, views):
+            """Nothing."""
+
+    def abandon():
+        door = o.Door(backend)
+        step = Step(door)
+        cell = door.plane_wrap(np.zeros(1))
+        node = door.host_node("abandoned", step.__call__)
+        door.record_begin()
+        door.host_call(node, [cell], [o.EG_ACCESS_READ])
+        return weakref.ref(step)
+
+    alive = abandon()
+    gc.collect()
+    assert alive() is None, "a door abandoned mid-recording, with its callable, was never freed"
+    done.append(
+        "record_begin, host_call: a door abandoned with its callable in a recording is freed"
+    )
+
+
+class Reread:
+    """A sequence of steps that answers a pair the first time and something else after."""
+
+    def __init__(self, pair):
+        """Hold the pair and the reads so far."""
+        self.pair = pair
+        self.reads = 0
+
+    def __len__(self):
+        """One step."""
+        return 1
+
+    def __getitem__(self, index):
+        """The pair at the first read; no handle at any later one."""
+        self.reads += 1
+        return self.pair if self.reads == 1 else (7, 0)
+
+
+def runner_reads_its_steps_once(done, backend):
+    """runner_new reads its steps sequence once: a second read could answer another object."""
+    door = o.Door(backend)
+    unit = door.unit_load(FIXTURE, "count1", digest(0xD1))
+    cell = door.plane_wrap(np.zeros(1))
+    steps = []
+    node = door.host_node("once", Step(None, steps))
+    door.record_begin()
+    door.host_call(node, [cell], [o.EG_ACCESS_READ])
+    graph = door.record_end()
+    door.host_node_free(node)
+    index = np.arange(200)
+    arrays = [np.zeros(200), (2 + index % 9).astype(float), np.zeros(200, dtype=np.bool_)]
+    plan = door.plan_new(unit, o.EG_STRUCTURE_HOST_SERIAL, 0, 200)
+    door.bind(plan, [0, 1, 2], [door.plane_wrap(a) for a in arrays])
+    sequence = Reread((graph, 0))
+    runner = door.runner_new([plan], 1000, steps=sequence)
+    assert sequence.reads == 1, sequence.reads
+    door.run(runner)
+    assert steps, "the runner did not run the node of its step graph"
+    done.append("runner_new: the steps sequence is read once, and the runner keeps what it read")
+    door.runner_free(runner)
+    door.graph_free(graph)
+    door.ctx_free()
+
+
 class Step:
     """A host node's callable that reaches the graph of its node through its owner."""
 
-    def __init__(self, owner):
-        """Hold the owner."""
+    def __init__(self, owner, steps=None):
+        """Hold the owner, and the list a call is counted in, if any."""
         self.owner = owner
+        self.steps = steps
 
     def __call__(self, views):
-        """Do nothing: the row is about when the trampoline reads the callable."""
+        """Count the call: the row is about when the trampoline reads the callable."""
+        if self.steps is not None:
+            self.steps.append(1)
 
 
 class Owner:
@@ -322,6 +469,8 @@ def replay_in_child(lib_path):
         text=True,
         check=False,
     )
+    # the child's reports (a sanitizer's) go to this error output, which the tsan leg counts
+    sys.stderr.write(run.stderr)
     assert run.returncode == 0, (
         f"the replay against the collector ended with {run.returncode}: {run.stderr}"
     )

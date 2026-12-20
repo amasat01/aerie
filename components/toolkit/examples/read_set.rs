@@ -4,13 +4,14 @@
 //! Usage: `read_set <checkouts root> <backend id> <library name> <messages> <system roots> <stated list out> <metadata>`, and
 //! `read_set says <messages> <metadata>` (what cargo said of the build, one line each, for the script).
 //!
-//! Nothing here knows where cargo places things: `<messages>` is what the build printed with `--message-format=json` and
+//! Nothing here knows where cargo places things: `<messages>` is what the build printed with `--message-format=json -vv` and
 //! `<metadata>` what `cargo metadata --format-version 1` prints. The expansion is `toolkit::inputs::files` (the files the identity
 //! hashes) and the path of each `built` line; it is written, one resolved path per line, to `<stated list out>` for the script's
 //! other legs. The traces read, all by `toolkit::depfile`: the dependency file cargo writes beside each file it hands out (the
-//! file a `compiler-artifact` names, with `.d`: every source of it and of all it links), and of every build script run (`build-script-executed`) its `rerun-if-changed` paths (from
-//! the `output` record beside the `root-output` that names its out folder; a relative path from its package's folder) and every
-//! compiler dependency file in its out folder. Every path is RESOLVED (links followed) before it is tested, and the stated set
+//! file a `compiler-artifact` names, with `.d`: every source of it and of all it links), and of every build script run (`build-script-executed`) its `rerun-if-changed` paths (the
+//! lines cargo prints of the run, `[<package> <version>] cargo::...`, beside its messages when built with `-vv`; a relative path
+//! from its package's folder) and every compiler dependency file in its out folder. Cargo prints a run's lines only when the
+//! script runs in that build, so the leg reads a build in which every build script ran. Every path is RESOLVED (links followed) before it is tested, and the stated set
 //! holds the resolved paths of its plain files only: a read through a link lands where the link points, and a stated link whose
 //! target the list does not state is refused by name (the identity hashes such a link's target under the link's name). A path
 //! under an out folder or a folder a compile wrote into is the build's own; a path outside the root and under a system root
@@ -96,6 +97,8 @@ struct Said {
     files: Vec<(String, PathBuf)>,
     /// The packages whose build script was compiled anew (so run anew) in this build.
     scripts_compiled: Vec<String>,
+    /// The lines cargo printed of each package's build script runs in this build, by package name.
+    printed: BTreeMap<String, Vec<String>>,
     /// The folder cargo runs the compiler in: a relative path in a compiler dependency file is taken from it.
     workspace: PathBuf,
 }
@@ -109,23 +112,41 @@ fn text<'a>(json: &'a J, key: &str) -> Option<&'a str> {
 fn said(messages: &str, metadata: &str) -> Result<Said, String> {
     let metadata = codec::json::parse(metadata)?;
     let mut packages: BTreeMap<&str, (String, PathBuf)> = BTreeMap::new();
+    // the prefix cargo puts before each line it prints of a build script run, `[<name> <version>] `
+    let mut prefixes: BTreeMap<String, String> = BTreeMap::new();
     for package in metadata.get("packages").map(J::arr).unwrap_or_default() {
         let folder = text(package, "manifest_path").and_then(|path| Path::new(path).parent());
         if let (Some(id), Some(name), Some(folder)) =
             (text(package, "id"), text(package, "name"), folder)
         {
             packages.insert(id, (name.to_string(), resolved(folder)));
+            if let Some(version) = text(package, "version") {
+                prefixes.insert(format!("[{name} {version}] "), name.to_string());
+            }
         }
     }
     let mut said = Said {
         runs: vec![],
         files: vec![],
         scripts_compiled: vec![],
+        printed: BTreeMap::new(),
         workspace: PathBuf::from(
             text(&metadata, "workspace_root").ok_or("cargo metadata states no workspace_root")?,
         ),
     };
-    for line in messages.lines().filter(|line| line.starts_with('{')) {
+    for line in messages.lines() {
+        if !line.starts_with('{') {
+            let run_line = prefixes.iter().find_map(|(prefix, name)| {
+                line.strip_prefix(prefix.as_str()).map(|rest| (name, rest))
+            });
+            if let Some((name, rest)) = run_line {
+                said.printed
+                    .entry(name.clone())
+                    .or_default()
+                    .push(rest.to_string());
+            }
+            continue;
+        }
         let message = codec::json::parse(line)?;
         let Some((name, folder)) = text(&message, "package_id").and_then(|id| packages.get(id))
         else {
@@ -162,34 +183,8 @@ fn said(messages: &str, metadata: &str) -> Result<Said, String> {
     Ok(said)
 }
 
-/// The record cargo keeps of the build script run that was given `out`: the `output` file beside the `root-output` file that
-/// names `out`, looked for in the folders above `out` (two at most) and never inside an out folder.
-fn run_record(out: &Path) -> Option<PathBuf> {
-    for above in out.ancestors().skip(1).take(2) {
-        let mut folders = vec![above.to_path_buf()];
-        while let Some(folder) = folders.pop() {
-            for path in std::fs::read_dir(&folder)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-            {
-                if path.is_dir() && path.file_name().is_some_and(|name| name != "out") {
-                    folders.push(path);
-                } else if path.file_name().is_some_and(|name| name == "root-output")
-                    && std::fs::read_to_string(&path)
-                        .is_ok_and(|named| Path::new(named.trim()) == out)
-                {
-                    return Some(path.with_file_name("output"));
-                }
-            }
-        }
-    }
-    None
-}
-
-/// The paths a build read, each with where it was read from; the environment names it read; the build script runs whose record
-/// was not found.
+/// The paths a build read, each with where it was read from; the environment names it read; the build script runs of which cargo
+/// printed nothing.
 type ReadSet = (Vec<(PathBuf, String)>, BTreeSet<String>, Vec<String>);
 
 /// The read set of the build cargo described in `said`: the prerequisites of the dependency file cargo writes beside each file
@@ -238,11 +233,13 @@ fn read_set(said: &Said) -> Result<ReadSet, String> {
         }
     }
     for (name, folder, out) in &said.runs {
-        let Some(record) = run_record(out) else {
+        // a script that ran prints its `rerun-if` lines (without one cargo reruns it on any change of its package); none printed
+        // means it did not run in this build, and what it read is not known
+        let Some(printed) = said.printed.get(name) else {
             unrecorded.push(format!("{name} ({})", out.display()));
             continue;
         };
-        for line in read(&record)?.lines() {
+        for line in printed {
             let line = line
                 .strip_prefix("cargo::")
                 .or_else(|| line.strip_prefix("cargo:"))
@@ -452,7 +449,7 @@ fn leg(arguments: &[String]) -> Result<(String, bool), String> {
         }),
         (!unrecorded.is_empty()).then(|| {
             format!(
-                "build script runs cargo stated with no record of their output found: {}",
+                "build script runs of which cargo printed no line (not run in the build read): {}",
                 unrecorded.join(", ")
             )
         }),

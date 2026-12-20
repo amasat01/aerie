@@ -114,6 +114,10 @@ impl Build {
                     "-fPIC,-fvisibility=hidden,-Wall,-Wextra",
                     "-DAETHER_HAS_CUDA",
                     "-diag-suppress=20050",
+                    // nvcc names its intermediate host file after the object (beside it), not after a process id in
+                    // the temporary folder; that name becomes the object's file symbol and its static initialiser's
+                    // name, so two builds of one source give the same bytes
+                    "-objtemp",
                 ]
                 .map(ToString::to_string),
             )
@@ -199,6 +203,9 @@ impl Build {
 }
 
 fn main() {
+    // stated on every run, also the one that finds no toolkit and builds nothing: without a line of its own a
+    // script is run again on any change in its package, and nothing says what it read
+    println!("cargo::rerun-if-changed=build.rs");
     let Ok(toolkit_root) = std::env::var("DEP_AERIE_CUDA_DEVICE_ROOT") else {
         return;
     };

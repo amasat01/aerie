@@ -17,13 +17,14 @@
 # folders. components/toolkit/examples/read_set.rs runs it: every path is resolved (links followed) and held
 # against the resolved plain files of the expansion the identity hashes, so a read through a link lands where the link points
 # and a stated link to an unstated file is RED by name; a path outside the copies and under no system root (the Rust
-# toolchain, CARGO_HOME, the C++ compiler's prefix, /usr, /Library, /Applications, /System, /opt) is RED, so a read of the real
+# toolchain, CARGO_HOME, the C++ compiler's prefix, the CUDA toolkit's prefix, /usr, /Library, /Applications, /System, /opt) is RED, so a read of the real
 # checkouts is caught. It also holds the ENVIRONMENT names the build read (rustc's `# env-dep:` records, the scripts'
 # `rerun-if-env-changed`) to the ones the identity reads: the names cargo sets, CXX when the list states a runtime group, and the names an `env` line of the
 # list states (the variable's value is a word, or the names find a tool whose version is a word).
 # Then the backend crate is compiled with `-D unused-crate-dependencies`: a crate its Cargo.toml declares and its source never
 # names is RED. Not vacuous: RED when the read set lacks the backend's own src/lib.rs, when cargo stated no build script
-# run or a run's record of its output is not found, or when the expansion is empty. Not seen: a read that leaves no trace (leg 1b).
+# run or printed no line of a run (every script is run again for this leg: cargo prints a run's lines, with -vv, only when the
+# script runs), or when the expansion is empty. Not seen: a read that leaves no trace (leg 1b).
 #
 # Leg 2, EDIT OUTSIDE, NOTHING MOVES; EDIT INSIDE, IT MOVES. Measured: the SHA-256 of the built library file and the identity the
 # build wrote (out/identity.txt of the backend crate), before and after. One file of each class outside the library's expansion
@@ -76,7 +77,15 @@ cargo metadata -q --format-version 1 >"$metadata" || exit 1
 sysroot=$(rustc --print sysroot)
 cxx_prefix=$(dirname "$(dirname "$(command -v "$CXX")")")
 cxx_real=$(cd "$cxx_prefix" && pwd -P)
-system_roots="$sysroot ${CARGO_HOME:-$HOME/.cargo} $HOME/.rustup $cxx_prefix $cxx_real /usr /Library /Applications /System /opt"
+# the CUDA toolkit, found as the cuda library's `env HAWK_NVCC HAWK_DEVICE_COMPILER PATH finds compiler` finds it (its version is
+# a word of the identity, as CXX's is): its headers are the machine's, like the C++ compiler's
+toolkit_prefix=; toolkit_real=
+nvcc_found=${HAWK_NVCC:-$(command -v nvcc 2>/dev/null)}
+if [ "${HAWK_DEVICE_COMPILER:-}" != nvrtc ] && [ -n "$nvcc_found" ]; then
+  toolkit_prefix=$(dirname "$(dirname "$nvcc_found")")
+  toolkit_real=$(cd "$toolkit_prefix" && pwd -P)
+fi
+system_roots="$sysroot ${CARGO_HOME:-$HOME/.cargo} $HOME/.rustup $cxx_prefix $cxx_real $toolkit_prefix $toolkit_real /usr /Library /Applications /System /opt"
 
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -c1-64; }
 # folders <id> <command>...: the command with cargo's folders for <id>: its target folder and a build folder of its own apart
@@ -88,7 +97,8 @@ says() { awk -v what="$3" -v package="$2" '$1 == what && $2 == package { sub(/^[
 # build <id>: builds the library; prints "<sha256> <identity>" of what it built, or one RED line saying what failed
 build() {
   built_name=$(backend_library "$1")
-  folders "$1" cargo build -q --release -j "$JOBS" --message-format=json -p "${built_name}_door" \
+  # -vv: cargo prints the lines of each build script that runs, `[<package> <version>] cargo::...`, beside its messages
+  folders "$1" cargo build -vv --release -j "$JOBS" --message-format=json -p "${built_name}_door" \
     >"$root/messages_$1.json" 2>"$root/build_$1.log" ||
     { echo "RED: $1 does not build: $(tail -3 "$root/build_$1.log" | tr '\n' ' ')"; return 1; }
   "$read_set" says "$root/messages_$1.json" "$metadata" >"$root/says_$1.txt" || { echo "$(cat "$root/says_$1.txt")"; return 1; }
@@ -102,8 +112,19 @@ build() {
 # append <file> <text>: one line at the end of a file of the copy
 append() { printf '%s\n' "$2" >>"$1"; }
 
+# rerun_scripts <id>: every package of the last build of <id> with a build script is cleaned by cargo (cargo clean -p), so the
+# next build compiles and runs each script again
+rerun_scripts() {
+  for package in $(awk '$1 == "out" { print $2 }' "$root/says_$1.txt" | LC_ALL=C sort -u); do
+    folders "$1" cargo clean -q --release -p "$package" || return 1
+  done
+}
+
 leg_read_set() { # <id>
   name=$(backend_library "$1")
+  # cargo prints a script's lines only when it runs: the leg reads a build in which every build script ran
+  rerun_scripts "$1" || return 1
+  rebuilt=$(build "$1") || { echo "$rebuilt (with every build script run again)"; return 1; }
   "$read_set" "$root" "$1" "$name" "$root/messages_$1.json" "$system_roots" "$root/stated_$1.txt" "$metadata" || return 1
   folders "$1" cargo rustc -q --release -j "$JOBS" -p "$name" --lib -- -D unused-crate-dependencies \
     >"$root/edges_$1.log" 2>&1 || { grep -E "^error" "$root/edges_$1.log" | head -4; echo "RED: $1 declares a crate it never names"; return 1; }
@@ -152,10 +173,8 @@ leg_untraced() { # <id> <first build>
   edited=$(grep -c . "$root/outside_$1.txt")
   [ "$edited" -gt 0 ] || { echo "RED: no file outside the inputs of $1 was found"; return 1; }
   while IFS= read -r file; do printf '\n' >>"$file"; done <"$root/outside_$1.txt"
-  # every package with a build script is cleaned by cargo, so each script is compiled and run again
-  packages=$(awk '$1 == "out" { print $2 }' "$root/says_$1.txt" | LC_ALL=C sort -u)
-  scripts=$(echo "$packages" | grep -c .)
-  for package in $packages; do folders "$1" cargo clean -q --release -p "$package" || return 1; done
+  scripts=$(awk '$1 == "out" { print $2 }' "$root/says_$1.txt" | LC_ALL=C sort -u | grep -c .)
+  rerun_scripts "$1" || return 1
   after=$(build "$1"); built=$?
   rerun=$(grep -c '^compiled ' "$root/says_$1.txt")
   outputs=$(out_digest "$1")
