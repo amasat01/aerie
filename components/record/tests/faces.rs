@@ -70,8 +70,10 @@ fn the_build_key_answers_its_record() {
 fn a_folder_without_a_build_is_refused_with_the_io_code() {
     let folder = common::fresh("faces");
     let path = c(folder.to_str().unwrap());
+    let any = c("{}");
     // SAFETY: the text is NUL-terminated and the reply is the caller's.
-    let (status, code, text) = answer(|r| unsafe { abi::orc_published(path.as_ptr(), r) });
+    let (status, code, text) =
+        answer(|r| unsafe { abi::orc_published(path.as_ptr(), any.as_ptr(), r) });
     assert_eq!((status, code.as_str()), (1, "io"));
     assert_eq!(
         text,
@@ -109,9 +111,10 @@ fn a_missing_or_malformed_text_is_a_bad_argument_with_no_code() {
         (2, "", "inputs is missing")
     );
     let bytes: [u8; 3] = [0xff, b'a', 0];
+    let any = c("{}");
     // SAFETY: the bytes are NUL-terminated; the reply is the caller's.
     let (status, code, text) =
-        answer(|r| unsafe { abi::orc_published(bytes.as_ptr().cast::<c_char>(), r) });
+        answer(|r| unsafe { abi::orc_published(bytes.as_ptr().cast::<c_char>(), any.as_ptr(), r) });
     assert_eq!(
         (status, code.as_str(), text.as_str()),
         (2, "", "folder is not UTF-8")
@@ -183,11 +186,12 @@ fn a_published_record_cut_at_every_byte_is_refused_by_name_never_a_panic() {
     }
     .to_json();
     let path = c(folder.to_str().unwrap());
+    let any = c("{}");
     let cuts: Vec<_> = (0..record.len())
         .map(|at| {
             std::fs::write(folder.join("published.json"), &record[..at]).unwrap();
             // SAFETY: the text is NUL-terminated and the reply is the caller's.
-            answer(|r| unsafe { abi::orc_published(path.as_ptr(), r) })
+            answer(|r| unsafe { abi::orc_published(path.as_ptr(), any.as_ptr(), r) })
         })
         .collect();
     let sentence = format!(
@@ -204,8 +208,12 @@ fn a_published_record_cut_at_every_byte_is_refused_by_name_never_a_panic() {
     std::fs::write(folder.join("published.json"), &record).unwrap();
     // SAFETY: as above.
     assert_eq!(
-        answer(|r| unsafe { abi::orc_published(path.as_ptr(), r) }).2,
-        record
+        answer(|r| unsafe { abi::orc_published(path.as_ptr(), any.as_ptr(), r) }).2,
+        format!(
+            r#"{},"place":"{}"}}"#,
+            &record[..record.len() - 1],
+            folder.display()
+        )
     );
 }
 
@@ -257,8 +265,10 @@ fn a_published_file_that_changed_answers_the_digest_sentence_of_the_store() {
     };
     std::fs::write(folder.join("published.json"), record.to_json()).unwrap();
     let path = c(folder.to_str().unwrap());
+    let any = c("{}");
     // SAFETY: the text is NUL-terminated and the reply is the caller's.
-    let (status, code, text) = answer(|r| unsafe { abi::orc_published(path.as_ptr(), r) });
+    let (status, code, text) =
+        answer(|r| unsafe { abi::orc_published(path.as_ptr(), any.as_ptr(), r) });
     assert_eq!((status, code.as_str()), (1, "io"));
     assert_eq!(
         text,

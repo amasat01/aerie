@@ -51,6 +51,8 @@ pub struct CBackend;
 impl Backend for CBackend {
     type Probe = Probe;
     type Stated = Stated;
+    /// The machine name: the stem of the library's file and its entry point, as its manifest states it. A user reads
+    /// `embedded-c` (`aerie_manifest::target::shown`), which the refusals of this library print.
     fn name(&self) -> &'static CStr {
         c"embedded_c"
     }
@@ -139,7 +141,7 @@ impl Backend for CBackend {
         Writer::of(writer_c::door::aw_wing_c())
     }
     fn raise(&self, _request: &str) -> Result<String, toolkit::Refusal> {
-        Err(not_raising(self.name(), "cpu"))
+        Err(not_raising(c"embedded-c", "cpu"))
     }
 }
 
@@ -162,13 +164,19 @@ mod tests {
         assert!(include_str!("../aerie.json").contains("\"format\": \"c\""));
     }
 
+    /// The one spelling a user reads and types is the id the library serves.
+    #[test]
+    fn the_target_is_embedded_c_with_a_dash() {
+        assert_eq!(CBackend.target_id(), "embedded-c");
+    }
+
     /// Oracle: the refusal names this library and the library that raises, before the request is read.
     #[test]
     fn a_raise_is_refused_naming_the_library_that_raises() {
         let why = CBackend.raise("not even JSON").unwrap_err();
         assert!(
             why.message.starts_with(
-                "the library embedded_c does not raise C++ kernels: the cpu library raises them"
+                "the library embedded-c does not raise C++ kernels: the cpu library raises them"
             ),
             "{why}"
         );

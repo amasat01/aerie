@@ -385,7 +385,7 @@ void omf_release(ob_reply* reply);
    manifest's static library, in the same form and protocol. */
 int32_t orc_plan(const char* roster, const char* targets, ob_reply* reply);
 int32_t orc_build_key(const char* inputs, ob_reply* reply);
-int32_t orc_published(const char* folder, ob_reply* reply);
+int32_t orc_published(const char* folder, const char* ask, ob_reply* reply);
 int32_t orc_store(const char* op, const char* root, ob_reply* reply);
 void orc_release(ob_reply* reply);
 
@@ -774,7 +774,7 @@ int32_t ob_serving(const char* roster, const char* target, ob_answer** out)
 }
 
 int32_t ob_publish(
-    ob_backend* lib, const char* inputs, size_t inputs_len, const char* folder, ob_answer** out)
+    ob_backend* lib, const char* inputs, size_t inputs_len, const char* root, ob_answer** out)
 {
     if (!out)
         return RX_BADARG;
@@ -782,9 +782,9 @@ int32_t ob_publish(
     if (entered != RX_OK)
         return entered;
     MISSING_SIZED(lib, out, "publish", inputs, inputs_len);
-    MISSING(lib, out, "publish", folder);
+    MISSING(lib, out, "publish", root);
     ob_reply reply = fresh_reply();
-    int32_t status = lib->table->publish(inputs, inputs_len, folder, &reply);
+    int32_t status = lib->table->publish(inputs, inputs_len, root, &reply);
     return answer_reply(lib, lib->table->release, "publish", status, &reply, 1, out);
 }
 
@@ -809,13 +809,14 @@ int32_t ob_build_key(const char* inputs, ob_answer** out)
     return answer_reply(NULL, orc_release, "build_key", status, &reply, 1, out);
 }
 
-int32_t ob_published(const char* folder, ob_answer** out)
+int32_t ob_published(const char* folder, const char* ask, ob_answer** out)
 {
     if (!out)
         return RX_BADARG;
     MISSING(NULL, out, "published", folder);
+    MISSING(NULL, out, "published", ask);
     ob_reply reply = fresh_reply();
-    int32_t status = orc_published(folder, &reply);
+    int32_t status = orc_published(folder, ask, &reply);
     return answer_reply(NULL, orc_release, "published", status, &reply, 1, out);
 }
 

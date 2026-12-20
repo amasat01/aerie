@@ -1,5 +1,5 @@
 //! Reading and checking the manifest `aerie.json` of one AERIE folder.
-use crate::target::{canonical, not_an_id};
+use crate::target::{canonical, not_an_id, shown};
 use aerie_record::json::name;
 use codec::json::{parse, J};
 use std::path::Path;
@@ -26,8 +26,8 @@ fn lacking<'a>(object: &J, wanted: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-/// The checked row for `row` of the manifest at `path`: every member present, the request in its canonical spelling, and
-/// `written`, the request as the manifest writes it (the word a user reads).
+/// The checked row for `row` of the manifest at `path`: every member present and the request in its canonical spelling, the
+/// word a user reads and types.
 fn checked_row(path: &str, row: &J) -> Result<J, String> {
     let J::Obj(members) = row else {
         return Err(format!("{path}: a target row is not an object"));
@@ -62,13 +62,13 @@ fn checked_row(path: &str, row: &J) -> Result<J, String> {
             ));
         }
     }
-    let (request, written) = match row.get("request") {
-        Some(J::Str(text)) => canonical(text).map(|id| (id, text.clone())),
+    let request = match row.get("request") {
+        Some(J::Str(text)) => canonical(text),
         other => Err(not_an_id(&other.map_or_else(|| "None".to_string(), name))),
     }
     .map_err(|why| format!("{path}: the target request: {why}"))?;
     retired_refusal(path, row)?;
-    let mut pairs: Vec<_> = members
+    let pairs: Vec<_> = members
         .iter()
         .map(|(k, v)| {
             (
@@ -81,7 +81,6 @@ fn checked_row(path: &str, row: &J) -> Result<J, String> {
             )
         })
         .collect();
-    pairs.push(("written".into(), J::Str(written)));
     Ok(J::Obj(pairs.into()))
 }
 
@@ -134,8 +133,8 @@ fn shape_refusal(path: &str, manifest: &J) -> Option<String> {
     })
 }
 
-/// The manifest of `folder`, checked, as the object `{"folder", "name", "version", "targets"}` whose target requests are in their
-/// canonical spelling. The door number and the runtime door are the library's to state, so a manifest that states either is refused
+/// The manifest of `folder`, checked, as the object `{"folder", "name", "version", "targets", "shown"}` whose target requests are in
+/// their canonical spelling and whose `shown` is the name as a user reads it ([`shown`]). The door number and the runtime door are the library's to state, so a manifest that states either is refused
 /// as one that states an unknown member.
 ///
 /// # Errors
@@ -182,5 +181,8 @@ pub fn read(folder: &Path) -> Result<J, String> {
         };
         checked.push((member.into(), value));
     }
+    // the machine name stems the library's file, its entry point and its folder; `shown` is the form a user reads
+    let name = manifest.get("name").and_then(J::str).unwrap_or_default();
+    checked.push(("shown".into(), J::Str(shown(name).into())));
     Ok(J::Obj(checked.into()))
 }

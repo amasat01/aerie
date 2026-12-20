@@ -524,7 +524,8 @@ unsafe extern "C" fn link<B: Backend>(
     }
 }
 
-/// Publishes a build: the record crate's publish writes the build into `folder` and answers its record.
+/// Publishes a build: the record crate's publish writes the build into its place under the root `folder` names and answers its
+/// record with the place.
 ///
 /// # Safety
 /// `inputs` holds `inputs_len` bytes, `folder` is NULL or NUL-terminated; `reply` as [`guarded`] takes it.
@@ -767,13 +768,18 @@ mod tests {
         let work = dir.join("work").display().to_string();
         let inputs = CString::new(PUBLISH_INPUTS.replace("{work}", &work)).unwrap();
         let folder = dir.join("builds").join("c3".repeat(32));
-        let at = CString::new(folder.display().to_string()).unwrap();
+        let at = CString::new(dir.display().to_string()).unwrap();
         let (status, code, text) =
             published_through_the_table(inputs.as_ptr(), inputs.as_bytes().len(), &at);
         assert_eq!((status, code.as_str()), (RX_OK, ""));
+        let record = std::fs::read_to_string(folder.join("published.json")).unwrap();
         assert_eq!(
             text,
-            std::fs::read_to_string(folder.join("published.json")).unwrap()
+            format!(
+                r#"{},"place":"{}"}}"#,
+                &record[..record.len() - 1],
+                folder.display()
+            )
         );
         assert!(text.starts_with(&format!(r#"{{"key":"{}""#, "c3".repeat(32))));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -786,7 +792,7 @@ mod tests {
         assert_eq!((status, code.as_str()), (RX_REFUSED, "bad_request"));
         assert_eq!(
             text,
-            "the publish inputs' name is absent or of another kind"
+            "the publish inputs' where is absent or of another kind"
         );
     }
 
@@ -796,7 +802,7 @@ mod tests {
         let work = dir.join("work").display().to_string();
         let inputs = CString::new(PUBLISH_INPUTS.replace("{work}", &work)).unwrap();
         let folder = dir.join("builds").join("c3".repeat(32));
-        let at = CString::new(folder.display().to_string()).unwrap();
+        let at = CString::new(dir.display().to_string()).unwrap();
         let cut = inputs.as_bytes().len() - 1;
         let (status, code, _) = published_through_the_table(inputs.as_ptr(), cut, &at);
         assert_eq!((status, code.as_str()), (RX_REFUSED, "bad_request"));

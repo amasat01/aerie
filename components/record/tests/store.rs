@@ -4,7 +4,7 @@
 mod common;
 use aerie_record::json::emit;
 use aerie_record::refusal::{Kind, Refusal};
-use aerie_record::store::{publish, published, reset, BuildRecord, Layout};
+use aerie_record::store::{publish, published, reset, Ask, BuildRecord, Layout};
 use codec::json::{parse, J};
 use std::path::{Path, PathBuf};
 
@@ -71,6 +71,7 @@ fn inputs(work: &Path) -> String {
     );
     emit(&J::Obj(
         vec![
+            ("where".into(), J::Str("store".into())),
             ("key".into(), J::Str("c3".repeat(32).into())),
             ("name".into(), J::Str("bundle".into())),
             (
@@ -105,7 +106,7 @@ fn one_build(tag: &str) -> (common::Scratch, PathBuf, String) {
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     let folder = Layout::new(&root).build(&"c3".repeat(32));
-    let answer = publish(&inputs(&work), &folder).unwrap();
+    let answer = publish(&inputs(&work), &root).unwrap();
     (root, folder, answer)
 }
 
@@ -121,7 +122,7 @@ fn names(folder: &Path) -> Vec<String> {
 
 /// The refusal of reading `folder` back.
 fn refusal(folder: &Path) -> String {
-    let why = published(folder).expect_err("refused");
+    let why = published(folder, &Ask::Any).expect_err("refused");
     assert_eq!(why.kind, Kind::Io);
     why.message
 }
@@ -129,11 +130,15 @@ fn refusal(folder: &Path) -> String {
 #[test]
 fn a_published_build_reads_back_what_it_writes() {
     let (_root, folder, answer) = one_build("readback");
-    assert_eq!(published(&folder).unwrap(), answer);
-    assert_eq!(BuildRecord::from_json(&answer).unwrap().to_json(), answer);
+    assert_eq!(published(&folder, &Ask::Any).unwrap(), answer);
+    let record = BuildRecord::from_json(&answer).unwrap().to_json();
     assert_eq!(
         std::fs::read_to_string(folder.join("published.json")).unwrap(),
-        answer
+        record
+    );
+    assert_eq!(
+        parse(&answer).unwrap().get("place").and_then(J::str),
+        Some(folder.display().to_string().as_str())
     );
     assert_eq!(
         names(&folder),
@@ -203,10 +208,7 @@ fn a_second_publish_of_one_key_writes_nothing_and_answers_the_first() {
     };
     let before = watched(&folder);
     std::fs::write(root.join("work/k.c"), b"changed after the first publish").unwrap();
-    assert_eq!(
-        publish(&inputs(&root.join("work")), &folder).unwrap(),
-        answer
-    );
+    assert_eq!(publish(&inputs(&root.join("work")), &root).unwrap(), answer);
     assert_eq!(
         watched(&folder),
         before,
@@ -216,24 +218,6 @@ fn a_second_publish_of_one_key_writes_nothing_and_answers_the_first() {
         std::fs::read(folder.join("k.c")).unwrap(),
         b"int k(void) { return 0; }"
     );
-}
-
-#[test]
-fn a_publish_into_a_folder_holding_another_build_is_refused_by_both_keys_and_writes_nothing() {
-    let (root, folder, answer) = one_build("other_key");
-    let other = "d4".repeat(32);
-    let draft = inputs(&root.join("work")).replace(&"c3".repeat(32), &other);
-    let why = publish(&draft, &folder).expect_err("refused");
-    assert_eq!(why.kind, Kind::Io);
-    assert_eq!(
-        why.message,
-        format!(
-            "{}: holds the build {}, not {other}; publish into another folder",
-            folder.display(),
-            "c3".repeat(32)
-        )
-    );
-    assert_eq!(published(&folder).unwrap(), answer);
 }
 
 #[test]
@@ -257,7 +241,7 @@ fn two_writers_of_one_key_leave_one_whole_build_and_no_private_folder() {
                 .map(|t| {
                     s.spawn(|| {
                         gate.wait();
-                        publish(t, &folder).unwrap()
+                        publish(t, &root).unwrap()
                     })
                 })
                 .collect();
@@ -267,7 +251,7 @@ fn two_writers_of_one_key_leave_one_whole_build_and_no_private_folder() {
             answers[0], answers[1],
             "both writers answer the one build present"
         );
-        assert_eq!(published(&folder).unwrap(), answers[0]);
+        assert_eq!(published(&folder, &Ask::Any).unwrap(), answers[0]);
         assert_eq!(
             names(folder.parent().unwrap()),
             [folder.file_name().unwrap().to_string_lossy()]
@@ -320,11 +304,8 @@ fn a_build_record_cut_short_or_absent_is_refused_by_name() {
 fn a_publish_over_a_damaged_build_replaces_it() {
     let (root, folder, answer) = one_build("damaged");
     std::fs::write(folder.join("k.c"), b"torn").unwrap();
-    assert_eq!(
-        publish(&inputs(&root.join("work")), &folder).unwrap(),
-        answer
-    );
-    assert_eq!(published(&folder).unwrap(), answer);
+    assert_eq!(publish(&inputs(&root.join("work")), &root).unwrap(), answer);
+    assert_eq!(published(&folder, &Ask::Any).unwrap(), answer);
     assert_eq!(names(folder.parent().unwrap()).len(), 1);
 }
 
@@ -333,10 +314,10 @@ fn a_publish_into_a_folder_that_holds_other_files_is_refused() {
     let root = common::fresh("occupied");
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();
-    let folder = root.join("mine");
+    let folder = Layout::new(&root).build(&"c3".repeat(32));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("notes.txt"), b"keep").unwrap();
-    let why = publish(&inputs(&work), &folder).expect_err("refused");
+    let why = publish(&inputs(&work), &root).expect_err("refused");
     assert_eq!(why.kind, Kind::Io);
     assert_eq!(why.message, foreign(&folder, "notes.txt"));
     assert_eq!(std::fs::read(folder.join("notes.txt")).unwrap(), b"keep");
@@ -381,14 +362,14 @@ fn a_folder_holding_foreign_entries_and_a_foreign_record_is_refused_and_left_as_
     std::fs::write(folder.join("a.txt"), b"mine too").unwrap();
     std::fs::write(folder.join("published.json"), br#"{"not":"a record"}"#).unwrap();
     let before = listing(&folder);
-    let why = publish(&inputs(&work), &folder).expect_err("refused");
+    let why = publish(&inputs(&work), &root).expect_err("refused");
     assert_eq!(
         (why.kind, why.message),
         (Kind::Io, foreign(&folder, "a.txt"))
     );
     assert_eq!(listing(&folder), before);
     std::fs::remove_file(folder.join("a.txt")).unwrap();
-    let why = publish(&inputs(&work), &folder).expect_err("refused");
+    let why = publish(&inputs(&work), &root).expect_err("refused");
     assert_eq!(why.message, foreign(&folder, "sub"));
     assert_eq!(names(&folder), ["published.json", "sub"]);
 }
@@ -401,7 +382,7 @@ fn inputs_that_disagree_are_refused_by_name() {
     let text = inputs(&work);
     let folder = root.join("out");
     let refused = |text: &str| {
-        let why = publish(text, &folder).expect_err("refused");
+        let why = publish(text, &root).expect_err("refused");
         assert_eq!(why.kind, Kind::BadRequest);
         why.message
     };
@@ -487,10 +468,7 @@ fn a_private_folder_left_by_a_killed_publish_is_removed_by_the_next_publish_and_
     let left = builds.join(format!(".{}.99999.0.part", "c3".repeat(32)));
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("k.c"), b"half").unwrap();
-    assert_eq!(
-        publish(&inputs(&root.join("work")), &folder).unwrap(),
-        answer
-    );
+    assert_eq!(publish(&inputs(&root.join("work")), &root).unwrap(), answer);
     assert!(!left.exists(), "the next publish of the key removes it");
     std::fs::create_dir_all(&left).unwrap();
     reset(&root).unwrap();
@@ -509,8 +487,8 @@ fn child_publisher() {
     let Ok(spec) = std::env::var(CHILD) else {
         return;
     };
-    let (inputs, folder) = spec.split_once('\n').unwrap();
-    let answer = publish(&std::fs::read_to_string(inputs).unwrap(), Path::new(folder)).unwrap();
+    let (inputs, root) = spec.split_once('\n').unwrap();
+    let answer = publish(&std::fs::read_to_string(inputs).unwrap(), Path::new(root)).unwrap();
     println!("<answer>{answer}</answer>");
 }
 
@@ -523,11 +501,7 @@ fn two_processes_publishing_one_key_leave_one_whole_build() {
             let work = root.join(format!("work{i}"));
             std::fs::create_dir_all(&work).unwrap();
             std::fs::write(work.join("inputs.json"), inputs(&work)).unwrap();
-            format!(
-                "{}\n{}",
-                work.join("inputs.json").display(),
-                folder.display()
-            )
+            format!("{}\n{}", work.join("inputs.json").display(), root.display())
         })
         .collect();
     for _ in 0..4 {
@@ -563,7 +537,7 @@ fn two_processes_publishing_one_key_leave_one_whole_build() {
             answers[0], answers[1],
             "both processes answer the one build present"
         );
-        assert_eq!(published(&folder).unwrap(), answers[0]);
+        assert_eq!(published(&folder, &Ask::Any).unwrap(), answers[0]);
         assert_eq!(
             names(folder.parent().unwrap()),
             [folder.file_name().unwrap().to_string_lossy()]
@@ -588,7 +562,7 @@ fn a_folder_where_the_record_lists_a_file_is_refused_and_left_as_it_was() {
     std::fs::create_dir_all(folder.join("k.c")).unwrap();
     std::fs::write(folder.join("k.c/notes.txt"), b"mine").unwrap();
     let before = listing(&folder);
-    let why = publish(&inputs(&root.join("work")), &folder).expect_err("refused");
+    let why = publish(&inputs(&root.join("work")), &root).expect_err("refused");
     assert_eq!((why.kind, why.message), (Kind::Io, foreign(&folder, "k.c")));
     assert_eq!(listing(&folder), before);
 }
@@ -602,7 +576,7 @@ fn a_publish_refused_on_a_foreign_file_marks_no_root_so_reset_removes_nothing() 
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("notes.txt"), b"keep").unwrap();
     let before = listing(&root);
-    publish(&inputs(&work), &folder).expect_err("refused");
+    publish(&inputs(&work), &root).expect_err("refused");
     assert!(
         !root.join("store.json").exists(),
         "a refused publish wrote the store marker"
@@ -628,8 +602,8 @@ fn a_root_that_held_a_layout_folder_gets_its_build_but_no_marker_and_reset_refus
     std::fs::write(root.join("builds/other/file"), b"foreign").unwrap();
     std::fs::create_dir_all(&work).unwrap();
     let folder = Layout::new(&root).build(&"c3".repeat(32));
-    publish(&inputs(&work), &folder).unwrap();
-    assert!(published(&folder).is_ok());
+    publish(&inputs(&work), &root).unwrap();
+    assert!(published(&folder, &Ask::Any).is_ok());
     assert!(!root.join("store.json").exists(), "a used root was marked");
     let before = listing(&root);
     let why = reset(&root).expect_err("an unmarked root is refused");
@@ -642,9 +616,8 @@ fn a_clean_root_is_marked_by_its_first_publish_and_stays_marked_by_the_second() 
     let (root, _, _) = one_build("clean_twice");
     assert!(root.join("store.json").is_file());
     let work = root.join("work");
-    let second = Layout::new(&root).build(&"d4".repeat(32));
     let again = inputs(&work).replace(&"c3".repeat(32), &"d4".repeat(32));
-    publish(&again, &second).unwrap();
+    publish(&again, &root).unwrap();
     assert!(root.join("store.json").is_file());
     assert_eq!(reset(&root).unwrap(), r#"{"removed":["builds"]}"#);
 }
@@ -661,11 +634,7 @@ fn two_processes_making_the_first_publish_into_a_clean_root_leave_it_marked() {
                 let work = root.join(format!("work{i}"));
                 std::fs::create_dir_all(&work).unwrap();
                 std::fs::write(work.join("inputs.json"), inputs(&work)).unwrap();
-                format!(
-                    "{}\n{}",
-                    work.join("inputs.json").display(),
-                    folder.display()
-                )
+                format!("{}\n{}", work.join("inputs.json").display(), root.display())
             })
             .collect();
         let children: Vec<_> = specs
@@ -691,7 +660,7 @@ fn two_processes_making_the_first_publish_into_a_clean_root_leave_it_marked() {
             root.join("store.json").is_file(),
             "round {round}: the root was left unmarked"
         );
-        assert!(published(&folder).is_ok());
+        assert!(published(&folder, &Ask::Any).is_ok());
     }
 }
 
@@ -720,8 +689,7 @@ fn a_clean_root_that_holds_a_foreign_store_json_is_used_and_its_file_is_kept() {
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(root.join("store.json"), br#"{"mine":1}"#).unwrap();
-    let folder = Layout::new(&root).build(&"c3".repeat(32));
-    publish(&inputs(&work), &folder).unwrap();
+    publish(&inputs(&work), &root).unwrap();
     assert_eq!(
         std::fs::read(root.join("store.json")).unwrap(),
         br#"{"mine":1}"#
@@ -738,8 +706,7 @@ fn a_first_publish_that_cannot_make_its_folder_leaves_the_root_marked() {
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     std::os::unix::fs::symlink(root.join("nowhere/deeper"), root.join("builds")).unwrap();
-    let folder = Layout::new(&root).build(&"c3".repeat(32));
-    assert!(publish(&inputs(&work), &folder).is_err());
+    assert!(publish(&inputs(&work), &root).is_err());
     assert_eq!(
         std::fs::read_to_string(root.join("store.json")).unwrap(),
         r#"{"format":"aerie-store","version":1}"#,
@@ -786,8 +753,7 @@ fn a_link_named_store_json_is_refused_by_name_and_never_written_through() {
             std::fs::write(&target, b"theirs").unwrap();
         }
         std::os::unix::fs::symlink(&target, root.join("store.json")).unwrap();
-        let folder = Layout::new(&root).build(&"c3".repeat(32));
-        let why = publish(&inputs(&work), &folder).expect_err("a linked marker is refused");
+        let why = publish(&inputs(&work), &root).expect_err("a linked marker is refused");
         assert_eq!(why.kind, Kind::BadRequest, "dangling {dangling}");
         assert!(
             why.message.contains("store.json is a link"),
@@ -809,4 +775,588 @@ fn a_link_named_store_json_is_refused_by_name_and_never_written_through() {
             "a reset removed a folder under a linked marker"
         );
     }
+}
+
+// ---- a work folder holds many builds ----
+
+/// The inputs of the build of `key` that states the units `names` (the first loads the library), for a work folder or a store.
+fn inputs_of(work: &Path, key: &str, names: &[&str], role: &str) -> String {
+    inputs(work)
+        .replace(&"c3".repeat(32), key)
+        .replace(r#""where":"store""#, &format!(r#""where":"{role}""#))
+        .replace(r#""name":"k_1""#, &format!(r#""name":"{}""#, names[1]))
+        .replace(r#""name":"k""#, &format!(r#""name":"{}""#, names[0]))
+        .replace(r#""unit":"k""#, &format!(r#""unit":"{}""#, names[0]))
+}
+
+/// A work folder under a fresh root and the scratch folder of the files a publish reads.
+fn work_folder(tag: &str) -> (common::Scratch, PathBuf, PathBuf) {
+    let root = common::fresh(tag);
+    let work = root.join("files");
+    std::fs::create_dir_all(&work).unwrap();
+    let folder = root.join("mine");
+    (root, folder, work)
+}
+
+/// The unit key a name entry of `folder` states for `unit`, read through `published`.
+fn key_of(folder: &Path, unit: &str) -> String {
+    let answer = published(folder, &Ask::Unit(unit.to_string())).unwrap();
+    BuildRecord::from_json(&answer).unwrap().key
+}
+
+#[test]
+fn two_builds_of_different_keys_published_into_one_work_folder_both_read_back_by_key() {
+    let (_root, folder, work) = work_folder("many_keys");
+    let (a, b) = ("a1".repeat(32), "b2".repeat(32));
+    let first = publish(
+        &inputs_of(&work, &a, &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    let second = publish(
+        &inputs_of(&work, &b, &["beta", "beta_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    assert_eq!(published(&folder, &Ask::Key(a.clone())).unwrap(), first);
+    assert_eq!(published(&folder, &Ask::Key(b.clone())).unwrap(), second);
+    let place = |key: &str| folder.join("builds").join(key);
+    assert!(
+        place(&a).join("published.json").is_file() && place(&b).join("published.json").is_file()
+    );
+    let absent = published(&folder, &Ask::Key("e5".repeat(32))).unwrap();
+    assert_eq!(absent, r#"{"place":null}"#);
+}
+
+#[test]
+fn a_work_folder_holding_two_builds_answers_each_unit_name_from_the_build_that_last_published_it() {
+    let (_root, folder, work) = work_folder("last_name");
+    let (a, b) = ("a1".repeat(32), "b2".repeat(32));
+    publish(
+        &inputs_of(&work, &a, &["alpha", "shared"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    publish(
+        &inputs_of(&work, &b, &["beta", "shared"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    assert_eq!(key_of(&folder, "alpha"), a);
+    assert_eq!(key_of(&folder, "beta"), b);
+    assert_eq!(
+        key_of(&folder, "shared"),
+        b,
+        "the later build takes the name"
+    );
+    // the older build is kept, readable by its key and its place
+    assert!(published(&folder, &Ask::Key(a)).unwrap().contains("alpha"));
+}
+
+#[test]
+fn a_repeat_publish_of_an_older_build_re_points_its_unit_names_and_writes_no_build_file() {
+    let (_root, folder, work) = work_folder("repeat");
+    let (a, b) = ("a1".repeat(32), "b2".repeat(32));
+    let older = inputs_of(&work, &a, &["alpha", "shared"], "folder");
+    publish(&older, &folder).unwrap();
+    publish(
+        &inputs_of(&work, &b, &["beta", "shared"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    let before = listing(&folder.join("builds").join(&a));
+    publish(&older, &folder).unwrap();
+    assert_eq!(key_of(&folder, "shared"), a);
+    assert_eq!(listing(&folder.join("builds").join(&a)), before);
+    assert_eq!(
+        names(&folder.join("builds")).len(),
+        2,
+        "no third place and no private folder"
+    );
+}
+
+#[test]
+fn a_read_naming_no_build_of_a_folder_holding_two_builds_is_refused_naming_their_units() {
+    let (_root, folder, work) = work_folder("ambiguous");
+    publish(
+        &inputs_of(&work, &"a1".repeat(32), &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    publish(
+        &inputs_of(&work, &"b2".repeat(32), &["beta", "beta_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    let why = published(&folder, &Ask::Any).expect_err("refused");
+    assert_eq!(why.kind, Kind::Io);
+    assert_eq!(
+        why.message,
+        format!(
+            "{}: holds 2 builds (alpha, alpha_1, beta, beta_1); name the kernel to load or read a build's place",
+            folder.display()
+        )
+    );
+    let why = published(&folder, &Ask::Unit("gamma".into())).expect_err("refused");
+    assert_eq!(
+        why.message,
+        format!(
+            "{}: holds no build of 'gamma' (built: alpha, alpha_1, beta, beta_1)",
+            folder.display()
+        )
+    );
+}
+
+#[test]
+fn unit_names_differing_only_in_case_keep_separate_entries() {
+    let (_root, folder, work) = work_folder("case");
+    let (a, b) = ("a1".repeat(32), "b2".repeat(32));
+    publish(
+        &inputs_of(&work, &a, &["Gather", "Gather_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    publish(
+        &inputs_of(&work, &b, &["gather", "gather_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    assert_eq!(key_of(&folder, "Gather"), a);
+    assert_eq!(key_of(&folder, "gather"), b);
+}
+
+#[test]
+fn a_builds_place_given_as_a_work_folder_is_refused_by_name_and_nothing_is_written() {
+    let (_root, folder, work) = work_folder("place_as_folder");
+    let a = "a1".repeat(32);
+    publish(
+        &inputs_of(&work, &a, &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    let place = folder.join("builds").join(&a);
+    let before = listing(&place);
+    let why = publish(
+        &inputs_of(&work, &"b2".repeat(32), &["beta", "beta_1"], "folder"),
+        &place,
+    )
+    .expect_err("refused");
+    assert_eq!(why.kind, Kind::Io);
+    assert_eq!(
+        why.message,
+        format!(
+            "{} is the place of the build {a}; build into the work folder, not into a build's place",
+            place.display()
+        )
+    );
+    assert_eq!(listing(&place), before);
+    assert!(!place.join("builds").exists() && !place.join("names").exists());
+}
+
+#[test]
+fn a_name_entry_this_library_did_not_write_is_refused_and_left_as_it_was() {
+    let (_root, folder, work) = work_folder("foreign_entry");
+    let a = "a1".repeat(32);
+    publish(
+        &inputs_of(&work, &a, &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    let entry = folder.join("names").join(codec::sha256::hex(b"beta"));
+    std::fs::write(&entry, b"mine").unwrap();
+    let before = listing(&folder);
+    let why = publish(
+        &inputs_of(&work, &"b2".repeat(32), &["beta", "beta_1"], "folder"),
+        &folder,
+    )
+    .expect_err("refused");
+    assert_eq!(
+        why.message,
+        format!(
+            "{}: is not a name entry this library wrote; nothing was read or written",
+            entry.display()
+        )
+    );
+    assert_eq!(
+        listing(&folder),
+        before,
+        "no place and no entry was written"
+    );
+    let why = published(&folder, &Ask::Unit("beta".into())).expect_err("refused");
+    assert!(why
+        .message
+        .contains("is not a name entry this library wrote"));
+    assert_eq!(std::fs::read(&entry).unwrap(), b"mine");
+}
+
+#[test]
+fn a_publish_into_a_work_folder_writes_no_store_marker() {
+    let (_root, folder, work) = work_folder("no_marker");
+    publish(
+        &inputs_of(&work, &"a1".repeat(32), &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    assert!(!folder.join("store.json").exists());
+    let why = reset(&folder).expect_err("a work folder is not a store");
+    assert!(
+        why.message.contains("holds no store.json"),
+        "{}",
+        why.message
+    );
+    assert!(folder.join("builds").is_dir() && folder.join("names").is_dir());
+}
+
+/// Set in a child process: the inputs of a publish into a work folder and the folder, one per line.
+const NAMES_CHILD: &str = "AERIE_RECORD_NAMES_CHILD";
+
+#[test]
+#[ignore = "the child publisher of two_processes_publishing_different_keys_that_share_a_unit_name"]
+fn names_child_publisher() {
+    let Ok(spec) = std::env::var(NAMES_CHILD) else {
+        return;
+    };
+    let mut lines = spec.lines();
+    let (inputs, folder, barrier) = (
+        lines.next().unwrap(),
+        lines.next().unwrap(),
+        Path::new(lines.next().unwrap()),
+    );
+    // both children start their publish together: each says it is ready and waits for the other
+    std::fs::write(barrier.join(format!("ready_{}", std::process::id())), b"").unwrap();
+    let start = std::time::Instant::now();
+    while std::fs::read_dir(barrier).unwrap().count() < 2 {
+        assert!(
+            start.elapsed().as_secs() < 30,
+            "the other publisher never came"
+        );
+        std::thread::yield_now();
+    }
+    publish(&std::fs::read_to_string(inputs).unwrap(), Path::new(folder)).unwrap();
+}
+
+#[test]
+fn two_processes_publishing_different_keys_that_share_a_unit_name_leave_two_whole_places_and_one_whole_entry(
+) {
+    let (_root, folder, work) = work_folder("names_race");
+    let keys = ["a1".repeat(32), "b2".repeat(32)];
+    for round in 0..4 {
+        let _ = std::fs::remove_dir_all(&folder);
+        let gate = work.join(format!("gate{round}"));
+        std::fs::create_dir_all(&gate).unwrap();
+        let specs: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let file = work.join(format!("inputs{i}.json"));
+                let own = ["alpha", "beta"][i];
+                std::fs::write(&file, inputs_of(&work, key, &[own, "shared"], "folder")).unwrap();
+                format!(
+                    "{}\n{}\n{}",
+                    file.display(),
+                    folder.display(),
+                    gate.display()
+                )
+            })
+            .collect();
+        let children: Vec<_> = specs
+            .iter()
+            .map(|spec| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "names_child_publisher",
+                        "--test-threads=1",
+                    ])
+                    .env(NAMES_CHILD, spec)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut child in children {
+            assert!(child.wait().unwrap().success(), "round {round}");
+        }
+        for key in &keys {
+            assert!(published(&folder, &Ask::Key(key.clone()))
+                .unwrap()
+                .contains("place"));
+        }
+        let shared = key_of(&folder, "shared");
+        assert!(
+            keys.contains(&shared),
+            "the entry names one whole build: {shared}"
+        );
+        let mut left = names(&folder.join("builds"));
+        left.sort();
+        assert_eq!(left.len(), 2, "no private folder is left: {left:?}");
+        assert!(names(&folder.join("names"))
+            .iter()
+            .all(|n| !n.starts_with('.')));
+    }
+}
+
+// ---- what the store accepts as its own entry, in either role ----
+
+#[test]
+fn a_store_publish_into_a_builds_place_is_refused_and_writes_nothing() {
+    let (_root, folder, work) = work_folder("store_into_place");
+    let a = "a1".repeat(32);
+    publish(
+        &inputs_of(&work, &a, &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    let place = folder.join("builds").join(&a);
+    let before = listing(&place);
+    let why = publish(
+        &inputs_of(&work, &"b2".repeat(32), &["beta", "beta_1"], "store"),
+        &place,
+    )
+    .expect_err("refused");
+    assert!(
+        why.message.contains("is the place of the build"),
+        "{}",
+        why.message
+    );
+    assert_eq!(listing(&place), before);
+    assert!(!place.join("store.json").exists());
+}
+
+type Make = fn(&Path, &Path, &str);
+
+/// The work folder with the build of `a1..` and the name entry of `beta` replaced by `make`, which gets the entry's path.
+fn with_entry(
+    tag: &str,
+    make: impl Fn(&Path, &Path),
+) -> (common::Scratch, PathBuf, PathBuf, PathBuf) {
+    let (root, folder, work) = work_folder(tag);
+    publish(
+        &inputs_of(&work, &"a1".repeat(32), &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    let entry = folder.join("names").join(codec::sha256::hex(b"beta"));
+    make(&entry, &root);
+    (root, folder, work, entry)
+}
+
+#[test]
+fn a_name_entry_that_is_a_link_or_a_folder_is_foreign_refused_and_never_followed_or_replaced() {
+    let valid = r#"{"unit":"beta","key":"c3c3"}"#;
+    let makes: [(&str, Make); 2] = [
+        ("link", |entry, root, text| {
+            let target = root.join("theirs.json");
+            std::fs::write(&target, text).unwrap();
+            std::os::unix::fs::symlink(&target, entry).unwrap();
+        }),
+        ("folder", |entry, _, _| std::fs::create_dir(entry).unwrap()),
+    ];
+    for (case, make) in makes {
+        let (_root, folder, work, entry) =
+            with_entry(&format!("entry_{case}"), |e, r| make(e, r, valid));
+        let before = listing(&folder);
+        let why = publish(
+            &inputs_of(&work, &"b2".repeat(32), &["beta", "beta_1"], "folder"),
+            &folder,
+        )
+        .expect_err("refused");
+        assert_eq!(
+            why.message,
+            format!(
+                "{}: is not a name entry this library wrote; nothing was read or written",
+                entry.display()
+            ),
+            "{case}"
+        );
+        assert_eq!(listing(&folder), before, "{case}: nothing was written");
+        let why = published(&folder, &Ask::Unit("beta".into())).expect_err("refused");
+        assert!(
+            why.message
+                .contains("is not a name entry this library wrote"),
+            "{case}"
+        );
+        let kept = std::fs::symlink_metadata(&entry).unwrap().file_type();
+        assert!(
+            kept.is_symlink() == (case == "link") && kept.is_dir() == (case == "folder"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_leftover_of_a_killed_publish_is_never_a_build_and_never_stops_a_later_publish() {
+    let (_root, folder, work) = work_folder("leftover");
+    let a = "a1".repeat(32);
+    publish(
+        &inputs_of(&work, &a, &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    let builds = folder.join("builds");
+    for name in [format!(".{a}.99.0.part"), format!(".{a}.99.1.damaged")] {
+        std::fs::create_dir(builds.join(&name)).unwrap();
+        std::fs::copy(
+            builds.join(&a).join("published.json"),
+            builds.join(&name).join("published.json"),
+        )
+        .unwrap();
+    }
+    let read = published(&folder, &Ask::Any).unwrap();
+    assert!(
+        read.contains(&format!(r#""key":"{a}""#)),
+        "one build, not two: {read}"
+    );
+    publish(
+        &inputs_of(&work, &"b2".repeat(32), &["beta", "beta_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    publish(
+        &inputs_of(&work, &a, &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    let why = published(&folder, &Ask::Any).expect_err("two builds");
+    assert!(why.message.contains("holds 2 builds"), "{}", why.message);
+    assert!(
+        builds.join(format!(".{a}.99.0.part")).exists(),
+        "a work folder is the user's: nothing is removed"
+    );
+}
+
+#[test]
+fn a_name_entry_pointing_at_a_deleted_build_is_refused_as_no_build_of_the_unit() {
+    let (_root, folder, work) = work_folder("gone");
+    let a = "a1".repeat(32);
+    publish(
+        &inputs_of(&work, &a, &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    std::fs::remove_dir_all(folder.join("builds").join(&a)).unwrap();
+    let why = published(&folder, &Ask::Unit("alpha".into())).expect_err("refused");
+    assert_eq!(
+        why.message,
+        format!(
+            "{}: holds no build of 'alpha' (built: none)",
+            folder.display()
+        )
+    );
+}
+
+#[test]
+fn the_place_answered_is_absolute_whatever_the_root_was() {
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let relative = PathBuf::from(format!("aerie_relative_{}", std::process::id()));
+    let _gone = Gone(relative.clone());
+    let work = common::fresh("relative");
+    let answer = publish(
+        &inputs_of(&work, &"a1".repeat(32), &["alpha", "alpha_1"], "folder"),
+        &relative,
+    )
+    .unwrap();
+    let place = parse(&answer)
+        .unwrap()
+        .get("place")
+        .and_then(J::str)
+        .unwrap()
+        .to_string();
+    assert!(Path::new(&place).is_absolute(), "{place}");
+    let read = published(&relative, &Ask::Key("a1".repeat(32))).unwrap();
+    assert_eq!(
+        parse(&read).unwrap().get("place").and_then(J::str),
+        Some(place.as_str())
+    );
+}
+
+#[test]
+fn an_ask_with_an_unknown_member_or_a_member_of_the_wrong_type_is_refused_naming_it() {
+    for (text, member) in [
+        (r#"{"Unit":"beta"}"#, "Unit"),
+        (r#"{"key":"a","extra":1}"#, "extra"),
+        (r#"{"key":3}"#, "key"),
+        (r#"{"unit":["x"]}"#, "unit"),
+    ] {
+        let why = Ask::of(text).expect_err(text);
+        assert_eq!(why.kind, Kind::BadRequest);
+        assert!(
+            why.message.contains(&format!("'{member}'")),
+            "{text}: {}",
+            why.message
+        );
+    }
+    assert!(Ask::of("").is_err(), "an empty text is no ask");
+    assert_eq!(Ask::of("{}").unwrap(), Ask::Any);
+}
+
+#[test]
+fn a_unit_name_that_is_not_a_plain_name_is_refused_by_name_before_anything_is_written() {
+    for bad in ["../../escape", "a/b", ".hidden", ""] {
+        let (_root, folder, work) = work_folder("bad_unit");
+        let why = publish(
+            &inputs_of(&work, &"a1".repeat(32), &[bad, "ok_1"], "folder"),
+            &folder,
+        );
+        let why = why.expect_err(bad);
+        assert_eq!(why.kind, Kind::BadRequest, "{bad}");
+        assert!(
+            why.message.contains("is not a plain file name"),
+            "{bad}: {}",
+            why.message
+        );
+        assert!(!folder.exists(), "{bad}: nothing was written");
+    }
+}
+
+#[test]
+fn a_damaged_place_of_the_key_published_is_replaced_in_a_work_folder_and_nothing_else_changes() {
+    let (_root, folder, work) = work_folder("damaged_folder");
+    let (a, b) = ("a1".repeat(32), "b2".repeat(32));
+    publish(
+        &inputs_of(&work, &a, &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    publish(
+        &inputs_of(&work, &b, &["beta", "beta_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    let others = |f: &Path| {
+        (
+            listing(&f.join("builds").join(&b)),
+            listing(&f.join("names")),
+        )
+    };
+    let before = others(&folder);
+    let source = folder.join("builds").join(&a).join("k.c");
+    std::fs::write(&source, b"edited by the user").unwrap();
+    assert!(
+        published(&folder, &Ask::Key(a.clone())).is_err(),
+        "the edit is seen"
+    );
+    publish(
+        &inputs_of(&work, &a, &["alpha", "alpha_1"], "folder"),
+        &folder,
+    )
+    .unwrap();
+    assert!(published(&folder, &Ask::Key(a.clone()))
+        .unwrap()
+        .contains(&a));
+    assert_eq!(
+        std::fs::read(&source).unwrap(),
+        b"int k(void) { return 0; }"
+    );
+    assert_eq!(
+        others(&folder),
+        before,
+        "no other place and no name entry changed"
+    );
 }

@@ -73,18 +73,17 @@ pub fn of_folders(folders: &str) -> Result<String, String> {
     )))
 }
 
-/// `(target id, AERIE name, the id as its manifest writes it)` of every target of `aeries`, in order.
+/// `(target id, AERIE name)` of every target of `aeries`, in order.
 ///
 /// # Errors
 /// The sentence naming the id and both AERIEs when two of them state one id.
-fn owners(aeries: &[J]) -> Result<Vec<(String, String, String)>, String> {
-    let mut owned: Vec<(String, String, String)> = vec![];
+fn owners(aeries: &[J]) -> Result<Vec<(String, String)>, String> {
+    let mut owned: Vec<(String, String)> = vec![];
     for aerie in aeries {
         let who = aerie.get("name").and_then(J::str).unwrap_or_default();
         for row in aerie.get("targets").map_or(&[][..], J::arr) {
             let id = row.get("request").and_then(J::str).unwrap_or_default();
-            let written = row.get("written").and_then(J::str).unwrap_or(id);
-            if let Some((_, first, _)) = owned.iter().find(|(known, _, _)| known == id) {
+            if let Some((_, first)) = owned.iter().find(|(known, _)| known == id) {
                 return Err(format!(
                     "target {} is served by both {} and {}; keep one",
                     quote(id),
@@ -92,13 +91,13 @@ fn owners(aeries: &[J]) -> Result<Vec<(String, String, String)>, String> {
                     quote(who)
                 ));
             }
-            owned.push((id.to_string(), who.to_string(), written.to_string()));
+            owned.push((id.to_string(), who.to_string()));
         }
     }
     for aerie in aeries {
         for (word, _) in retired_words(aerie) {
             let retired = canonical(word)?;
-            if let Some((_, server, _)) = owned.iter().find(|(known, _, _)| *known == retired) {
+            if let Some((_, server)) = owned.iter().find(|(known, _)| *known == retired) {
                 return Err(format!(
                     "target {} is retired by {} and served by {}; keep one",
                     quote(&retired),
@@ -128,10 +127,10 @@ fn retired_words(aerie: &J) -> Vec<(&str, &J)> {
 }
 
 /// The refusal of `id` when a row of `aeries` states it among its retired words: the retired word, the request that replaced
-/// it and how a build writes the new word, all in the manifest's own words.
+/// it and how a build writes the new word.
 fn retired_refusal(aeries: &[J], id: &str) -> Option<String> {
     aeries.iter().flat_map(retired_words).find_map(|(word, row)| {
-        let now = row.get("written").and_then(J::str)?;
+        let now = row.get("request").and_then(J::str)?;
         (canonical(word).ok()? == id).then(|| {
             format!(
                 r#"the target "{word}" is spelled "{now}": write targets=("{now}",) and options "{now}.<key>""#
@@ -150,12 +149,12 @@ fn entry_of<'a>(aeries: &'a [J], id: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-/// The device targets served, as their manifests write them, comma separated; `none is served` for no device.
-fn devices_served(aeries: &[J], owned: &[(String, String, String)]) -> String {
+/// The device targets served, comma separated; `none is served` for no device.
+fn devices_served(aeries: &[J], owned: &[(String, String)]) -> String {
     let devices: Vec<&str> = owned
         .iter()
-        .filter(|(id, _, _)| entry_of(aeries, id) == "device")
-        .map(|(_, _, written)| written.as_str())
+        .filter(|(id, _)| entry_of(aeries, id) == "device")
+        .map(|(id, _)| id.as_str())
         .collect();
     if devices.is_empty() {
         return "none is served".to_string();
@@ -165,7 +164,7 @@ fn devices_served(aeries: &[J], owned: &[(String, String, String)]) -> String {
 
 /// The answer for a place `<id>:<ordinal>`: the id, its AERIE and the ordinal, when the id is a device row served and the ordinal
 /// is decimal digits of a whole number.
-fn placed(aeries: &[J], owned: &[(String, String, String)], place: &str) -> Result<String, String> {
+fn placed(aeries: &[J], owned: &[(String, String)], place: &str) -> Result<String, String> {
     let refused = || {
         format!(
             "the place {} is not '<target>:<ordinal>' of a device target ({})",
@@ -181,9 +180,9 @@ fn placed(aeries: &[J], owned: &[(String, String, String)], place: &str) -> Resu
         .filter(|_| digits)
         .ok_or_else(refused)?;
     let id = canonical(id).map_err(|_| refused())?;
-    let (id, aerie, _) = owned
+    let (id, aerie) = owned
         .iter()
-        .find(|(known, _, _)| *known == id && entry_of(aeries, known) == "device")
+        .find(|(known, _)| *known == id && entry_of(aeries, known) == "device")
         .ok_or_else(refused)?;
     Ok(emit(&J::Obj(
         vec![
@@ -213,7 +212,7 @@ pub fn serving(roster: &str, target: &str) -> Result<String, String> {
     let roster = parse(roster)?;
     let aeries = roster.get("aeries").map_or(&[][..], J::arr);
     let owned = owners(aeries)?;
-    if let Some((id, aerie, _)) = owned.iter().find(|(known, _, _)| *known == id) {
+    if let Some((id, aerie)) = owned.iter().find(|(known, _)| *known == id) {
         let mut members = vec![
             ("id".into(), J::Str(id.clone().into())),
             ("aerie".into(), J::Str(aerie.clone().into())),

@@ -422,11 +422,18 @@ def published_corpus_kernel(c, lib, folder_of_lib, machine, work, root, name):
         "dumps": [call["dump"]],
     }
     key = json.loads(c.backend_build_key(json.dumps(key_inputs)))["key"]
-    inputs = {"key": key, "name": name, "answer": merged, "builds": builds, "link": linked}
+    inputs = {
+        "where": "folder",
+        "key": key,
+        "name": name,
+        "answer": merged,
+        "builds": builds,
+        "link": linked,
+    }
     folder = os.path.join(work, "published", name)
     os.makedirs(os.path.dirname(folder), exist_ok=True)
     c.backend_publish(lib, json.dumps(inputs), folder)
-    return json.loads(c.backend_published(folder))
+    return json.loads(c.backend_published(folder, json.dumps({"key": key})))
 
 
 # the members the published description of the corpus kernel states: those of every unit, those

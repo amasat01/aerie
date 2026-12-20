@@ -3,7 +3,7 @@
 use std::ffi::{c_char, c_int, c_void};
 
 /// The door number, `OB_ABI`.
-pub const OB_ABI: u32 = 17;
+pub const OB_ABI: u32 = 18;
 
 /// An IR context of the IR door (`rx_ctx`): opaque.
 #[repr(C)]

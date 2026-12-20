@@ -54,7 +54,7 @@ fn red_on_layout(case: &str, header: &str) {
     let (passed, text) = check(case, header);
     assert!(!passed, "{case}: check 8 passed a changed layout:\n{text}");
     assert!(
-        text.contains("the layout of door 17"),
+        text.contains("the layout of door 18"),
         "{case}: red for another reason:\n{text}"
     );
 }

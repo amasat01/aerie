@@ -53,9 +53,13 @@ fn folders(list: &[&Path]) -> String {
 
 #[test]
 fn a_target_id_is_one_spelling_and_a_bad_one_is_refused_naming_it() {
-    assert_eq!(target::canonical(" Ab-Cd ").unwrap(), "abcd");
-    assert_eq!(target::canonical("a b_c d").unwrap(), "abcd");
-    for bad in ["Toy-X!", "", "9lives", "9x", "_-_", "x.y", "é"] {
+    assert_eq!(target::canonical(" Ab-Cd ").unwrap(), "ab-cd");
+    assert_eq!(target::canonical("a b_c d").unwrap(), "a-b-c-d");
+    assert_eq!(target::canonical("Embedded_C").unwrap(), "embedded-c");
+    assert_eq!(target::canonical("embedded--c").unwrap(), "embedded-c");
+    // the dash is part of the id: the spelling without it is another id, not a spelling of this one
+    assert_eq!(target::canonical("embeddedc").unwrap(), "embeddedc");
+    for bad in ["Toy-X!", "", "9lives", "9x", "_-_", "x.y", "é", "-9"] {
         let why = target::canonical(bad).unwrap_err();
         assert!(
             why.starts_with(&format!(
@@ -65,6 +69,18 @@ fn a_target_id_is_one_spelling_and_a_bad_one_is_refused_naming_it() {
             "{why}"
         );
     }
+}
+
+#[test]
+fn a_backend_name_is_shown_with_dashes_and_the_machine_name_is_kept() {
+    let checked = manifest::read(&folder_with(&manifest_of(
+        "embedded_c",
+        &[&row("embedded-c")],
+    )))
+    .unwrap();
+    assert_eq!(checked.get("name").and_then(J::str), Some("embedded_c"));
+    assert_eq!(checked.get("shown").and_then(J::str), Some("embedded-c"));
+    assert_eq!(target::shown("toy_x"), "toy-x");
 }
 
 #[test]
@@ -129,9 +145,10 @@ fn a_target_row_missing_a_member_or_with_a_bad_or_repeated_id_is_refused() {
     assert!(refusal(&lacking).contains("target 'host' lacks about"));
     assert!(refusal(&manifest_of("m", &[&row("9x")]))
         .contains("the target request: the target id '9x' is not a target id"));
-    let twice = refusal(&manifest_of("m", &[&row("abcd"), &row("Ab-Cd")]));
+    let twice = refusal(&manifest_of("m", &[&row("ab-cd"), &row("Ab_Cd")]));
     assert!(
-        twice.contains("aerie.json: the manifest states the target id 'abcd' in more than one row"),
+        twice
+            .contains("aerie.json: the manifest states the target id 'ab-cd' in more than one row"),
         "{twice}"
     );
 }
@@ -145,7 +162,13 @@ fn a_checked_manifest_keeps_its_rows_with_the_request_in_its_canonical_spelling(
         checked.get("targets").unwrap().arr()[0]
             .get("request")
             .and_then(J::str),
-        Some("abcd")
+        Some("ab-cd")
+    );
+    assert!(
+        checked.get("targets").unwrap().arr()[0]
+            .get("written")
+            .is_none(),
+        "one spelling: the request is the word a user reads"
     );
 }
 
@@ -180,7 +203,7 @@ fn a_roster_isolates_a_refused_folder_and_refuses_two_aeries_serving_one_id() {
         .unwrap()
         .get(&broken.display().to_string())
         .is_some());
-    let other = folder_with(&manifest_of("b", &[&row("Ho-st")]));
+    let other = folder_with(&manifest_of("b", &[&row("Host")]));
     let why = roster::of_folders(&folders(&[&good, &other])).unwrap_err();
     assert_eq!(why, "target 'host' is served by both 'a' and 'b'; keep one");
     let same_name = folder_with(&manifest_of("a", &[&row("host")]));
@@ -209,7 +232,7 @@ fn a_target_in_any_spelling_resolves_and_an_unserved_one_lists_the_served_and_th
     let broken = folder_with("{not json");
     let made = roster::of_folders(&folders(&[&good, &broken])).unwrap();
     assert_eq!(
-        roster::serving(&made, " Ho-st ").unwrap(),
+        roster::serving(&made, " Host ").unwrap(),
         r#"{"id":"host","aerie":"first"}"#
     );
     let why = roster::serving(&made, "tpu").unwrap_err();
@@ -236,7 +259,7 @@ fn a_target_nobody_serves_lists_the_served_targets_as_their_manifests_write_them
     .unwrap();
     assert_eq!(
         roster::serving(&made, "Embedded_C").unwrap(),
-        r#"{"id":"embeddedc","aerie":"both"}"#
+        r#"{"id":"embedded-c","aerie":"both"}"#
     );
     let why = roster::serving(&made, "c").unwrap_err();
     assert!(
@@ -266,7 +289,7 @@ fn a_retired_request_word_is_refused_with_the_word_that_replaced_it_and_never_re
     }
     assert_eq!(
         roster::serving(&made, "embedded-c").unwrap(),
-        r#"{"id":"embeddedc","aerie":"both"}"#
+        r#"{"id":"embedded-c","aerie":"both"}"#
     );
 }
 
@@ -334,7 +357,7 @@ fn the_c_face_writes_the_answer_or_the_refusal_into_a_reply_of_the_header_size_o
     let mut good = reply();
     // SAFETY: the name is NUL-terminated and the reply is this test's.
     let answered = unsafe { abi::omf_target_id(name.as_ptr(), &raw mut good) };
-    assert_eq!(read(answered, good), (0, String::new(), "abcd".to_owned()));
+    assert_eq!(read(answered, good), (0, String::new(), "ab-cd".to_owned()));
     let mut refused = reply();
     // SAFETY: as above.
     let status = unsafe { abi::omf_target_id(bad.as_ptr(), &raw mut refused) };

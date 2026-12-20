@@ -171,15 +171,26 @@ pub unsafe extern "C" fn orc_build_key(inputs: *const c_char, reply: *mut ObRepl
     unsafe { write(reply, outcome) }
 }
 
-/// The record of the build published in `folder`, its files checked ([`store::published`]).
+/// The record of the build `ask` names in `folder`, its files checked ([`store::published`]); `ask` is the JSON text
+/// `{"key": <key>|null, "unit": <name>|null}`, at most one given.
 ///
 /// # Safety
-/// `folder` is NULL or NUL-terminated; `reply` is NULL or a reply the caller owns.
+/// `folder` and `ask` are NULL or NUL-terminated; `reply` is NULL or a reply the caller owns.
 #[no_mangle]
-pub unsafe extern "C" fn orc_published(folder: *const c_char, reply: *mut ObReply) -> i32 {
+pub unsafe extern "C" fn orc_published(
+    folder: *const c_char,
+    ask: *const c_char,
+    reply: *mut ObReply,
+) -> i32 {
     // SAFETY: as the caller states.
-    let outcome = guarded("published", || unsafe {
-        over(folder, "folder", |f| store::published(Path::new(f)))
+    let outcome = guarded("published", || match unsafe { read(folder, "folder") } {
+        // SAFETY: as the caller states.
+        Ok(folder) => unsafe {
+            over(ask, "ask", |a| {
+                store::published(Path::new(folder), &store::Ask::of(a)?)
+            })
+        },
+        Err(bad) => bad,
     });
     // SAFETY: as the caller states.
     unsafe { write(reply, outcome) }

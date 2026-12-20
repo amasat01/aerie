@@ -1211,7 +1211,8 @@ def aerie_folder(root, name, rows, **extra):
     return folder
 
 
-assert c.backend_target_id(" Cu-Da ") == "cuda"
+assert c.backend_target_id(" Cu_Da ") == "cu-da"
+assert c.backend_target_id("Embedded C") == "embedded-c"
 done.append("backend_target_id: one spelling of a target id")
 e = raises(
     ValueError,
@@ -1221,7 +1222,7 @@ e = raises(
 assert str(e).startswith("target_id: the target id '9x' is not a target id"), str(e)
 with tempfile.TemporaryDirectory() as root:
     good = aerie_folder(root, "cpu", [ROW])
-    twin = aerie_folder(root, "twin", [{**ROW, "request": "Ho-st"}])
+    twin = aerie_folder(root, "twin", [{**ROW, "request": "Host"}])
     wings = aerie_folder(root, "wings", [ROW], wings={})
     answer = json.loads(c.backend_roster(json.dumps([good, wings])))
     assert [m["name"] for m in answer["aeries"]] == ["cpu"], answer

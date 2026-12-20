@@ -158,7 +158,7 @@ fn row_of(roster: &J, id: &str) -> Result<Row, Refusal> {
     Err(Refusal::bad_request(unserved(roster, id)))
 }
 
-/// The served targets, as their manifests write them, as a tuple is spelled in a sentence; `none` for no target.
+/// The served targets as a tuple is spelled in a sentence; `none` for no target.
 fn served(words: &[&str]) -> String {
     match words {
         [] => "none".into(),
@@ -179,11 +179,7 @@ pub fn unserved(roster: &J, id: &str) -> String {
         .map_or(&[][..], J::arr)
         .iter()
         .flat_map(|aerie| aerie.get("targets").map_or(&[][..], J::arr))
-        .filter_map(|row| {
-            row.get("written")
-                .or_else(|| row.get("request"))
-                .and_then(J::str)
-        })
+        .filter_map(|row| row.get("request").and_then(J::str))
         .collect();
     let mut why = String::new();
     for (_, reason) in roster.get("refused").map_or(&[][..], J::obj) {

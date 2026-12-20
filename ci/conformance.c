@@ -263,12 +263,12 @@ static int32_t call_serving(ob_backend* lib, int missing, ob_answer** out)
 
 static int32_t call_publish(ob_backend* lib, int missing, ob_answer** out)
 {
-    return ob_publish(lib, missing ? NULL : "", missing ? 1 : 0, "folder", out);
+    return ob_publish(lib, missing ? NULL : "", missing ? 1 : 0, "root", out);
 }
 
 static int32_t call_publish_folder(ob_backend* lib, int missing, ob_answer** out)
 {
-    return ob_publish(lib, "", 0, missing ? NULL : "folder", out);
+    return ob_publish(lib, "", 0, missing ? NULL : "root", out);
 }
 
 static int32_t call_plan(ob_backend* lib, int missing, ob_answer** out)
@@ -292,7 +292,7 @@ static int32_t call_build_key(ob_backend* lib, int missing, ob_answer** out)
 static int32_t call_published(ob_backend* lib, int missing, ob_answer** out)
 {
     (void)lib;
-    return ob_published(missing ? NULL : "folder", out);
+    return ob_published(missing ? NULL : "folder", "{}", out);
 }
 
 static int32_t call_store(ob_backend* lib, int missing, ob_answer** out)
@@ -320,7 +320,7 @@ static const struct null_entry NULL_TABLE[] = {
     { "raise", call_raise, "request is missing", 1 },
     { "author", call_author, "no context given", 1 },
     { "publish", call_publish, "inputs is missing", 1 },
-    { "publish", call_publish_folder, "folder is missing", 1 },
+    { "publish", call_publish_folder, "root is missing", 1 },
     { "target_id", call_target_id, "name is missing", 0 },
     { "roster", call_roster, "folders is missing", 0 },
     { "serving", call_serving, "roster is missing", 0 },
@@ -575,7 +575,7 @@ static void check_close_under_threads(const char* folder, const char* own)
 
 /* The target ids of the four requests every backend is asked: its own is served, the others refused
  * naming the one it serves. */
-static const char* const TARGETS[] = { "host", "cuda", "embeddedc", "bogus" };
+static const char* const TARGETS[] = { "host", "cuda", "embedded-c", "bogus" };
 
 static void check_targets(ob_backend* lib, const char* name, const char* own)
 {
@@ -622,7 +622,7 @@ static void check_own_facts(ob_backend* lib, const char* own)
         ? "{\"device_release\": \"12.6\", \"device_arch\": \"sm_80\"}"
         : "{\"headers\": \"roots\", \"gcc\": false, \"isa\": \"arm64\", \"l1d_bytes\": 131072, "
           "\"l2_bytes\": 16777216, \"cache_source\": \"stated\"}";
-    if (strcmp(own, "embeddedc") == 0)
+    if (strcmp(own, "embedded-c") == 0)
         stated = NULL; /* its facts read no machine */
     int ok
         = ASK(&r, ob_facts, lib, own, compiler, stated) == RX_OK && r.len > 0 && r.text[0] == '{';
@@ -846,7 +846,7 @@ static void check_concurrent_renders(ob_backend* lib, const char* own)
     pthread_t threads[REFUSING_THREADS];
     struct rendering work[REFUSING_THREADS];
     int wrong = 0;
-    if (strcmp(own, "host") != 0 && strcmp(own, "embeddedc") != 0) {
+    if (strcmp(own, "host") != 0 && strcmp(own, "embedded-c") != 0) {
         not_run(check, "the unit is a host unit and the library serves a device target");
         return;
     }
@@ -916,7 +916,7 @@ static void check_build(ob_backend* lib, const char* own, const char* units)
             "the machine lacks the library's tools (the machine's own tools_absent says which)");
         return;
     }
-    if (strcmp(own, "host") != 0 && strcmp(own, "embeddedc") != 0) {
+    if (strcmp(own, "host") != 0 && strcmp(own, "embedded-c") != 0) {
         not_run(check, "the library serves a device target: its unit is built by the device rows");
         return;
     }
@@ -1029,19 +1029,31 @@ static void check_publish(ob_backend* lib, const char* units)
         return;
     }
     snprintf(folder, sizeof folder, "%s/builds/%.64s", root, strstr(inputs, "\"key\":\"") + 7);
-    int32_t status = ASK(&r, ob_publish, lib, inputs, len, folder);
+    int32_t status = ASK(&r, ob_publish, lib, inputs, len, root);
     int whole      = status == RX_OK && strncmp(r.text, "{\"key\":\"c3c3", 12) == 0
         && holds(folder, "published.json");
     verdict(&r, whole, "the library publishes a build whole and answers its record");
-    int same = ASK(&again, ob_publish, lib, inputs, len, folder) == RX_OK
+    int same = ASK(&again, ob_publish, lib, inputs, len, root) == RX_OK
         && strcmp(again.text, r.text) == 0;
     verdict(&again, same, "a second publish of one key answers the first record");
-    int back
-        = ASK(&read_back, ob_published, folder) == RX_OK && strcmp(read_back.text, r.text) == 0;
+    int back = ASK(&read_back, ob_published, folder, "{}") == RX_OK
+        && strcmp(read_back.text, r.text) == 0 && strstr(r.text, "\"place\":\"") != NULL;
     verdict(&read_back, back, "the published record is read back as the publish answered it");
-    ASK(&again, ob_publish, lib, "{}", 2, folder);
+    char by_key[160];
+    snprintf(by_key, sizeof by_key, "{\"key\": \"%.64s\"}", strstr(inputs, "\"key\":\"") + 7);
+    int keyed
+        = ASK(&read_back, ob_published, root, by_key) == RX_OK && strcmp(read_back.text, r.text) == 0;
+    verdict(&read_back, keyed, "a build is read back by its key from the root it was published under");
+    int absent = ASK(&read_back, ob_published, root, "{\"key\": \"nobody\"}") == RX_OK
+        && strcmp(read_back.text, "{\"place\":null}") == 0;
+    verdict(&read_back, absent, "a key nobody published answers a null place, not a refusal");
+    ASK(&again, ob_published, root, "{\"key\": \"a\", \"unit\": \"b\"}");
+    check_refused(&again, "published|published ask|at most one", "an ask naming a key and a unit is refused by name");
+    ASK(&again, ob_published, root, "{\"Unit\": \"b\"}");
+    check_refused(&again, "published|published ask|'Unit'", "an ask with an unknown member is refused naming it");
+    ASK(&again, ob_publish, lib, "{}", 2, root);
     check_refused(
-        &again, "publish|publish inputs|name", "a malformed publish text is refused by name");
+        &again, "publish|publish inputs|where", "a malformed publish text is refused by name");
     ASK(&again, ob_store, "stats", root);
     check_refused(
         &again, "store|stats|reset", "an operation the store does not answer is refused by name");

@@ -64,7 +64,7 @@ extern "C" {
    or of a key, member or meaning of a text that crosses it moves this number. ob_open refuses a
    library of another number with code door_number: "open: the library speaks backend door N, this
    binding speaks M". */
-#define OB_ABI 17
+#define OB_ABI 18
 
 typedef struct ob_backend ob_backend;
 
@@ -284,26 +284,38 @@ int32_t ob_raise(ob_backend* lib, const char* request, size_t request_len, ob_an
 int32_t ob_author(rx_ctx* ctx, ob_backend* lib, const rx_node* roots, size_t n_roots,
     const char* name, const char* companions, size_t companions_len, ob_answer** out);
 
-/* Publishes a build into folder: inputs is the JSON text of one build (its key, the library's
-   file stem, the merged answer, the answer of each build call and the link's answer; its files are
-   read from the paths those answers name), and the answer is the build record the folder then
-   holds, as ob_published answers it. A folder that already holds the whole build is answered as it
-   is and nothing is written; a malformed inputs text is refused by name (bad_request) and a folder
-   or file that cannot be written or read by io. The folder appears whole or not at all. */
+/* Publishes a build under root: inputs is the JSON text of one build ("where" says what root is,
+   "store" for the cache a front end names or "folder" for a work folder a user names; the key, the
+   library's file stem, the merged answer, the answer of each build call and the link's answer; the
+   files are read from the paths those answers name). The build lands whole or not at all in its
+   place <root>/builds/<key>/, and the answer is the build record that place holds, as ob_published
+   answers it, with "place": that folder. A place that already holds the whole build is answered
+   as it is and nothing of it is written. Builds of other keys never meet in a place, so a work
+   folder holds many builds; a work folder also gets names/<sha256 of a unit name>, one entry per
+   unit of the build, {"unit", "key"}, written to a sibling and renamed over the entry, and the
+   later build of a unit name takes it (a repeat answered from the folder takes it too; the older
+   build is kept). A store root is marked, a work folder never is. A malformed inputs text is
+   refused by name (bad_request); a folder or file that cannot be written or read, a place that
+   holds an entry a build does not write, a name entry this library did not write, and a root that
+   is the place of a build ("<root> is the place of the build <key>; build into the work folder, not
+   into a build's place") by io. */
 int32_t ob_publish(
-    ob_backend* lib, const char* inputs, size_t inputs_len, const char* folder, ob_answer** out);
+    ob_backend* lib, const char* inputs, size_t inputs_len, const char* root, ob_answer** out);
 
 /* The checking side. These entries need no library: they state what a valid manifest and target
    id are, so that a caller passes paths and names and gets back checked facts. */
 
-/* The canonical spelling of a target name: lowercase, whitespace, dashes and underscores removed
-   ("Cu-Da" is "cuda"); the result must be a letter followed by letters and digits, else the name
-   is refused. */
+/* The canonical spelling of a target name, the one spelling a user reads and types: lowercase, each
+   run of whitespace, dashes and underscores written as one dash ("Cu_Da" is "cu-da", "Embedded_C"
+   is "embedded-c"); the result must be a letter followed by letters, digits and dashes, else the
+   name is refused. The dash is part of the id: "embeddedc" is another name. */
 int32_t ob_target_id(const char* name, ob_answer** out);
 
 /* The roster of the backend folders of a search. folders is a JSON list of paths; each holds a
-   manifest aerie.json. The answer is {"aeries": [{"folder", "name", "version", "targets": [<rows,
-   request in its canonical spelling>]}, ...], "refused": {<folder>: <sentence>}, "searched": [<the
+   manifest aerie.json. The answer is {"aeries": [{"folder", "name", "version", "shown", "targets":
+   [<rows, request in its canonical spelling>]}, ...] ("name" is the machine form that stems the
+   library's file and entry point, "shown" the same with each underscore written as a dash, the
+   form a user reads), "refused": {<folder>: <sentence>}, "searched": [<the
    folders given>]}: a folder whose manifest is refused is listed in "refused" and the others are
    kept; a folder whose backend has the name of an earlier one is skipped. Two backends serving
    one canonical target id are refused by name, and so are two backends that enter host memory:
@@ -331,9 +343,19 @@ int32_t ob_plan(const char* roster, const char* targets, ob_answer** out);
    and machine key of each), requests and dumps; the answer is {"key": <64 hex>}. */
 int32_t ob_build_key(const char* inputs, ob_answer** out);
 
-/* The build record published in folder, read back after every file is checked against its digest;
-   a folder without one, or with a file that differs, is refused by name (io). */
-int32_t ob_published(const char* folder, ob_answer** out);
+/* The build record ask names in folder, read back after every file is checked against its digest.
+   ask is the JSON text {"key": <key>|null, "unit": <name>|null}, at most one of them given. A
+   folder that holds a published.json is one build's place and answers that build (an ask it does
+   not hold is refused by name). Else key reads <folder>/builds/<key>, and a key nobody published
+   answers {"place": null}, not a refusal; unit reads the build its name entry states; with neither,
+   the folder's one build is read, and a folder of several is refused "<folder>: holds <n> builds
+   (<unit names, sorted>); name the kernel to load or read a build's place". A unit nobody built is
+   refused "<folder>: holds no build of '<unit>' (built: <names, sorted>)", also when its name entry
+   points at a build that is gone; a name entry this library did not write is refused "<folder>/
+   names/<entry>: is not a name entry this library wrote; nothing was read or written". Every answer
+   is the record plus "place", the build's folder. A folder without a build, or with a file that
+   differs, is refused by name (io). */
+int32_t ob_published(const char* folder, const char* ask, ob_answer** out);
 
 /* An operation over the store under root. op "reset" removes the folders the store wrote under
    root and nothing else, and refuses a root it never wrote; any other op is refused

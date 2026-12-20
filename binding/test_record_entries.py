@@ -108,20 +108,47 @@ def run_store(done, raises, o, c, lib, scratch):
     inputs = work_files(os.path.join(scratch, "work"))
     root = os.path.join(scratch, "root")
     folder = os.path.join(root, "builds", json.loads(inputs)["key"])
-    answer = c.backend_publish(lib, inputs, folder)
+    answer = c.backend_publish(lib, inputs, root)
     with open(os.path.join(folder, "published.json")) as written:
-        assert answer == written.read(), answer
-    assert json.loads(answer)["key"] == json.loads(inputs)["key"], answer
-    done.append("backend_publish: the answer is the record the folder holds")
-    assert c.backend_published(folder) == answer
+        record = written.read()
+    stated = json.loads(answer)
+    assert stated.pop("place") == folder and json.dumps(stated, separators=(",", ":")) == record
+    assert stated["key"] == json.loads(inputs)["key"], answer
+    done.append("backend_publish: the answer is the record the place holds, with its place")
+    assert c.backend_published(folder, "{}") == answer
     done.append("backend_published: the record of the build, as the publish answered it")
-    assert c.backend_publish(lib, inputs, folder) == answer
+    assert c.backend_published(root, json.dumps({"key": stated["key"]})) == answer
+    assert c.backend_published(root, '{"key": "nobody"}') == '{"place":null}'
+    done.append("backend_published: a key reads its place under the root; an absent key has none")
+    assert c.backend_publish(lib, inputs, root) == answer
     done.append("backend_publish: a second publish of one key answers the first")
+    mine = os.path.join(scratch, "mine")
+    later = inputs.replace(stated["key"], "d4" * 32).replace('"where":"store"', '"where":"folder"')
+    sooner = inputs.replace('"where":"store"', '"where":"folder"')
+    first = json.loads(c.backend_publish(lib, sooner, mine))
+    second = json.loads(c.backend_publish(lib, later, mine))
+    assert first["place"] != second["place"]
+    assert not os.path.exists(os.path.join(mine, "store.json"))
+    read = json.loads(c.backend_published(mine, '{"unit": "k"}'))
+    assert read["key"] == second["key"], read
+    assert json.loads(c.backend_published(mine, json.dumps({"key": first["key"]}))) == first
+    refused_by_name(
+        o,
+        raises,
+        "backend_published: a work folder of two builds is refused when no kernel is named",
+        lambda: c.backend_published(mine, "{}"),
+        "published",
+        "io",
+        ["holds 2 builds", "name the kernel"],
+    )
+    done.append(
+        "backend_publish, backend_published: a work folder holds many builds; a unit reads its last"
+    )
     refused_by_name(
         o,
         raises,
         "backend_published: a folder without a build is refused by name",
-        lambda: c.backend_published(os.path.join(scratch, "nothing")),
+        lambda: c.backend_published(os.path.join(scratch, "nothing"), "{}"),
         "published",
         "io",
         ["holds no published.json"],
@@ -129,11 +156,11 @@ def run_store(done, raises, o, c, lib, scratch):
     refused_by_name(
         o,
         raises,
-        "backend_publish: inputs without their name are refused by name",
-        lambda: c.backend_publish(lib, "{}", folder),
+        "backend_publish: inputs without their where are refused by name",
+        lambda: c.backend_publish(lib, "{}", root),
         "publish",
         "bad_request",
-        ["name"],
+        ["where"],
     )
     refused_by_name(
         o,
@@ -154,16 +181,15 @@ def run_arguments(done, raises, c, lib):
     from_python = (
         ("backend_plan", lambda v: c.backend_plan(v, "[]")),
         ("backend_build_key", lambda v: c.backend_build_key(v)),
-        ("backend_published", lambda v: c.backend_published(v)),
+        ("backend_published", lambda v: c.backend_published(v, "{}")),
+        ("backend_published ask", lambda v: c.backend_published("folder", v)),
         ("backend_store", lambda v: c.backend_store(v, "root")),
         ("backend_publish", lambda v: c.backend_publish(lib, v, "folder")),
     )
     for name, call in from_python:
         for value in (None, 1, 2.5, ["{}"]):
             raises(TypeError, lambda call=call, value=value: call(value), f"{name}: {value!r}")
-    done.append(
-        "the five record entries refuse a NULL and a value that is not text with a TypeError"
-    )
+    done.append("the record entries refuse a NULL and a value that is not text with a TypeError")
 
 
 def run_sized_texts(done, raises, c, lib):
