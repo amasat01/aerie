@@ -473,12 +473,19 @@ fn working_set(ctx: *mut Ctx, request: &KernelRequest, cards: &Cards) -> Result<
     })
 }
 
-/// The C++ text of a set of units built into one library: the headers the exports block needs, the block once, and the library
-/// record over all the units in the order given. The text of the units of one answer is `SET_HEADERS`, that answer's own exports
-/// block (the one its first unit carries when asked with the block) and its `meta_source`. Two units of one name are refused, as is
-/// an empty list; nothing is read from the environment: the sizes are the five stated or the ones the headers give.
-pub fn set_text(input: &str) -> Result<String, Refusal> {
-    let set = UnitSet::from_json(input)?;
+/// The C++ text of a set of units built into one library of the target `target`: the headers the exports block needs, the block once, and
+/// the library record over all the units in the order given, each as the library of that target embeds it (`UnitMeta::for_target`: its
+/// own plan over the shared members, the unit's own meta when the target states no plan, the one rule `merge` states `meta_sources` by).
+/// The text of the units of one answer is `SET_HEADERS`, that answer's own exports block (the one its first unit carries when asked with
+/// the block) and its `meta_source`. Two units of one name are refused, as is an empty list; nothing is read from the environment: the
+/// sizes are the five stated or the ones the headers give.
+pub fn set_text(input: &str, target: &str) -> Result<String, Refusal> {
+    let mut set = UnitSet::from_json(input)?;
+    set.units = set
+        .units
+        .iter()
+        .map(|unit| unit.for_target(target))
+        .collect();
     if set.units.is_empty() {
         return Err(bad("a unit set without a unit"));
     }

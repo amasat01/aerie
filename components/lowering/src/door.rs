@@ -461,9 +461,9 @@ fn json_text(value: &Json, out: &mut String) {
     }
 }
 
-/// The text of the set from the merged answers of its kernels, in order (a JSON list): every unit's meta, and how many units
+/// The text of the set of the library of `target` from the merged answers of its kernels, in order (a JSON list): every unit's meta (`set_text` reads it for the target), and how many units
 /// each answer holds.
-fn set_text_of(answers: &str) -> Result<String, Refusal> {
+fn set_text_of(answers: &str, target: &str) -> Result<String, Refusal> {
     let answers = Contract::parse(answers)?.0;
     let (mut metas, mut counts) = (Vec::new(), Vec::new());
     for answer in answers.arr() {
@@ -488,7 +488,7 @@ fn set_text_of(answers: &str) -> Result<String, Refusal> {
         ]),
         &mut input,
     );
-    lower::set_text(&input)
+    lower::set_text(&input, target)
 }
 
 /// Links the library of a set: the build answers, the merged answers of its kernels, the library's file name and the store root.
@@ -512,7 +512,7 @@ unsafe extern "C" fn link<B: Backend>(
                 bytes(answer, answer_len, "answer")?,
             );
             let (name, root) = (text(name, "name")?, text(root, "root")?);
-            let set = set_text_of(answer)?;
+            let set = set_text_of(answer, B::default().target_id())?;
             Ok(vec![tool::link(
                 &B::default(),
                 parts,

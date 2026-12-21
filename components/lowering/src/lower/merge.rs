@@ -2,7 +2,7 @@
 //! returns the one answer a single library serving every target would have given.
 use super::meta_c;
 use super::request::{texts, BuildCall, KernelAnswer, UnitAnswer};
-use super::unit_meta::{UnitMeta, Wire};
+use super::unit_meta::{TargetRecord, UnitMeta, Wire};
 use aerie_record::description::{Description, TargetEntry};
 use aerie_record::plan::Plan;
 use aether_contract::json::{Contract, Json};
@@ -408,7 +408,8 @@ fn join(first: KernelAnswer, second: KernelAnswer) -> Result<KernelAnswer, Refus
             "merge: the answers differ in the library record or the working set",
         ));
     }
-    let units = join_units(first.units, second.units)?;
+    let key = key_of(&second);
+    let units = join_units(first.units, second.units, &key)?;
     Ok(KernelAnswer {
         units,
         meta_source: first.meta_source,
@@ -442,7 +443,11 @@ fn join(first: KernelAnswer, second: KernelAnswer) -> Result<KernelAnswer, Refus
 /// The units of two answers joined by name: a unit both list is proven alike in what a caller binds and carries each target's own
 /// plan; a unit one lists (the stages its library's own form splits the kernel into) stays as it is. The answers share their entry
 /// unit, which carries the kernel's name.
-fn join_units(first: Vec<UnitAnswer>, second: Vec<UnitAnswer>) -> Result<Vec<UnitAnswer>, Refusal> {
+fn join_units(
+    first: Vec<UnitAnswer>,
+    second: Vec<UnitAnswer>,
+    key: &str,
+) -> Result<Vec<UnitAnswer>, Refusal> {
     let mut units = first;
     let mut shared = 0;
     let mut lone: Vec<String> = vec![];
@@ -451,7 +456,7 @@ fn join_units(first: Vec<UnitAnswer>, second: Vec<UnitAnswer>) -> Result<Vec<Uni
         seen.retain(|name| *name != next.meta.name);
         if let Some(at) = units.iter().position(|u| u.meta.name == next.meta.name) {
             let held = units.remove(at);
-            units.insert(at, join_unit(held, next)?);
+            units.insert(at, join_unit(held, next, key)?);
             shared += 1;
         } else {
             lone.push(next.meta.name.clone());
@@ -834,9 +839,11 @@ fn state_in(description: &mut Description, loads: &str, costs: &J) -> Result<(),
     Ok(())
 }
 
-/// Joins the unit of an earlier target's answer with the same unit of a later one: the texts side by side, and the records of the
-/// two targets under the one meta, which must otherwise be the same.
-fn join_unit(first: UnitAnswer, second: UnitAnswer) -> Result<UnitAnswer, Refusal> {
+/// Joins the unit of an earlier target's answer with the same unit of a later one (the library of the target `key`): the texts side by
+/// side, and the records of the two targets under the one meta, which must otherwise be the same. A unit the later library lowers
+/// differently and writes no text for (the source of a split, whose stages are that library's own) still states its plan, in a record
+/// of the target with no text to describe, so the library of that target embeds its own stages.
+fn join_unit(first: UnitAnswer, second: UnitAnswer, key: &str) -> Result<UnitAnswer, Refusal> {
     let name = first.meta.name.clone();
     // what a caller binds is the same in every library; the rest of the meta is each target's plan
     if let Some(member) = differs(&first.meta, &second.meta) {
@@ -864,6 +871,12 @@ fn join_unit(first: UnitAnswer, second: UnitAnswer) -> Result<UnitAnswer, Refusa
     } else {
         // the libraries lower the unit differently: the first's is the unit's own, the second's is its target's plan
         merged = first.meta.clone();
+        if theirs.is_empty() {
+            theirs.push(TargetRecord {
+                key: key.to_string(),
+                ..TargetRecord::default()
+            });
+        }
         for record in &mut theirs {
             record.plan = record.plan.take().or_else(|| Some(second.meta.plan()));
         }

@@ -11,8 +11,8 @@
 mod common;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
-use aerie_lowering::lower::unit_meta::{DerivedRole, Wire};
-use aerie_lowering::lower::{set_text, SET_HEADERS};
+use aerie_lowering::lower::unit_meta::{DerivedRole, TargetPlan, TargetRecord, Wire};
+use aerie_lowering::lower::{set_text as set_text_for, SET_HEADERS};
 use aether_contract::json::Json;
 use aether_contract::types::Exports;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,11 @@ fn input(answers: &[&KernelAnswer]) -> String {
         ("answers".into(), Json::Arr(counts.collect())),
     ])
     .to_text()
+}
+
+/// The set text of the library of the host target.
+fn set_text(input: &str) -> Result<String, aether_contract::refuse::Refusal> {
+    set_text_for(input, "host")
 }
 
 /// The array of the self-check exports a text holds once per library: the layout sizes the loader compares with its own.
@@ -712,4 +717,39 @@ fn answer_counts_that_wrap_around_to_the_number_of_units_are_refused_by_name() {
     text.replace_range(at..end, &wild);
     let why = set_text(&text).unwrap_err();
     assert!(why.reason.contains("answers"), "{}", why.reason);
+}
+
+#[test]
+fn the_set_text_of_a_library_embeds_each_unit_as_its_own_target_states_it() {
+    let mut answer = answer(KERNELS[0], true);
+    let own_text = set_text_for(&input(&[&answer]), "host").unwrap();
+    let stated = TargetPlan {
+        digest: "ab".repeat(32),
+        ..answer.units[0].meta.plan()
+    };
+    let records = &mut answer.units[0].meta.targets;
+    match records.iter_mut().find(|record| record.key == "host") {
+        Some(record) => record.plan = Some(stated),
+        None => records.push(TargetRecord {
+            key: "host".into(),
+            plan: Some(stated),
+            ..TargetRecord::default()
+        }),
+    }
+    let (host, other) = (
+        set_text_for(&input(&[&answer]), "host").unwrap(),
+        set_text_for(&input(&[&answer]), "cuda").unwrap(),
+    );
+    assert_ne!(
+        host, own_text,
+        "the host library embeds the host plan's unit"
+    );
+    assert!(
+        host.contains("0xab"),
+        "the host plan's digest is in its text"
+    );
+    assert!(
+        other == own_text,
+        "a target that states no plan embeds the unit's own meta"
+    );
 }

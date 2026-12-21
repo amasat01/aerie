@@ -24,6 +24,7 @@ import test_door
 import test_door_serving
 import test_door_threads
 import test_end_to_end
+import test_link_digests
 import test_reading
 import test_record_entries
 import test_sideways
@@ -988,6 +989,7 @@ test_reading.run(done)
 dist = os.environ.get("AERIE_DIST")
 if not dist:
     sys.exit("test_binding: AERIE_DIST is not set: it names the folder of the built backends")
+test_link_digests.run(done, dist)
 
 
 def make_nodes():

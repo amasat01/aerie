@@ -7,6 +7,7 @@
 mod merge_input;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
+use aerie_lowering::lower::unit_meta::TargetRecord;
 use aerie_replay::Target;
 
 /// The answers of the two libraries to the call, device first.
@@ -57,19 +58,38 @@ fn every_call_of_the_fixture_merges_for_any_order_of_answers() {
             };
             assert_eq!(*name, h.meta.name, "{}", call.name);
             assert_eq!(*name, d.meta.name, "{}", call.name);
-            // a unit with no text (a source unit) has no record of any target; the others are in the plan's order
-            let wanted: &[&str] = if d.texts.is_empty() && h.texts.is_empty() {
-                &[]
+            // a unit with no text (a source unit) has a record of a target only to state the plan that library
+            // lowers it to; the others have a record of each target, in the plan's order
+            let silent = d.texts.is_empty() && h.texts.is_empty();
+            let wanted: &[&str] = if silent { &[] } else { &order };
+            if silent {
+                assert!(
+                    unit.meta.targets.iter().all(|r| r.plan.is_some()),
+                    "{}: {name}: a record of a unit with no text states a plan",
+                    call.name
+                );
             } else {
-                &order
-            };
-            assert_eq!(ids(&unit.meta.targets), wanted, "{}: {name}", call.name);
+                assert_eq!(ids(&unit.meta.targets), wanted, "{}: {name}", call.name);
+            }
             // each library's own record survives the join as it was stated, with its plan when the library lowers the unit
             // differently from the unit's own meta
             for (key, own) in [("cuda", &d.meta), ("host", &h.meta)] {
                 let mut joined = unit.meta.record(key).cloned();
                 let plan = joined.as_mut().and_then(|record| record.plan.take());
-                assert_eq!(joined.as_ref(), own.record(key), "{}: {name}", call.name);
+                if silent {
+                    // only the plan is stated
+                    if let Some(record) = joined {
+                        assert_eq!(
+                            record,
+                            TargetRecord {
+                                key: key.into(),
+                                ..TargetRecord::default()
+                            }
+                        );
+                    }
+                } else {
+                    assert_eq!(joined.as_ref(), own.record(key), "{}: {name}", call.name);
+                }
                 if let Some(plan) = plan {
                     assert_eq!(plan, own.plan(), "{}: {name}: the plan of {key}", call.name);
                 }
