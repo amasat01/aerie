@@ -1161,6 +1161,7 @@ pub(super) fn stages(
             units.insert(
                 0,
                 UnitAnswer {
+                    own_form: None,
                     texts: vec![],
                     meta: source.clone(),
                     defines: vec![],
@@ -1312,6 +1313,7 @@ mod tests {
             ..m::Slot::default()
         };
         let unit = |name: &str, slots: Vec<m::Slot>| UnitAnswer {
+            own_form: None,
             texts: vec![],
             meta: m::UnitMeta {
                 name: name.into(),

@@ -452,7 +452,7 @@ impl KernelRequest {
             own_unit_image: property(own, &self.target, "unit_image")?,
             own_warp_form: property(own, &self.target, "writes_warp_form")?,
             any_sample_per_thread,
-            all_banded: all("writes_banded")?,
+            own_banded: property(own, &self.target, "writes_banded")?,
             all_warp_form: all("writes_warp_form")?,
         })
     }
@@ -485,9 +485,10 @@ pub struct BuildWriters {
     pub own_warp_form: bool,
     /// Some writer of the build writes one sample per thread.
     pub any_sample_per_thread: bool,
-    /// Every writer of the build writes the banded mode.
-    pub all_banded: bool,
-    /// Every writer of the build writes the warp form.
+    /// This library's writer writes the banded mode.
+    pub own_banded: bool,
+    /// Every writer of the build writes the warp form: the one decision over the build that remains, the warp rows of the stage split
+    /// (a split changes the stages every library of the build lists, which no library's text can follow alone).
     pub all_warp_form: bool,
 }
 
@@ -633,6 +634,18 @@ fn read_written_facts(json: &Json, symbol: String) -> Result<Facts, Refusal> {
     })
 }
 
+/// The launch a form only one target writes fixes: the threads of a block and the team of the block, stated in the record of the
+/// target whose library wrote the form and never in the cut the targets share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnForm {
+    /// The threads of one block.
+    pub block: i64,
+    /// The lanes one block serves.
+    pub lanes: i64,
+    /// The warps of one block when it serves a single lane.
+    pub warps: i64,
+}
+
 /// One unit of the answer: its text per target and its typed meta (which names it and holds its digest).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnitAnswer {
@@ -640,6 +653,9 @@ pub struct UnitAnswer {
     pub texts: Vec<TargetText>,
     /// The unit's meta.
     pub meta: UnitMeta,
+    /// What the library states of the form only its target writes, for the record of its target: read by the description as it is
+    /// filled and none in an answer.
+    pub own_form: Option<OwnForm>,
     /// The defines the unit's compile for a target needs, as `(target, define)` pairs: a text that gates code behind a macro the
     /// request's settings turn on. The caller hands them to that target's build.
     pub defines: Vec<(String, String)>,
@@ -1952,6 +1968,7 @@ impl KernelAnswer {
                 }
             }
             let unit = UnitAnswer {
+                own_form: None,
                 texts: list_of(k.req("texts")?, "texts", read_text)?,
                 meta: UnitMeta::get(k.opt("meta"), "meta")?,
                 defines,
@@ -2457,6 +2474,7 @@ mod tests {
         for route in [ContractionRoute::Gemm, ContractionRoute::Direct] {
             let answer = KernelAnswer {
                 units: vec![UnitAnswer {
+                    own_form: None,
                     texts: vec![],
                     meta: UnitMeta::default(),
                     defines: vec![],
@@ -2727,7 +2745,7 @@ mod tests {
         let values = |w: BuildWriters| {
             (
                 w.any_sample_per_thread,
-                w.all_banded,
+                w.own_banded,
                 w.all_warp_form,
                 w.own_warp_form,
             )
@@ -2735,7 +2753,7 @@ mod tests {
         let formed = |own: &dyn Fn() -> KernelRequest| values(own().build_writers().unwrap());
         // a device with a host companion: the host writes neither the banded mode nor the warp form
         let device_and_host = || build_of(&TestDevice, "accel", &[("host", host.clone())]);
-        assert_eq!(formed(&device_and_host), (true, false, false, true));
+        assert_eq!(formed(&device_and_host), (true, true, false, true));
         // two device writers: both write the banded mode and the warp form
         let two_devices = || build_of(&TestDevice, "accel", &[("accel2", device.clone())]);
         assert_eq!(formed(&two_devices), (true, true, true, true));

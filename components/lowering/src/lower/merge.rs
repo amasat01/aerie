@@ -387,6 +387,13 @@ fn join_unit(first: UnitAnswer, second: UnitAnswer) -> Result<UnitAnswer, Refusa
     let name = first.meta.name.clone();
     let mut merged = first.meta.clone();
     let mut check = second.meta.clone();
+    // the block is the launch of the one target that fixes it: the other states none
+    let block = first.meta.launch.block.max(second.meta.launch.block);
+    for meta in [&mut merged, &mut check] {
+        if meta.launch.block == 0 || meta.launch.block == block {
+            meta.launch.block = block;
+        }
+    }
     merged.flags |= second.meta.flags;
     check.flags |= first.meta.flags;
     let (own, theirs) = (
@@ -416,6 +423,7 @@ fn join_unit(first: UnitAnswer, second: UnitAnswer) -> Result<UnitAnswer, Refusa
     let contraction = second.contraction.or(first.contraction);
     let description = join_descriptions(first.description, second.description, &name)?;
     Ok(UnitAnswer {
+        own_form: None,
         texts,
         meta: merged,
         defines,

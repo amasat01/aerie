@@ -3,7 +3,7 @@
 //! rows of the tile its vector outputs go through) and what the answer's stage block says of the launch. The numbers come from
 //! the device card.
 use super::card::WarpForm;
-use super::request::{Body, KernelRequest, Member, WideForm};
+use super::request::{Body, KernelRequest, Member, OwnForm, WideForm};
 use super::stage_block::{StageSpace, TeamRecord};
 use super::stages::{stage_facts_of, Note};
 use super::{canonical, leaf_slots, real_bytes, wing, Cards, Pending};
@@ -35,6 +35,15 @@ impl Warp {
         self.size * self.rows
     }
 
+    /// The launch this form fixes, as the record of its target states it.
+    pub fn own_form(&self) -> OwnForm {
+        OwnForm {
+            block: self.threads() * self.warps,
+            lanes: self.rows,
+            warps: self.warps,
+        }
+    }
+
     /// The writers' unit as a warp per lane: its form, the lanes a block serves and the team of its block.
     pub fn shape(&self, unit: &mut Unit) {
         unit.form = Form::WarpStage;
@@ -46,17 +55,13 @@ impl Warp {
     }
 }
 
-/// Whether the request asks for the warp form, or leaves it to the automatic choice: a bundle for the device alone.
+/// Whether the request asks for the warp form, or leaves it to the automatic choice. Only this library's own writer decides: the form
+/// is written into this library's text and stated in the record of its target, and the cut the targets share never holds it.
 fn asked(request: &KernelRequest) -> Result<Option<bool>, Refusal> {
-    let writers = request.build_writers()?;
-    let device = writers.own_warp_form;
-    let host = !writers.all_warp_form;
+    let device = request.build_writers()?.own_warp_form;
     Ok(match (request.settings.wide_form, device) {
-        (WideForm::Team, true) if host => {
-            return Err(nib("a warp per lane in a bundle with a host target"))
-        }
         (WideForm::Team, true) => Some(true),
-        (WideForm::Auto, true) if !host => Some(false),
+        (WideForm::Auto, true) => Some(false),
         _ => None,
     })
 }

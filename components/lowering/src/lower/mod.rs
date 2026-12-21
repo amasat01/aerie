@@ -63,6 +63,7 @@ use request::{
 use request::{Steps, UnitAnswer, UnitSet, WideForm};
 
 /// A unit waiting to be written: the body its walk is taken over and what the steps before the write have decided for it.
+#[derive(Clone)]
 pub(super) struct Pending {
     /// The body: name, sinks and how the walk is taken.
     pub member: Member,
@@ -221,6 +222,9 @@ const STEPS: [Step; 5] = [
     active::set,
 ];
 
+/// The steps of the cut: those of [`STEPS`] without the form only one target writes.
+const CUT_STEPS: [Step; 4] = [segment::split, blocks::plain, stages::split, active::set];
+
 /// The cards a request is lowered with: what the backend answers for the target it serves, and the numbers the steps decide on.
 pub(crate) struct Cards {
     /// The backend's answers for the request.
@@ -363,6 +367,10 @@ pub fn lower<B: Backend>(
         unit.meta.address_bytes = address_bytes;
     }
     describe::fill(&request, &mut units);
+    // the form's launch is in the description now; the answer's own text states it there only
+    for unit in &mut units {
+        unit.own_form = None;
+    }
     let metas: Vec<&unit_meta::UnitMeta> = units.iter().map(|u| &u.meta).collect();
     peer::check_cut(&request, &metas)?;
     let meta_source = meta_c::source(&metas)?;
@@ -607,13 +615,44 @@ fn kernel_units(
                 .extend(group::plane_slots(ctx, &body.sinks, request.scalar)?);
         }
     }
+    // the cut is made without the form only this library's target writes; the form is applied over the same units for the text
+    let cut = request
+        .build_writers()?
+        .own_warp_form
+        .then(|| pending.clone());
     for step in STEPS {
         pending = step(ctx, request, cards, pending)?;
     }
+    let cut = match cut {
+        Some(mut cut) if pending.iter().any(|unit| unit.warp.is_some()) => {
+            for step in CUT_STEPS {
+                cut = step(ctx, request, cards, cut)?;
+            }
+            Some(cut)
+        }
+        _ => None,
+    };
     distinct_names(&pending)?;
     for unit in &mut pending {
         unit.exports_block = exports_block;
     }
+    let mut units = match cut {
+        None => written(ctx, request, cards, pending)?,
+        Some(cut) => formed(ctx, request, cards, (cut, pending), exports_block)?,
+    };
+    if let Some(sweep) = segment::sweep_request(ctx, request)? {
+        units.extend(kernel_units(ctx, &sweep, cards, docs, exports_block)?);
+    }
+    Ok(units)
+}
+
+/// The units of `pending` written, and the stage blocks of the cut they make.
+fn written(
+    ctx: *mut Ctx,
+    request: &KernelRequest,
+    cards: &Cards,
+    pending: Vec<Pending>,
+) -> Result<Vec<UnitAnswer>, Refusal> {
     let blocks = stages::blocks(&pending);
     let mut units = pending
         .into_iter()
@@ -622,8 +661,61 @@ fn kernel_units(
     for block in &blocks {
         meta_fill::stages(&mut units, block, cards.deciding.scatter_max_chunks)?;
     }
-    if let Some(sweep) = segment::sweep_request(ctx, request)? {
-        units.extend(kernel_units(ctx, &sweep, cards, docs, exports_block)?);
+    Ok(units)
+}
+
+/// The units of the cut, with the text of each unit this library writes in a form of its own. The cut's meta and slots stay the
+/// shared ones: the text of the form binds every slot of the cut (one it does not read stays bound, unread), so the one slot table
+/// serves both; the launch the form fixes is the record of this library's target, and its block stays the unit's for the runtime.
+fn formed(
+    ctx: *mut Ctx,
+    request: &KernelRequest,
+    cards: &Cards,
+    (cut, own): (Vec<Pending>, Vec<Pending>),
+    exports_block: bool,
+) -> Result<Vec<UnitAnswer>, Refusal> {
+    if cut.len() != own.len() {
+        return Err(fault(
+            "the form of a unit changed the number of units the cut lists",
+        ));
+    }
+    let mut cut = cut;
+    let mut forms = vec![];
+    for (shared, mine) in cut.iter_mut().zip(own) {
+        let Some(warp) = mine.warp.clone() else {
+            forms.push(None);
+            continue;
+        };
+        let mut mine = mine;
+        let unread: Vec<_> = shared
+            .member
+            .declared
+            .iter()
+            .filter(|slot| {
+                !mine
+                    .member
+                    .declared
+                    .iter()
+                    .any(|held| held.name == slot.name)
+            })
+            .cloned()
+            .collect();
+        mine.member.declared.extend(unread);
+        let text = write(ctx, request, cards, mine)?;
+        forms.push(Some((text, warp.own_form())));
+    }
+    for unit in &mut cut {
+        unit.exports_block = exports_block;
+    }
+    let mut units = written(ctx, request, cards, cut)?;
+    for (unit, form) in units.iter_mut().zip(forms) {
+        if let Some((text, own_form)) = form {
+            unit.texts = text.texts;
+            unit.defines = text.defines;
+            unit.meta.targets = text.meta.targets;
+            unit.meta.launch.block = text.meta.launch.block;
+            unit.own_form = Some(own_form);
+        }
     }
     Ok(units)
 }
@@ -685,6 +777,7 @@ fn write(
         defines: &defines,
     })?;
     Ok(UnitAnswer {
+        own_form: None,
         texts,
         meta,
         defines: defines
@@ -939,7 +1032,7 @@ fn scope(request: &KernelRequest) -> Result<(), Refusal> {
             )));
         }
     }
-    if request.scalar == Scalar::Banded && !request.build_writers()?.all_banded {
+    if request.scalar == Scalar::Banded && !request.build_writers()?.own_banded {
         return Err(bad(format!(
             "{:?}: banded runs on device execution paths; on the host use float64 (target 'host' is not a device)",
             request.name
@@ -1473,6 +1566,11 @@ mod tests {
         crate::testing::writer_record(&TestHost)
     }
 
+    /// The writer record of the test device, as its wing answers it.
+    fn device_writer() -> Json {
+        crate::testing::writer_record(&crate::testing::TestDevice)
+    }
+
     /// A request for `scalar` for the test target `target` (`host` or `accel`), under a facts answer that states its writer only.
     fn scalar_request(scalar: Scalar, target: &str) -> KernelRequest {
         let facts = match target {
@@ -1487,13 +1585,14 @@ mod tests {
         }
     }
 
-    /// Oracle: the sentence the old build refused a banded kernel with when a target was not a device.
+    /// Oracle: the sentence the old build refused a banded kernel with when a target was not a device; each library refuses by its own
+    /// writer, so the host library refuses it in a build with a device library too.
     #[test]
     fn a_banded_kernel_for_the_host_is_refused_with_the_sentence_of_the_old_build() {
-        let mut beside_a_host = scalar_request(Scalar::Banded, "accel");
-        beside_a_host.companions = vec!["host".into()];
-        beside_a_host.writers = vec![("host".into(), host_writer())];
-        for request in [scalar_request(Scalar::Banded, "host"), beside_a_host] {
+        let mut host_beside_a_device = scalar_request(Scalar::Banded, "host");
+        host_beside_a_device.companions = vec!["accel".into()];
+        host_beside_a_device.writers = vec![("accel".into(), device_writer())];
+        for request in [scalar_request(Scalar::Banded, "host"), host_beside_a_device] {
             let why = scope(&request).unwrap_err();
             assert_eq!(
                 why.reason,
@@ -1502,21 +1601,16 @@ mod tests {
         }
     }
 
-    /// A device library that leads a build with a host library is refused a banded kernel by the same sentence, and a request that
-    /// lists its own target among the companions is refused by name.
+    /// A device library that leads a build with a host library lowers a banded kernel (the host library refuses it by its own
+    /// writer), and a request that lists its own target among the companions is refused by name.
     #[test]
-    fn a_banded_kernel_of_a_build_with_a_host_companion_is_refused_and_a_companion_is_never_its_own_target(
+    fn a_device_library_beside_a_host_takes_a_banded_kernel_and_a_companion_is_never_its_own_target(
     ) {
         let mut lead = scalar_request(Scalar::Banded, "accel");
         scope(&lead).unwrap();
         lead.companions = vec!["host".into()];
         lead.writers = vec![("host".into(), host_writer())];
-        let why = scope(&lead).unwrap_err();
-        assert!(
-            why.reason.contains("banded runs on device"),
-            "{}",
-            why.reason
-        );
+        scope(&lead).unwrap();
         lead.scalar = Scalar::Float64;
         lead.companions = vec!["accel".into()];
         let why = scope(&lead).unwrap_err();

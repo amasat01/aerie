@@ -37,6 +37,7 @@ use raptor_wings::stages::{
 use raptor_wings::team::{Grid as TeamGrid, Plane, TeamLimits, TeamSpec, Unit, WarpEntry};
 
 /// What the answer's stage block holds of one unit.
+#[derive(Clone)]
 pub(crate) struct Note {
     /// The unit as a stage of its kernel.
     pub stage: StageRecord,

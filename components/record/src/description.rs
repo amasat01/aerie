@@ -103,6 +103,10 @@ pub struct TargetEntry {
     pub steps_reverse: J,
     /// The facts the serving library states of the unit, by name.
     pub facts: J,
+    /// The threads of a block of a form only this target's library writes (`null` for none): the launch of the unit on this target.
+    pub block: J,
+    /// The team of that block, `{threads, lanes, warps}` (`null` for none).
+    pub team: J,
     /// What the build made, once the unit is built.
     pub built: Option<Built>,
 }
@@ -125,7 +129,7 @@ pub struct Description {
 }
 
 /// The members a target's record states before a build.
-const TARGET_MEMBERS: [&str; 4] = ["entry", "box", "steps_reverse", "facts"];
+const TARGET_MEMBERS: [&str; 6] = ["entry", "box", "steps_reverse", "facts", "block", "team"];
 /// The members the publish of a build adds to a target's record.
 const BUILT_MEMBERS: [&str; 6] = [
     "format",
@@ -230,6 +234,11 @@ impl TargetEntry {
             ("steps_reverse".into(), self.steps_reverse.clone()),
             ("facts".into(), self.facts.clone()),
         ];
+        for (name, value) in [("block", &self.block), ("team", &self.team)] {
+            if !matches!(value, J::Null) {
+                members.push((name.into(), value.clone()));
+            }
+        }
         if let Some(built) = &self.built {
             members.push(("format".into(), J::Str(built.format.clone().into())));
             members.push(("figures".into(), built.figures.clone()));
@@ -300,6 +309,8 @@ impl TargetEntry {
             thread_box: stated("box")?,
             steps_reverse: stated("steps_reverse")?,
             facts,
+            block: member("block").cloned().unwrap_or(J::Null),
+            team: member("team").cloned().unwrap_or(J::Null),
             built,
         })
     }

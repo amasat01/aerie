@@ -184,6 +184,24 @@ fn a_plane_named_twice_is_refused() {
 }
 
 #[test]
+fn the_launch_a_target_fixes_reads_back_and_a_target_that_fixes_none_states_nothing() {
+    let mut unit = common::description("k", "lib", &["gpu", "host"], None);
+    let before = unit.to_json();
+    assert!(
+        !before.contains("\"team\"") && !before.contains("\"block\":256"),
+        "{before}"
+    );
+    unit.targets[0].1.block = codec::json::parse("256").unwrap();
+    unit.targets[0].1.team = codec::json::parse(r#"{"threads":256,"lanes":8,"warps":1}"#).unwrap();
+    let text = unit.to_json();
+    assert_eq!(text.matches("\"block\":256").count(), 1, "{text}");
+    let read = Description::from_json(&text).unwrap();
+    assert_eq!(read.to_json(), text);
+    assert!(matches!(read.targets[1].1.block, codec::json::J::Null));
+    assert_eq!(read.targets[0].1.team, unit.targets[0].1.team);
+}
+
+#[test]
 fn an_eight_byte_address_width_reads_back() {
     let mut unit = common::description("k", "lib", &["host"], None);
     unit.address_bytes = 8;

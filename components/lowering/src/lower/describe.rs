@@ -55,10 +55,35 @@ pub fn fill(request: &KernelRequest, units: &mut [UnitAnswer]) {
         .iter()
         .zip(requests)
         .flat_map(|(range, own)| range.clone().map(move |at| (at, own)))
-        .map(|(at, own)| describe(&units[at].meta, own, &family, true))
+        .map(|(at, own)| {
+            let mut described = describe(&units[at].meta, own, &family, true);
+            states_launch(&mut described, &units[at]);
+            described
+        })
         .collect();
     for (unit, description) in units.iter_mut().zip(described) {
         unit.description = Some(description.to_json());
+    }
+}
+
+/// The launch of the unit on the target of its library: the threads of a block and the team of a form only that library writes.
+/// The cut the targets share holds neither.
+fn states_launch(description: &mut Description, unit: &UnitAnswer) {
+    for (_, entry) in &mut description.targets {
+        if unit.meta.launch.block > 0 {
+            entry.block = number(unit.meta.launch.block);
+        }
+        if let Some(form) = &unit.own_form {
+            entry.team = object(
+                [
+                    ("threads", form.block),
+                    ("lanes", form.lanes),
+                    ("warps", form.warps),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), number(value))),
+            );
+        }
     }
 }
 
@@ -1294,9 +1319,6 @@ fn launch(meta: &UnitMeta) -> J {
         };
         members.push(("index_set".into(), J::Obj(set.into())));
     }
-    if l.block > 0 {
-        members.push(("block".into(), number(l.block)));
-    }
     J::Obj(members.into())
 }
 
@@ -1336,6 +1358,8 @@ fn target_entry(record: &TargetRecord) -> TargetEntry {
             .as_ref()
             .map_or(J::Null, |t| value_of(&t.put())),
         facts: J::Obj(facts),
+        block: J::Null,
+        team: J::Null,
         built: None,
     }
 }

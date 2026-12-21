@@ -41,6 +41,8 @@ pub fn target_entry(entry: &str) -> TargetEntry {
         thread_box: parse(r#"{"axis":0,"T":128,"stride":1}"#).unwrap(),
         steps_reverse: J::Null,
         facts: parse(r#"{"compiler":"cc 1","image_size":4096}"#).unwrap(),
+        block: J::Null,
+        team: J::Null,
         built: None,
     }
 }
