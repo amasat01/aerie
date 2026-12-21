@@ -70,7 +70,11 @@ leg_clippy() {
 leg_test() {
   build_env || return 1
   cargo test --release -j "$JOBS" --workspace --no-fail-fast -- --nocapture >"$out" 2>&1
-  rc=$?; n=$(passed); grep -E "FAILED|panicked|^error" "$out" | head -5
+  rc=$?; n=$(passed)
+  # the tests that failed, whatever panics other tests state on purpose: their count and the first one's name
+  failed=$(grep -cE '^test .* \.\.\. FAILED$' "$out")
+  [ "$failed" -eq 0 ] || echo "FAILED: $failed test(s), the first is $(grep -E '^test .* \.\.\. FAILED$' "$out" | head -1 | sed -E 's/^test (.*) \.\.\. FAILED$/\1/')"
+  grep -E "^error" "$out" | head -3
   files=; empty=
   for dir in $(git ls-files | grep -E '/tests/[^/]+\.rs$' | sed 's|/tests/[^/]*$||' | sort -u); do
     pkg=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$dir/Cargo.toml" | head -1)

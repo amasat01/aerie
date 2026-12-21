@@ -105,17 +105,98 @@ fn the_entry_of_the_warp_text_binds_the_slots_alone_and_beside_a_host() {
         .find(|call| call.name == "fill_mask_device")
         .unwrap();
     let mut wrong = vec![];
-    for beside in [false, true] {
+    {
         for form in [WideForm::Auto, WideForm::Team, WideForm::Thread] {
             let mut request = typed::request_for(&call, Target::Device, true);
             request.settings.wide_form = form;
-            if beside {
-                request.companions = vec!["host".into()];
-                request.writers = vec![("host".into(), typed::writer_of("host"))];
-            }
             let answer = typed::run(&call, &request).unwrap();
-            wrong.extend(agree(&format!("beside a host {beside}, {form:?}"), &answer));
+            wrong.extend(agree(&format!("{form:?}"), &answer));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_entry_of_every_text_of_the_values_only_eigen_solve_binds_the_slots_of_its_unit() {
+    let call = typed::eigh_values_32();
+    let mut wrong = vec![];
+    for target in [Target::Device, Target::Host] {
+        let request = typed::request_for(&call, target, true);
+        let answer = typed::run_on(&call, &request, Some("sm_75")).unwrap();
+        wrong.extend(agree(&format!("{target:?}"), &answer));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The planes the text of `answer`'s units takes beyond those their description states a caller binds are the planes it states the
+/// door makes, in the order of the slot table; the planes the door made are returned.
+fn door_planes_of(
+    name: &str,
+    answer: &aerie_lowering::lower::request::KernelAnswer,
+) -> Vec<String> {
+    let mut wrong = vec![];
+    let mut made = vec![];
+    for unit in &answer.units {
+        let Some(description) = &unit.description else {
+            continue;
+        };
+        let parsed = aether_contract::json::Contract::parse(description)
+            .unwrap()
+            .0;
+        let names = |member: &str| -> Vec<String> {
+            parsed
+                .get(member)
+                .map(|list| {
+                    list.arr()
+                        .iter()
+                        .map(|item| match item.arr() {
+                            [_, plane] => plane.str().unwrap_or_default().to_string(),
+                            _ => item.str().unwrap_or_default().to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (stated, door) = (names("arg_spec"), names("door_made"));
+        made.extend(door.clone());
+        for text in &unit.texts {
+            let bound = bound_by(&text.text, &text.entry);
+            let caller: Vec<String> = bound
+                .iter()
+                .filter(|n| !door.contains(n))
+                .cloned()
+                .collect();
+            if caller != stated || !door.iter().all(|n| bound.contains(n)) {
+                wrong.push(format!(
+                    "{name}: {} takes {bound:?}; the description states {stated:?} and the door {door:?}",
+                    unit.meta.name
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    made
+}
+
+/// What a caller binds and what the door makes are the planes the text's entry takes, none unstated.
+#[test]
+fn the_entry_of_every_text_takes_the_planes_the_description_states_a_caller_binds_and_the_door_makes(
+) {
+    for call in typed::calls() {
+        assert_eq!(
+            door_planes_of(&call.name, &typed::lowered(&call, true)),
+            Vec::<String>::new()
+        );
+    }
+    let call = typed::calls()
+        .into_iter()
+        .find(|c| c.name == "square_over_c_host")
+        .unwrap();
+    let answer = typed::lowered_after(&call, &|members| {
+        let kind = r#"{"guard":"Default","active_set":false,"lanes":{"bits":64,"prefix":false},"sink":"Plain"}"#;
+        members.retain(|(name, _)| name != "kind");
+        members.push(("kind".into(), aether_contract::json::Contract::parse(kind).unwrap().0));
+    })
+    .unwrap();
+    assert_eq!(door_planes_of(&call.name, &answer), ["active_fault"]);
 }

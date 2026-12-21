@@ -205,6 +205,7 @@ fn describe(
         declared_members(meta, request, &declared, &mut kept);
     }
     kept.extend(classify_index_planes(meta));
+    kept.extend(door_made(slots, request));
     if let Some(tag) = &request.derivative {
         kept.push(("derivative".into(), value_of(&tag.write())));
     }
@@ -670,6 +671,16 @@ fn kernel_wide_members(meta: &UnitMeta, family: &Family, kept: &mut Vec<(Cow<'st
     if let Some(cap) = chunk_cap.filter(|cap| *cap > 0) {
         kept.push(("scatter_chunks".into(), number(cap)));
     }
+}
+
+/// The planes the unit's entry takes that the door makes and binds itself: no table a caller binds from states them.
+fn door_made(slots: &[Slot], request: &KernelRequest) -> Option<(Cow<'static, str>, J)> {
+    let made: Vec<J> = slots
+        .iter()
+        .filter(|s| is_fault_cells(request, &s.name))
+        .map(|s| text(&s.name))
+        .collect();
+    (!made.is_empty()).then(|| ("door_made".into(), J::Arr(made.into())))
 }
 
 /// The `index_planes` of the unit that classifies a segmented group: the slots it binds that the group's selector reads (the
@@ -1360,6 +1371,7 @@ fn target_entry(record: &TargetRecord) -> TargetEntry {
         facts: J::Obj(facts),
         block: J::Null,
         team: J::Null,
+        plan: J::Null,
         built: None,
     }
 }

@@ -190,13 +190,10 @@ fn the_classify_unit_of_a_static_segmented_group_holds_the_record_of_its_own() {
 /// The two answers of a build of the call for the host and the device, and the merge of them as the door joins them: the device
 /// library leads and states the record the host lowers to.
 fn lowered_for_both(call: &typed::Call) -> (KernelAnswer, KernelAnswer, KernelAnswer) {
-    let mut lead = typed::request_for(call, Target::Device, false);
-    lead.companions = vec!["host".into()];
-    lead.writers = vec![("host".into(), typed::writer_of("host"))];
+    let lead = typed::request_for(call, Target::Device, false);
     let device = typed::run(call, &lead).unwrap_or_else(|why| panic!("device: {why}"));
     let mut beside = typed::request_for(call, Target::Host, false);
     beside.peer = Some(("cuda".into(), device.peer.clone().expect("a record")));
-    beside.writers = vec![("cuda".into(), typed::writer_of("cuda"))];
     let host = typed::run(call, &beside).unwrap_or_else(|why| panic!("host: {why}"));
     let answers = merge_input::input(&["cuda", "host"], &[&device.to_json(), &host.to_json()]);
     let merged = aerie_lowering::lower::merge(&answers)

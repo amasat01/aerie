@@ -9,7 +9,7 @@
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
 use aerie_lowering::lower::unit_meta::{SlotRole, SLOT_SHARED, UNIT_CHECKED};
-use aether_contract::json::Contract;
+use aether_contract::json::{Contract, Json};
 
 /// The fixture's lane kernel lowered over the set `lanes` states (a request member text), or as it is when none is given.
 fn lowered_over(lanes: Option<&str>) -> KernelAnswer {
@@ -71,9 +71,28 @@ fn a_caller_map_unit_declares_the_fault_cells_and_states_their_slot() {
             text.contains(&format!("compare_exchange_strong(hawk_unclaimed, {map})")),
             "{text}"
         );
-        // the description lists nothing the caller binds for the cells
-        let description = unit.description.as_deref().unwrap();
-        assert!(!description.contains("active_fault"), "{description}");
+        // the description lists nothing the caller binds for the cells and states them as the planes the door makes
+        let description = Contract::parse(unit.description.as_deref().unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(
+            description.get("door_made").map(Json::to_text).as_deref(),
+            Some(r#"["active_fault"]"#)
+        );
+        for member in [
+            "arg_spec",
+            "planes",
+            "plane_names",
+            "slots",
+            "arg_widths",
+            "arg_shapes",
+        ] {
+            let stated = description
+                .get(member)
+                .map(Json::to_text)
+                .unwrap_or_default();
+            assert!(!stated.contains("active_fault"), "{member}: {stated}");
+        }
     }
 }
 

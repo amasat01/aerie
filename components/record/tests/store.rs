@@ -199,6 +199,64 @@ fn a_published_build_states_its_library_its_loader_and_each_unit_with_its_build_
     assert_eq!(record.files[0].1, codec::sha256::hex(b"the set library"));
 }
 
+/// The publish of a build adds the members of the build to a target's record and keeps every member the lowering stated there: the
+/// block and team its library fixed and the plan it states in place of the shared description.
+#[test]
+fn a_publish_with_the_figures_of_a_build_keeps_the_block_the_team_and_the_plan_of_each_target() {
+    let root = common::fresh("stated");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let stated = r#""facts":{"compiler":"cc 1","image_size":4096},"block":256,"team":{"threads":256,"lanes":8,"warps":1},"plan":{"stages":[],"cells":["c"]}"#;
+    let text = inputs(&work).replacen(
+        r#""facts":{"compiler":"cc 1","image_size":4096}"#,
+        stated,
+        1,
+    );
+    assert!(
+        text.contains(r#""block":256"#),
+        "the inputs state the block"
+    );
+    let answer = publish(&text, &root).unwrap();
+    let place = PathBuf::from(
+        parse(&answer)
+            .unwrap()
+            .get("place")
+            .and_then(J::str)
+            .unwrap(),
+    );
+    let record = parse(&std::fs::read_to_string(place.join("published.json")).unwrap()).unwrap();
+    let units = record.get("units").unwrap().arr();
+    let kept = units
+        .iter()
+        .filter_map(|u| u.get("description")?.get("targets")?.get("dev"))
+        .filter(|t| t.get("block").is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(kept.len(), 1, "one record states the block");
+    let target = kept[0];
+    assert_eq!(target.get("block").map(emit), Some("256".into()));
+    assert_eq!(
+        target.get("team").map(emit),
+        Some(r#"{"threads":256,"lanes":8,"warps":1}"#.into())
+    );
+    assert_eq!(
+        target.get("plan").map(emit),
+        Some(r#"{"stages":[],"cells":["c"]}"#.into())
+    );
+    for member in [
+        "format",
+        "figures",
+        "measured",
+        "stated",
+        "seconds",
+        "complaint",
+    ] {
+        assert!(
+            target.get(member).is_some(),
+            "the build's {member} is added"
+        );
+    }
+}
+
 #[test]
 fn a_second_publish_of_one_key_writes_nothing_and_answers_the_first() {
     use std::os::unix::fs::MetadataExt;

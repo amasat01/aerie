@@ -15,7 +15,6 @@ mod typed;
 use aerie_lowering::aerie_h::ObTable;
 use aerie_lowering::lower::request::{KernelAnswer, KernelRequest};
 use aerie_replay::Target;
-use aether_contract::json::{Contract, Json};
 use raptor_ir::door::RX_OK;
 use std::ffi::{c_void, CString};
 use std::path::PathBuf;
@@ -112,14 +111,6 @@ fn table_of(path: &std::path::Path) -> &'static ObTable {
     }
 }
 
-/// The writer record the library of `table` states through its `writer` entry.
-fn writer_of(table: &ObTable) -> Json {
-    // SAFETY: the reply is the one `ask` prepares.
-    let answered = aerie_replay::ask(table, |reply| unsafe { (table.writer)(reply) });
-    assert_eq!(answered.status, RX_OK, "writer: {}", answered.text);
-    Contract::parse(&answered.text).expect("a writer record").0
-}
-
 /// The answer of the library of `table` to `request` over the nodes of the call's dump, loaded in a context of that library.
 fn lowered(table: &ObTable, call: &typed::Call, request: &KernelRequest) -> String {
     // SAFETY: the context comes from the table and is freed by it; the dump, the request and the handle buffer outlive the calls.
@@ -151,12 +142,8 @@ fn both(
     call: &typed::Call,
     device: impl Fn(&KernelRequest) -> String,
     host: impl Fn(&KernelRequest) -> String,
-    writers: [Json; 2],
 ) -> [String; 2] {
-    let [host_writer, device_writer] = writers;
-    let mut lead = typed::request_for(call, Target::Device, false);
-    lead.companions = vec!["host".into()];
-    lead.writers = vec![("host".into(), host_writer)];
+    let lead = typed::request_for(call, Target::Device, false);
     let lead_text = device(&lead);
     let record = KernelAnswer::from_json(&lead_text)
         .unwrap()
@@ -164,7 +151,6 @@ fn both(
         .expect("the leader states a record");
     let mut beside = typed::request_for(call, Target::Host, false);
     beside.peer = Some(("cuda".into(), record));
-    beside.writers = vec![("cuda".into(), device_writer)];
     [lead_text, host(&beside)]
 }
 
@@ -186,12 +172,7 @@ fn every_call_merges_the_same_across_separately_built_libraries_as_in_one_progra
     );
     let order = ["cuda", "host"];
     for call in &calls {
-        let apart = both(
-            call,
-            |r| lowered(cuda, call, r),
-            |r| lowered(cpu, call, r),
-            [writer_of(cpu), writer_of(cuda)],
-        );
+        let apart = both(call, |r| lowered(cuda, call, r), |r| lowered(cpu, call, r));
         let input = merge_input::input(&order, &[&apart[0], &apart[1]]);
         // SAFETY: the input is valid for its length and the reply is the one `ask` prepares.
         let merged = aerie_replay::ask(cpu, |reply| unsafe {
@@ -207,12 +188,7 @@ fn every_call_merges_the_same_across_separately_built_libraries_as_in_one_progra
                 .unwrap_or_else(|why| panic!("{}: {why}", call.name))
                 .to_json()
         };
-        let together = both(
-            call,
-            run,
-            run,
-            [typed::writer_of("host"), typed::writer_of("cuda")],
-        );
+        let together = both(call, run, run);
         let reference = aerie_lowering::lower::merge(&merge_input::input(
             &order,
             &[&together[0], &together[1]],

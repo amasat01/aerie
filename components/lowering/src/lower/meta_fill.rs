@@ -766,6 +766,7 @@ fn target_records(parts: &Parts, meta: &m::UnitMeta) -> Result<Vec<m::TargetReco
                 } else {
                     vec![]
                 },
+                plan: None,
             })
         })
         .collect::<Result<Vec<_>, Refusal>>()?;

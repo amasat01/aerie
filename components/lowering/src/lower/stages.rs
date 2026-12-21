@@ -73,8 +73,8 @@ pub(super) fn split(
     Ok(out)
 }
 
-/// The warp rows the build may take: those of the card for the build's scalar type when this library's writer writes the warp form
-/// and every other writer of the build does too (a host writes no warp), none otherwise. The card has already dropped a double row for a device whose FP64 rate is low.
+/// The warp rows this library's unit may take: those of the card for the build's scalar type when this library's writer writes the
+/// warp form, none otherwise. The card has already dropped a double row for a device whose FP64 rate is low.
 fn warp_rows(request: &KernelRequest, card: &BuildNumbers) -> Result<Vec<WarpEntry>, Refusal> {
     let scalar = match request.scalar {
         Scalar::Float32 => "float32",
@@ -82,7 +82,7 @@ fn warp_rows(request: &KernelRequest, card: &BuildNumbers) -> Result<Vec<WarpEnt
         Scalar::Banded => return Ok(vec![]),
     };
     let writers = request.build_writers()?;
-    if !(writers.own_warp_form && writers.all_warp_form) {
+    if !writers.own_warp_form {
         return Ok(vec![]);
     }
     let fits = |row: &&WarpEntry| row.scalar == scalar;
@@ -182,7 +182,7 @@ fn one_unit(
     }
 }
 
-/// Whether wide values are placed in scratch planes for the body: when a target is the device (a fused group is never placed), else
+/// Whether wide values are placed in scratch planes for the body: when this library's writer writes one sample per thread (a fused group is never placed), else
 /// when the host runs its loops interchanged, which a target that writes one sample at a time never does. The body is given with
 /// whether it is a fused group.
 fn placement_wanted(
@@ -191,7 +191,7 @@ fn placement_wanted(
     cards: &Cards,
     (member, fused): (&Member, bool),
 ) -> Result<bool, Refusal> {
-    let device = request.build_writers()?.any_sample_per_thread && !fused;
+    let device = request.build_writers()?.own_sample_per_thread && !fused;
     let asked = (request.kernel_index_width()?, cards.interchanged_loops);
     Ok(device || (cards.deciding.interchanges_loops && interchanged(ctx, member, asked)?))
 }

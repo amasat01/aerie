@@ -43,6 +43,7 @@ pub fn target_entry(entry: &str) -> TargetEntry {
         facts: parse(r#"{"compiler":"cc 1","image_size":4096}"#).unwrap(),
         block: J::Null,
         team: J::Null,
+        plan: J::Null,
         built: None,
     }
 }

@@ -147,6 +147,7 @@ fn targets_of(table: &StepsTable) -> Vec<TargetRecord> {
                 number("ptx_isa", 85),
                 text("range_function", "u_range"),
             ],
+            plan: None,
         },
         TargetRecord {
             key: "host".into(),
@@ -160,6 +161,7 @@ fn targets_of(table: &StepsTable) -> Vec<TargetRecord> {
             realisations: vec![ScratchRealisation::Plane, ScratchRealisation::Local],
             steps_reverse: Some(table.clone()),
             facts: vec![],
+            plan: None,
         },
     ]
 }

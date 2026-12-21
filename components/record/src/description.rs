@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 /// The members the lowering renders as the binder reads them today, under their names and meanings; their values are the
 /// lowering's to fill and the binder's to read, and the record carries them as given.
-pub const KEPT: [&str; 63] = [
+pub const KEPT: [&str; 64] = [
     "exec_access",
     "exec_op",
     "scalar_type",
@@ -72,6 +72,7 @@ pub const KEPT: [&str; 63] = [
     "slots",
     "scatter_chunks",
     "derived",
+    "door_made",
 ];
 
 /// What a build made of a unit for one target: written by the publish of the build, absent before it.
@@ -107,6 +108,10 @@ pub struct TargetEntry {
     pub block: J,
     /// The team of that block, `{threads, lanes, warps}` (`null` for none).
     pub team: J,
+    /// What this target's unit is where the target's library lowers it differently from the shared description: the members of
+    /// the description that this target states in place of the shared ones (its stage list, its units, its scratch), `null` when the
+    /// shared description is the target's own.
+    pub plan: J,
     /// What the build made, once the unit is built.
     pub built: Option<Built>,
 }
@@ -129,7 +134,15 @@ pub struct Description {
 }
 
 /// The members a target's record states before a build.
-const TARGET_MEMBERS: [&str; 6] = ["entry", "box", "steps_reverse", "facts", "block", "team"];
+const TARGET_MEMBERS: [&str; 7] = [
+    "entry",
+    "box",
+    "steps_reverse",
+    "facts",
+    "block",
+    "team",
+    "plan",
+];
 /// The members the publish of a build adds to a target's record.
 const BUILT_MEMBERS: [&str; 6] = [
     "format",
@@ -234,7 +247,11 @@ impl TargetEntry {
             ("steps_reverse".into(), self.steps_reverse.clone()),
             ("facts".into(), self.facts.clone()),
         ];
-        for (name, value) in [("block", &self.block), ("team", &self.team)] {
+        for (name, value) in [
+            ("block", &self.block),
+            ("team", &self.team),
+            ("plan", &self.plan),
+        ] {
             if !matches!(value, J::Null) {
                 members.push((name.into(), value.clone()));
             }
@@ -311,6 +328,7 @@ impl TargetEntry {
             facts,
             block: member("block").cloned().unwrap_or(J::Null),
             team: member("team").cloned().unwrap_or(J::Null),
+            plan: member("plan").cloned().unwrap_or(J::Null),
             built,
         })
     }

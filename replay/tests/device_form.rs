@@ -8,9 +8,59 @@
 
 mod merge_input;
 mod typed;
-use aerie_lowering::lower::request::{KernelAnswer, WideForm};
+use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, UnitAnswer, WideForm};
+use aerie_lowering::lower::unit_meta::Wire;
 use aerie_replay::Target;
 use aether_contract::json::{Contract, Json};
+
+/// The device the eigen solve is split for: one whose warp rows the card lists.
+const ARCH: &str = "sm_75";
+
+/// The host library lowers a call beside a device, as the library of a build of both: the leading device library states the cut.
+fn host_beside_a_device(call: &typed::Call) -> Result<KernelAnswer, String> {
+    let lead = typed::request_for(call, Target::Device, true);
+    let lead = typed::run(call, &lead)?;
+    let mut request = typed::request_for(call, Target::Host, true);
+    request.peer = lead.peer.map(|record| ("cuda".to_string(), record));
+    typed::run(call, &request)
+}
+
+/// The host text of a build with a device is the host text of the host alone: what a device writer places is no business of the
+/// host library, which places for its own text from its own card.
+#[test]
+fn the_host_text_beside_a_device_is_the_host_text_alone_for_every_call_of_the_fixture() {
+    let mut differ = vec![];
+    for call in typed::calls() {
+        let alone = typed::run(&call, &typed::request_for(&call, Target::Host, true)).unwrap();
+        let beside = host_beside_a_device(&call).unwrap();
+        if texts(&alone) != texts(&beside) {
+            differ.push(call.name.clone());
+        }
+    }
+    assert!(
+        differ.is_empty(),
+        "the host text differs beside a device for {differ:?}"
+    );
+}
+
+/// A request that still states the writers of its companions or the companions is refused by the member: no library reads
+/// another's record.
+#[test]
+fn a_request_stating_writers_or_companions_is_refused_by_the_member() {
+    let call = typed::calls()
+        .into_iter()
+        .find(|c| c.name == KERNEL)
+        .unwrap();
+    let good = typed::request_for(&call, Target::Device, true).to_json();
+    for (member, value) in [
+        ("companions", r#"["host"]"#),
+        ("writers", r#"{"host":"{}"}"#),
+    ] {
+        let text = good.replacen('{', &format!("{{\"{member}\":{value},"), 1);
+        let why = KernelRequest::from_json(&text).expect_err("refused").reason;
+        assert!(why.contains(&format!("request key {member}")), "{why}");
+    }
+}
 
 /// The plain wide kernel the fixture lowers for the device, which the device writes as a warp per lane when it is alone.
 const KERNEL: &str = "fill_mask_device";
@@ -25,15 +75,11 @@ fn answer(target: Target, beside: bool, form: WideForm) -> Result<KernelAnswer, 
     request.settings.wide_form = form;
     if beside {
         match target {
-            Target::Device => {
-                request.companions = vec!["host".into()];
-                request.writers = vec![("host".into(), typed::writer_of("host"))];
-            }
+            Target::Device => {}
             Target::Host => {
                 // the leading library states the cut the host library lowers to
                 let lead = answer(Target::Device, true, WideForm::Auto)?;
                 request.peer = lead.peer.map(|record| ("cuda".to_string(), record));
-                request.writers = vec![("cuda".into(), typed::writer_of("cuda"))];
             }
         }
     }
@@ -190,6 +236,231 @@ fn the_merged_answer_states_the_block_in_the_record_of_the_device_and_in_the_met
     }
 }
 
+/// What the library of `target` answers to the values-only eigen solve of 32 rows in float32 for a device of architecture `ARCH`,
+/// alone or as a library of a build beside the other target.
+fn eigh(target: Target, beside: bool) -> Result<KernelAnswer, String> {
+    let call = typed::eigh_values_32();
+    let mut request = typed::request_for(&call, target, true);
+    if beside {
+        match target {
+            Target::Device => {}
+            Target::Host => {
+                let lead = eigh(Target::Device, true)?;
+                request.peer = lead.peer.map(|record| ("cuda".to_string(), record));
+            }
+        }
+    }
+    typed::run_on(&call, &request, Some(ARCH))
+}
+
+fn unit_names(answer: &KernelAnswer) -> Vec<String> {
+    answer.units.iter().map(|u| u.meta.name.clone()).collect()
+}
+
+/// The units the device splits the values-only eigen solve into do not depend on a host writer beside it.
+#[test]
+fn the_stages_of_the_device_are_the_same_beside_a_host_writer_and_alone() {
+    let alone = eigh(Target::Device, false).unwrap();
+    assert!(
+        unit_names(&alone).len() > 1,
+        "the device splits the solve into stages alone"
+    );
+    let beside = eigh(Target::Device, true).unwrap();
+    assert_eq!(unit_names(&beside), unit_names(&alone));
+    assert_eq!(texts(&beside), texts(&alone));
+}
+
+/// The answers of the two libraries of the build merge: the device states its stages, the host its one unit.
+#[test]
+fn the_answers_of_a_device_that_splits_and_a_host_that_does_not_merge() {
+    let device = eigh(Target::Device, true).unwrap();
+    let host = eigh(Target::Host, true).unwrap();
+    let both = [device.to_json(), host.to_json()];
+    let both: Vec<&str> = both.iter().map(String::as_str).collect();
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &both)).unwrap();
+    let merged = KernelAnswer::from_json(&merged).unwrap();
+    let names = unit_names(&merged);
+    for unit in unit_names(&device).iter().chain(&unit_names(&host)) {
+        assert!(
+            names.contains(unit),
+            "the merged answer has {unit}: {names:?}"
+        );
+    }
+}
+
+/// The merge of the answers of the splitting device and the host that does not.
+fn eigh_merged() -> (KernelAnswer, KernelAnswer, KernelAnswer) {
+    let device = eigh(Target::Device, true).unwrap();
+    let host = eigh(Target::Host, true).unwrap();
+    let both = [device.to_json(), host.to_json()];
+    let both: Vec<&str> = both.iter().map(String::as_str).collect();
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &both)).unwrap();
+    (device, host, KernelAnswer::from_json(&merged).unwrap())
+}
+
+fn described(unit: &UnitAnswer) -> Json {
+    Contract::parse(&unit.description.clone().unwrap())
+        .unwrap()
+        .0
+}
+
+/// The description of the entry unit states what a caller binds at its top level, as the host that does not split states it, and
+/// the plan of the splitting device in its own record; the host's record states none.
+#[test]
+fn the_entry_states_the_caller_surface_and_the_stage_plan_of_the_device() {
+    let (_, host, merged) = eigh_merged();
+    let entry = merged
+        .units
+        .iter()
+        .find(|u| u.meta.name == "la_eigh_values_32")
+        .unwrap();
+    let (shown, alone) = (described(entry), described(&host.units[0]));
+    for member in ["planes", "arg_spec", "slots", "mutables", "planes_written"] {
+        assert_eq!(
+            shown.get(member).map(Json::to_text),
+            alone.get(member).map(Json::to_text),
+            "{member} is the caller's"
+        );
+    }
+    assert!(
+        shown.get("stages").is_none(),
+        "the stage list is the plan's"
+    );
+    let targets = shown.get("targets").unwrap();
+    let plan = targets
+        .get("cuda")
+        .and_then(|t| t.get("plan"))
+        .expect("the plan of the device");
+    for member in ["stages", "source", "cells", "exec_access"] {
+        assert!(
+            plan.get(member).is_some(),
+            "the plan of the device states {member}"
+        );
+    }
+    let host_plan = targets.get("host").and_then(|t| t.get("plan"));
+    for member in ["stages", "source", "cells"] {
+        assert!(
+            host_plan.and_then(|p| p.get(member)).is_none(),
+            "the host's plan states no {member}"
+        );
+    }
+}
+
+/// Each library embeds the unit as its own plan states it, and the build ask of the unit carries the meta of its target.
+#[test]
+fn each_library_embeds_the_units_it_lists_as_its_own_plan_states_them() {
+    let (device, host, merged) = eigh_merged();
+    let entry = merged
+        .units
+        .iter()
+        .find(|u| u.meta.name == "la_eigh_values_32")
+        .unwrap();
+    let slots = |meta: &aerie_lowering::lower::unit_meta::UnitMeta| -> Vec<String> {
+        meta.body.slots.iter().map(|s| s.name.clone()).collect()
+    };
+    assert_eq!(
+        slots(&entry.meta.for_target("cuda")),
+        slots(&device.units[1].meta)
+    );
+    assert_eq!(
+        slots(&entry.meta.for_target("host")),
+        slots(&host.units[0].meta)
+    );
+    assert_ne!(
+        slots(&entry.meta.for_target("cuda")),
+        slots(&entry.meta.for_target("host"))
+    );
+    let keys: Vec<&str> = merged
+        .meta_sources
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    assert_eq!(keys, ["cuda", "host"]);
+    let source = |key: &str| {
+        merged
+            .meta_sources
+            .iter()
+            .find(|(k, _)| k == key)
+            .unwrap()
+            .1
+            .clone()
+    };
+    assert!(source("cuda").contains("la_eigh_values_32_source"));
+    assert!(!source("host").contains("la_eigh_values_32_source"));
+    assert_eq!(merged.meta_source, source("cuda"));
+    for call in &merged.builds {
+        if call.unit == "la_eigh_values_32" {
+            let meta = call.ask.get("meta").unwrap().to_text();
+            let want = entry
+                .meta
+                .for_target(call.ask.get("key").unwrap().str().unwrap())
+                .put()
+                .to_text();
+            assert_eq!(
+                meta, want,
+                "the build ask of the unit carries its target's meta"
+            );
+        }
+    }
+    assert!(merged.builds.iter().all(
+        |c| c.unit != "la_eigh_values_32_2" || c.ask.get("key").unwrap().str() == Some("cuda")
+    ));
+}
+
+/// What a caller binds is proven equal by member group: a library whose description states another value is refused by the member.
+#[test]
+fn a_description_that_differs_in_what_a_caller_binds_is_refused_by_the_member() {
+    let device = answer(Target::Device, true, WideForm::Auto).unwrap();
+    let host = answer(Target::Host, true, WideForm::Auto).unwrap();
+    let merge = |host: &KernelAnswer| {
+        let both = [device.to_json(), host.to_json()];
+        let both: Vec<&str> = both.iter().map(String::as_str).collect();
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &both))
+    };
+    merge(&host).expect("the answers of one cut merge");
+    let groups = [
+        (
+            "address_bytes",
+            "\"address_bytes\":4",
+            "\"address_bytes\":8",
+        ),
+        ("planes", "\"planes\":[", "\"planes\":[\"0extra\","),
+        (
+            "arg_spec",
+            "\"arg_spec\":[",
+            "\"arg_spec\":[[\"plane_in\",\"extra\"],",
+        ),
+        (
+            "slot_shapes",
+            "\"slot_shapes\":{",
+            "\"slot_shapes\":{\"extra\":[],",
+        ),
+        ("kernel", "\"kernel\":\"", "\"kernel\":\"x"),
+        (
+            "reads_first",
+            "\"reads_first\":[",
+            "\"reads_first\":[\"0extra\",",
+        ),
+    ];
+    for (member, from, to) in groups {
+        let mut changed = host.clone();
+        let text = changed.units[0].description.clone().unwrap();
+        assert!(text.contains(from), "{member}: the description states it");
+        changed.units[0].description = Some(text.replacen(from, to, 1));
+        let why = merge(&changed).expect_err(member).reason;
+        assert!(
+            why.contains(member) && why.contains("differ"),
+            "{member}: {why}"
+        );
+    }
+    let mut changed = host.clone();
+    changed.units[0].meta.address_bytes = 8;
+    let why = merge(&changed).unwrap_err().reason;
+    assert!(why.contains("address_bytes"), "{why}");
+}
+
 #[test]
 fn the_shared_description_is_the_same_whatever_the_form() {
     let alone = answer(Target::Device, false, WideForm::Auto).unwrap();
@@ -202,10 +473,11 @@ fn the_shared_description_is_the_same_whatever_the_form() {
         shared(&alone),
         "asking the form states the same cut"
     );
+    let host_alone = answer(Target::Host, false, WideForm::Auto).unwrap();
     assert_eq!(
         shared(&host),
-        shared(&alone),
-        "the host library states the same cut"
+        shared(&host_alone),
+        "the host library states what it states alone, whatever the device places"
     );
 }
 
@@ -218,4 +490,293 @@ fn wide_form_team_beside_a_host_is_refused_by_the_host_card_only() {
         why.contains(r#"wide_form "team" is not one the target "host" builds"#),
         "{why}"
     );
+}
+
+/// The samples the launch the door derives from the stage's team covers: blocks of `ceil(n / (lanes * warps))`, each serving
+/// `lanes * warps` samples (the grid of a team stage over lanes).
+fn covered_by(team_lanes: i64, team_warps: i64, samples: i64) -> i64 {
+    let per_block = team_lanes * team_warps;
+    (samples + per_block - 1) / per_block * per_block
+}
+
+/// A unit written as a warp per lane states, in the record of its target and in the stage of its meta, the one team its text was
+/// written for, and the launch the door derives from the meta covers every sample the caller binds.
+#[test]
+fn the_team_a_warp_text_was_written_for_is_the_team_of_its_stage_and_of_its_target_and_covers_the_samples(
+) {
+    let mut warp_units = 0;
+    let mut wrong = vec![];
+    for call in typed::calls() {
+        for form in [WideForm::Auto, WideForm::Team] {
+            let mut request = typed::request_for(&call, Target::Device, true);
+            request.settings.wide_form = form;
+            let Ok(answer) = typed::run(&call, &request) else {
+                continue;
+            };
+            for unit in &answer.units {
+                let record = described(unit);
+                let Some(team) = record
+                    .get("targets")
+                    .and_then(|t| t.get("cuda"))
+                    .and_then(|t| t.get("team"))
+                else {
+                    continue;
+                };
+                warp_units += 1;
+                let number = |member: &str| team.get(member).and_then(Json::int);
+                let (block, lanes, warps) = (number("threads"), number("lanes"), number("warps"));
+                let stage = unit.meta.stages.iter().find_map(|s| s.team.as_ref());
+                let what = format!("{} {form:?} {}", call.name, unit.meta.name);
+                let Some(stage) = stage else {
+                    wrong.push(format!(
+                        "{what}: the stage states no team, the record states {team:?}"
+                    ));
+                    continue;
+                };
+                let stated = (
+                    Some(stage.threads * stage.warps),
+                    Some(stage.lanes),
+                    Some(stage.warps),
+                );
+                if stated != (block, lanes, warps) {
+                    wrong.push(format!(
+                        "{what}: the stage runs {stated:?}, the record states {:?}",
+                        (block, lanes, warps)
+                    ));
+                }
+                if unit.meta.launch.block != stage.threads * stage.warps {
+                    wrong.push(format!(
+                        "{what}: the launch block is {}",
+                        unit.meta.launch.block
+                    ));
+                }
+                for samples in [1, 7, 64, 2048, 100_001] {
+                    if covered_by(stage.lanes, stage.warps, samples) < samples {
+                        wrong.push(format!("{what}: {samples} samples are not covered"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        warp_units > 0,
+        "a call of the fixture is written as a warp per lane"
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The cells of a description, by name, with whether each is the runtime's own (a cell only the stages of a text pass between
+/// themselves).
+fn cells_of(description: &Json) -> Vec<(String, bool)> {
+    match description.get("cells") {
+        Some(Json::Obj(cells)) => cells
+            .iter()
+            .map(|(name, cell)| (name.clone(), cell.get("internal").is_some()))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+/// A cell only the stages of one text pass between themselves is that text's: it is in the plan of its target, and no cell on
+/// the caller surface is one that a target does not expose to a caller.
+#[test]
+fn no_cell_of_the_caller_surface_is_one_a_target_keeps_between_its_stages() {
+    let mut wrong = vec![];
+    let mut between = 0;
+    for call in typed::calls() {
+        let device = typed::run(&call, &typed::request_for(&call, Target::Device, true)).unwrap();
+        let host = host_beside_a_device(&call).unwrap();
+        let both = [device.to_json(), host.to_json()];
+        let both: Vec<&str> = both.iter().map(String::as_str).collect();
+        let merged =
+            aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &both)).unwrap();
+        for unit in &KernelAnswer::from_json(&merged).unwrap().units {
+            let shown = described(unit);
+            let on_surface = cells_of(&shown);
+            let mut internal: Vec<String> = on_surface
+                .iter()
+                .filter(|c| c.1)
+                .map(|c| c.0.clone())
+                .collect();
+            if let Some(Json::Obj(targets)) = shown.get("targets") {
+                for (_, target) in targets {
+                    let own = target.get("plan").map(cells_of).unwrap_or_default();
+                    internal.extend(own.into_iter().filter(|c| c.1).map(|c| c.0));
+                }
+            }
+            between += internal.len();
+            for (name, _) in &on_surface {
+                if internal.contains(name) {
+                    wrong.push(format!(
+                        "{}: {}: {name} is on the surface",
+                        call.name, unit.meta.name
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        between > 0,
+        "a call of the fixture has a cell between stages"
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The merge of the answers of a device whose card is known and a host beside it: what the card gives only the device (its
+/// operation counts, its placement marks) is each target's own, so no call of the fixture is refused for it.
+#[test]
+fn a_device_with_a_known_card_and_a_host_beside_it_merge_for_every_call_of_the_fixture() {
+    let mut refused = vec![];
+    let mut own = 0;
+    for call in typed::calls().into_iter().chain(typed::finishing_calls()) {
+        let lead = typed::request_for(&call, Target::Device, true);
+        let device = typed::run_on(&call, &lead, Some(ARCH)).unwrap();
+        let mut request = typed::request_for(&call, Target::Host, true);
+        request.peer = device
+            .peer
+            .clone()
+            .map(|record| ("cuda".to_string(), record));
+        let host = typed::run_on(&call, &request, None).unwrap();
+        let merge = |host: &KernelAnswer| {
+            let both = [device.to_json(), host.to_json()];
+            let both: Vec<&str> = both.iter().map(String::as_str).collect();
+            aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &both))
+        };
+        // what a caller binds still has to agree: a host that binds one more plane is refused by the member
+        if typed::finishing_calls().iter().any(|c| c.name == call.name) {
+            let mut stranger = host.clone();
+            let unit = &mut stranger.units[0];
+            let text = unit.description.clone().unwrap();
+            unit.description = Some(text.replacen("\"planes\":[", "\"planes\":[\"0extra\",", 1));
+            let why = merge(&stranger).expect_err(&call.name).reason;
+            assert!(
+                why.contains("planes") && why.contains("differ"),
+                "{}: {why}",
+                call.name
+            );
+        }
+        match merge(&host) {
+            Err(why) => refused.push(format!("{}: {}", call.name, why.reason)),
+            Ok(merged) => {
+                for unit in &KernelAnswer::from_json(&merged).unwrap().units {
+                    let shown = described(unit);
+                    let plan = shown
+                        .get("targets")
+                        .and_then(|t| t.get("host"))
+                        .and_then(|t| t.get("plan"));
+                    own += ["step_ops", "fp64_ops_ir", "entry_counts_finished"]
+                        .iter()
+                        .filter(|member| plan.is_some_and(|p| p.get(member).is_some()))
+                        .count();
+                }
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+    assert!(own > 0, "a unit states a count only its device card gives");
+}
+
+/// The members of a description the merge states for the library that loads the unit, whatever else the build holds.
+const STATED_BY_THE_MERGE: [&str; 3] = ["loads", "dispatch_costs", "targets"];
+
+/// `value` without the members the merge states for the library that loads the unit, at any depth (a stage's own description
+/// states them too).
+fn without_stated_by_the_merge(value: &Json) -> Json {
+    match value {
+        Json::Arr(items) => Json::Arr(items.iter().map(without_stated_by_the_merge).collect()),
+        Json::Obj(members) => Json::Obj(
+            members
+                .iter()
+                .filter(|(name, _)| !STATED_BY_THE_MERGE.contains(&name.as_str()))
+                .map(|(name, member)| (name.clone(), without_stated_by_the_merge(member)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The members of `description` a reader of the target `id` sees: the top level, each overlaid by the target's plan.
+fn effective(description: &Json, id: &str) -> Vec<(String, String)> {
+    let Json::Obj(top) = description else {
+        return vec![];
+    };
+    let plan = description
+        .get("targets")
+        .and_then(|t| t.get(id))
+        .and_then(|t| t.get("plan"));
+    let mut members: Vec<(String, String)> = top
+        .iter()
+        .filter(|(name, _)| !STATED_BY_THE_MERGE.contains(&name.as_str()))
+        .map(|(name, member)| {
+            let held = plan.and_then(|p| p.get(name)).unwrap_or(member);
+            (name.clone(), without_stated_by_the_merge(held).to_text())
+        })
+        .collect();
+    if let Some(Json::Obj(own)) = plan {
+        for (name, member) in own {
+            if !members.iter().any(|(held, _)| held == name) {
+                members.push((name.clone(), without_stated_by_the_merge(member).to_text()));
+            }
+        }
+    }
+    members.sort();
+    members
+}
+
+/// What a target states of a unit is what its library states of it built alone, member by member, whoever else is in the build:
+/// the plan of a target is taken from its own answer, before anything is left off the surface.
+#[test]
+fn the_plan_of_every_target_of_a_two_target_build_is_the_plan_of_that_target_built_alone() {
+    let mut differ = vec![];
+    let mut units = 0;
+    for call in typed::calls().into_iter().chain(typed::finishing_calls()) {
+        let lead = typed::request_for(&call, Target::Device, true);
+        let device = typed::run_on(&call, &lead, Some(ARCH)).unwrap();
+        let host_alone = typed::request_for(&call, Target::Host, true);
+        let host_alone = typed::run_on(&call, &host_alone, None).unwrap();
+        let mut beside = typed::request_for(&call, Target::Host, true);
+        beside.peer = device
+            .peer
+            .clone()
+            .map(|record| ("cuda".to_string(), record));
+        let host = typed::run_on(&call, &beside, None).unwrap();
+        let both = [device.to_json(), host.to_json()];
+        let both: Vec<&str> = both.iter().map(String::as_str).collect();
+        let merged =
+            aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &both)).unwrap();
+        let merged = KernelAnswer::from_json(&merged).unwrap();
+        for (id, alone) in [("cuda", &device), ("host", &host_alone)] {
+            for unit in &alone.units {
+                let Some(joined) = merged.units.iter().find(|u| u.meta.name == unit.meta.name)
+                else {
+                    differ.push(format!(
+                        "{}: {} is not in the merge",
+                        call.name, unit.meta.name
+                    ));
+                    continue;
+                };
+                units += 1;
+                let (own, together) = (
+                    effective(&described(unit), id),
+                    effective(&described(joined), id),
+                );
+                for (name, member) in &own {
+                    let held = together.iter().find(|(n, _)| n == name).map(|(_, m)| m);
+                    // a unit that lists no target (the source of a split holds no text) has no plan to state a library's own
+                    // wide layout in: its launch is the leader's
+                    let planless = name == "launch"
+                        && described(joined)
+                            .get("targets")
+                            .map(Json::to_text)
+                            .as_deref()
+                            == Some("{}");
+                    if held != Some(member) && !planless {
+                        differ.push(format!("{}: {} on {id}: {name}", call.name, unit.meta.name));
+                    }
+                }
+            }
+        }
+    }
+    assert!(units > 0);
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
 }

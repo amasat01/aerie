@@ -270,15 +270,9 @@ pub struct KernelRequest {
     /// text always keeps its block (each device unit's image is a module of its own, and its layout self-check reads the block).
     /// No other part of any text changes.
     pub exports_block: bool,
-    /// The ids of the targets of the build that other libraries serve, which follow this library's cut (a library never lists its
-    /// own target).
-    pub companions: Vec<String>,
     /// The record the leading library of the build answered with, under the id of the target it serves, handed in unread: the cut
     /// and the numbers this library lowers to.
     pub peer: Option<(String, PeerRecord)>,
-    /// The writer record of each other library of the build (each companion and the leader), under the id of the target it serves:
-    /// the text that library's writer entry answers (the `writer` member of its facts answer), handed in unread as a JSON string.
-    pub writers: Vec<(String, Json)>,
     /// Kernel names the runtime reserves for its own units; a kernel or a derived kernel named after one is refused.
     pub reserved_names: Vec<String>,
     /// Every derived plane of the kernel and the plane it is derived from.
@@ -333,68 +327,12 @@ fn peer_read(json: &Json) -> Result<(String, PeerRecord), Refusal> {
     Ok((leader.clone(), PeerRecord::get(Some(record), "peer")?))
 }
 
-/// The writer record a member of `writers` carries as text; anything else is kept as given and refused as no record by the caller.
-fn record_of(text: &Json) -> Json {
-    match text {
-        Json::Str(record) => {
-            Contract::parse(record).map_or_else(|_| text.clone(), |parsed| parsed.0)
-        }
-        other => Json::Arr(vec![other.clone()]),
-    }
-}
-
 /// The stated property `name` of the writer record `record` of the library that serves `id`.
 fn property(record: &Json, id: &str, name: &str) -> Result<bool, Refusal> {
     match record.get(name) {
         Some(Json::Bool(value)) => Ok(*value),
         _ => Err(bad(format!("the writer record of {id} states no {name}"))),
     }
-}
-
-/// The writers member of a request: one writer record for each companion and for the leader, under its target id, as the text
-/// that library's writer entry answers (a JSON object, carried as a string), and none for any other id.
-fn writers_read(
-    json: Option<&Json>,
-    request: &KernelRequest,
-) -> Result<Vec<(String, Json)>, Refusal> {
-    let records = match json {
-        None => vec![],
-        Some(Json::Obj(members)) => members
-            .iter()
-            .map(|(id, text)| (id.clone(), record_of(text)))
-            .collect(),
-        Some(_) => return Err(wrong("writers", "not an object")),
-    };
-    let leader = request.peer.iter().map(|(id, _)| id);
-    for id in request.companions.iter().chain(leader) {
-        let role = if request.companions.contains(id) {
-            "companion"
-        } else {
-            "leader"
-        };
-        match records.iter().find(|(named, _)| named == id) {
-            None => {
-                return Err(bad(format!(
-                    "request key writers: the {role} {id} states no writer record"
-                )))
-            }
-            Some((_, Json::Obj(_))) => {}
-            Some(_) => {
-                return Err(bad(format!(
-                    "request key writers: the record of {id} is not a writer record (an object)"
-                )))
-            }
-        }
-    }
-    let named = |id: &String| {
-        request.companions.contains(id) || request.peer.as_ref().is_some_and(|(l, _)| l == id)
-    };
-    if let Some((stray, _)) = records.iter().find(|(id, _)| !named(id)) {
-        return Err(bad(format!(
-            "request key writers: {stray} is no companion or leader of the request"
-        )));
-    }
-    Ok(records)
 }
 
 /// The index width of a kernel that states none: such a kernel runs at most 2^31 - 1 samples.
@@ -432,28 +370,11 @@ impl KernelRequest {
         let own = own
             .get("writer")
             .ok_or_else(|| bad("the facts answer states no writer"))?;
-        let others = || {
-            self.writers
-                .iter()
-                .map(|(id, record)| (id.as_str(), record))
-        };
-        let all = |name: &str| -> Result<bool, Refusal> {
-            let mut every = property(own, self.target.as_str(), name)?;
-            for (id, record) in others() {
-                every &= property(record, id, name)?;
-            }
-            Ok(every)
-        };
-        let mut any_sample_per_thread = property(own, &self.target, "sample_per_thread")?;
-        for (id, record) in others() {
-            any_sample_per_thread |= property(record, id, "sample_per_thread")?;
-        }
         Ok(BuildWriters {
             own_unit_image: property(own, &self.target, "unit_image")?,
             own_warp_form: property(own, &self.target, "writes_warp_form")?,
-            any_sample_per_thread,
+            own_sample_per_thread: property(own, &self.target, "sample_per_thread")?,
             own_banded: property(own, &self.target, "writes_banded")?,
-            all_warp_form: all("writes_warp_form")?,
         })
     }
 
@@ -475,7 +396,7 @@ impl KernelRequest {
 /// What the writers of a build state, as the decisions over the whole build read them.
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "five independent stated properties"
+    reason = "four independent stated properties"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildWriters {
@@ -483,13 +404,10 @@ pub struct BuildWriters {
     pub own_unit_image: bool,
     /// This library's writer writes the warp form.
     pub own_warp_form: bool,
-    /// Some writer of the build writes one sample per thread.
-    pub any_sample_per_thread: bool,
+    /// This library's writer writes one sample per thread.
+    pub own_sample_per_thread: bool,
     /// This library's writer writes the banded mode.
     pub own_banded: bool,
-    /// Every writer of the build writes the warp form: the one decision over the build that remains, the warp rows of the stage split
-    /// (a split changes the stages every library of the build lists, which no library's text can follow alone).
-    pub all_warp_form: bool,
 }
 
 /// The facts of a text as a value.
@@ -674,6 +592,9 @@ pub struct KernelAnswer {
     pub units: Vec<UnitAnswer>,
     /// The C source of the meta.
     pub meta_source: String,
+    /// The C source of the meta each library of a merged answer embeds, by the id of its target: the units it lists, each as its own
+    /// plan states it. `meta_source` is the leading library's. Empty in the answer of one library.
+    pub meta_sources: Vec<(String, String)>,
     /// Bytes of per-lane storage the kernel's body declares for its library results (a chain or a fused body: all its members
     /// together), under the fold threshold and form the lowering decided its rolled sites with.
     pub working_set_bytes: i64,
@@ -973,21 +894,6 @@ fn machine_read(json: &Json) -> Result<Json, Refusal> {
     match json {
         Json::Obj(_) => Ok(json.clone()),
         _ => Err(wrong("machine", "not the object of a machine answer")),
-    }
-}
-
-/// Refuses a list that names one target twice: a build lowers each target once, and a second entry would be lowered, merged and
-/// built as a second copy.
-fn distinct(key: &str, targets: Vec<String>) -> Result<Vec<String>, Refusal> {
-    match targets
-        .iter()
-        .enumerate()
-        .find(|&(at, target)| targets[..at].contains(target))
-    {
-        Some((_, twice)) => Err(bad(format!(
-            "request key {key}: the target {twice} is named twice"
-        ))),
-        None => Ok(targets),
     }
 }
 
@@ -1649,15 +1555,7 @@ impl KernelRequest {
                 Some(flag) => flag_of(flag, "exports_block")?,
                 None => true,
             },
-            companions: match keys.opt("companions") {
-                Some(list) => distinct(
-                    "companions",
-                    list_of(list, "companions", |t| text_of(t, "companions"))?,
-                )?,
-                None => vec![],
-            },
             peer: keys.opt("peer").map(peer_read).transpose()?,
-            writers: vec![],
             reserved_names: vec![],
             relations: match keys.opt("relations") {
                 Some(list) => relations_read(list)?,
@@ -1692,7 +1590,6 @@ impl KernelRequest {
             .map(|list| list_of(list, "reserved_names", |n| text_of(n, "reserved_names")))
             .transpose()?;
         request.reserved_names = reserved_names(request.machine.as_ref(), stated)?;
-        request.writers = writers_read(keys.opt("writers"), &request)?;
         read_part(&mut keys, &mut request)?;
         if let Some(list) = keys.opt("derived") {
             request.derived = derived_read(list, &request)?;
@@ -1773,21 +1670,11 @@ impl KernelRequest {
         if !self.exports_block {
             o.push(("exports_block".into(), Json::Bool(false)))
         }
-        if !self.companions.is_empty() {
-            o.push(("companions".into(), texts(&self.companions)))
-        }
         if let Some((leader, record)) = &self.peer {
             o.push((
                 "peer".into(),
                 Json::Obj(vec![(leader.clone(), record.put())]),
             ))
-        }
-        if !self.writers.is_empty() {
-            let records = self
-                .writers
-                .iter()
-                .map(|(id, record)| (id.clone(), Json::Str(record.to_text())));
-            o.push(("writers".into(), Json::Obj(records.collect())));
         }
         if !self.reserved_names.is_empty() {
             o.push(("reserved_names".into(), texts(&self.reserved_names)))
@@ -1903,6 +1790,14 @@ impl KernelAnswer {
             ("dispatch_costs".into(), self.dispatch_costs.put()),
             ("peer".into(), self.peer.put()),
         ];
+        if !self.meta_sources.is_empty() {
+            let sources = self
+                .meta_sources
+                .iter()
+                .map(|(key, text)| (key.clone(), Json::Str(text.clone())))
+                .collect();
+            members.push(("meta_sources".into(), Json::Obj(sources)));
+        }
         if let Some(build) = self.build.write() {
             members.push(("build".into(), build));
         }
@@ -1988,6 +1883,14 @@ impl KernelAnswer {
         };
         let units = list_of(keys.req("units")?, "units", read_unit)?;
         let meta_source = text_of(keys.req("meta_source")?, "meta_source")?;
+        let meta_sources = match keys.opt("meta_sources") {
+            Some(Json::Obj(members)) => members
+                .iter()
+                .map(|(key, text)| Ok((key.clone(), text_of(text, "meta_sources")?)))
+                .collect::<Result<Vec<_>, Refusal>>()?,
+            Some(_) => return Err(wrong("meta_sources", "not an object")),
+            None => vec![],
+        };
         let working_set_bytes = int_of(keys.req("working_set_bytes")?, "working_set_bytes")?;
         let wide_class = keys
             .opt("wide_class")
@@ -2024,6 +1927,7 @@ impl KernelAnswer {
         Ok(KernelAnswer {
             units,
             meta_source,
+            meta_sources,
             working_set_bytes,
             wide_class,
             steps_reverse,
@@ -2097,9 +2001,7 @@ mod tests {
             facts: String::new(),
             machine: None,
             exports_block: true,
-            companions: vec![],
             peer: None,
-            writers: vec![],
             reserved_names: vec![],
             relations: vec![],
             derivative: None,
@@ -2425,6 +2327,7 @@ mod tests {
             let answer = KernelAnswer {
                 units: vec![],
                 meta_source: String::new(),
+                meta_sources: vec![],
                 working_set_bytes: 0,
                 wide_class,
                 steps_reverse: Default::default(),
@@ -2482,6 +2385,7 @@ mod tests {
                     description: None,
                 }],
                 meta_source: String::new(),
+                meta_sources: vec![],
                 working_set_bytes: 0,
                 wide_class: None,
                 steps_reverse: Default::default(),
@@ -2678,24 +2582,15 @@ mod tests {
     }
 
     #[test]
-    fn the_target_and_companions_are_read_as_ids_and_the_machine_as_an_answer_object() {
+    fn the_target_is_read_as_an_id_and_the_machine_as_an_answer_object() {
         let mut both = request();
         both.machine = Some(
             Contract::parse(r#"{"key":"k1","stated":{},"tools_absent":[]}"#)
                 .unwrap()
                 .0,
         );
-        both.companions = vec!["host_two".into(), "other".into()];
-        let record = writer_record(&crate::testing::TestHost);
-        both.writers = vec![
-            ("host_two".into(), record.clone()),
-            ("other".into(), record),
-        ];
         let read = KernelRequest::from_json(&both.to_json()).unwrap();
-        assert_eq!(
-            (read.target.as_str(), &read.companions),
-            ("host", &both.companions)
-        );
+        assert_eq!(read.target, "host");
         assert_eq!(read.machine, both.machine);
         let mut text_machine = both.clone();
         text_machine.machine = Some(Json::Str(r#"{"key":"k1"}"#.into()));
@@ -2703,11 +2598,6 @@ mod tests {
             .unwrap_err()
             .reason;
         assert!(why.contains("request key machine"), "{why}");
-        both.companions = vec!["other".into(), "other".into()];
-        let why = KernelRequest::from_json(&both.to_json())
-            .unwrap_err()
-            .reason;
-        assert!(why.contains("the target other is named twice"), "{why}");
     }
 
     /// The facts answer that states the writer of the test backend `backend`, as its wing answers it, and nothing else.
@@ -2716,85 +2606,39 @@ mod tests {
         Json::Obj(vec![("writer".into(), record)]).to_text()
     }
 
-    use crate::testing::writer_record;
-
-    /// A request for `target` whose own writer is `own`'s, with the companions `others` and their writer records.
-    fn build_of(
-        own: &impl crate::backend::Backend,
-        target: &str,
-        others: &[(&str, Json)],
-    ) -> KernelRequest {
+    /// A request for `target` whose own writer is `own`'s.
+    fn build_of(own: &impl crate::backend::Backend, target: &str) -> KernelRequest {
         let mut asked = request();
         asked.target = target.into();
-        asked.companions = others.iter().map(|(id, _)| (*id).to_string()).collect();
-        asked.writers = others
-            .iter()
-            .map(|(id, record)| ((*id).to_string(), record.clone()))
-            .collect();
         let mut read = KernelRequest::from_json(&asked.to_json()).unwrap();
         read.facts = writer_facts(own);
         read
     }
 
-    /// Oracle: writer-door 3.6, `any(sample_per_thread)`, `all(writes_banded)`, `all(writes_warp_form)` over the build's writers,
-    /// each companion's as its own record states it.
+    /// Oracle: writer-door 3.6, each decision of a text is the own writer's: one sample per thread, the banded mode, the warp form.
     #[test]
-    fn the_build_values_are_formed_from_the_own_writer_and_each_companions_record() {
+    fn the_build_values_are_formed_from_the_own_writer() {
         use crate::testing::{TestDevice, TestHost};
-        let (host, device) = (writer_record(&TestHost), writer_record(&TestDevice));
-        let values = |w: BuildWriters| {
-            (
-                w.any_sample_per_thread,
-                w.own_banded,
-                w.all_warp_form,
-                w.own_warp_form,
-            )
-        };
-        let formed = |own: &dyn Fn() -> KernelRequest| values(own().build_writers().unwrap());
-        // a device with a host companion: the host writes neither the banded mode nor the warp form
-        let device_and_host = || build_of(&TestDevice, "accel", &[("host", host.clone())]);
-        assert_eq!(formed(&device_and_host), (true, true, false, true));
-        // two device writers: both write the banded mode and the warp form
-        let two_devices = || build_of(&TestDevice, "accel", &[("accel2", device.clone())]);
-        assert_eq!(formed(&two_devices), (true, true, true, true));
-        // two host writers: neither writes one sample per thread
-        let two_hosts = || build_of(&TestHost, "host", &[("host2", host.clone())]);
-        assert_eq!(formed(&two_hosts), (false, false, false, false));
-        let device_alone = || build_of(&TestDevice, "accel", &[]);
-        assert_eq!(formed(&device_alone), (true, true, true, true));
+        let values = |w: BuildWriters| (w.own_sample_per_thread, w.own_banded, w.own_warp_form);
+        let device = build_of(&TestDevice, "accel").build_writers().unwrap();
+        assert_eq!(values(device), (true, true, true));
+        let host = build_of(&TestHost, "host").build_writers().unwrap();
+        assert_eq!(values(host), (false, false, false));
     }
 
+    /// A request that states what only the build knew of another library, its writer record or its id, is refused by the member:
+    /// no library reads another's.
     #[test]
-    fn a_companion_without_a_writer_record_and_a_record_of_no_companion_are_refused_by_name() {
-        let record = writer_record(&crate::testing::TestHost);
-        let mut asked = request();
-        asked.companions = vec!["accel".into()];
-        let why = KernelRequest::from_json(&asked.to_json())
-            .unwrap_err()
-            .reason;
-        assert_eq!(
-            why,
-            "request key writers: the companion accel states no writer record"
-        );
-        asked.writers = vec![
-            ("accel".into(), record.clone()),
-            ("tpu".into(), record.clone()),
-        ];
-        let why = KernelRequest::from_json(&asked.to_json())
-            .unwrap_err()
-            .reason;
-        assert_eq!(
-            why,
-            "request key writers: tpu is no companion or leader of the request"
-        );
-        asked.writers = vec![("accel".into(), Json::Str("{}".into()))];
-        let why = KernelRequest::from_json(&asked.to_json())
-            .unwrap_err()
-            .reason;
-        assert!(why.contains("request key writers"), "{why}");
-        asked.writers = vec![("accel".into(), record)];
-        let read = KernelRequest::from_json(&asked.to_json()).unwrap();
-        assert_eq!(read.writers, asked.writers);
+    fn a_request_that_states_the_writers_or_companions_of_other_libraries_is_refused_by_the_member()
+    {
+        let good = request().to_json();
+        for member in ["companions", "writers"] {
+            let text = good.replacen('{', &format!("{{\"{member}\":[],"), 1);
+            assert_eq!(
+                KernelRequest::from_json(&text),
+                Err(unknown(format!("request key {member}")))
+            );
+        }
     }
 
     #[test]

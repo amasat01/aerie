@@ -119,17 +119,6 @@ fn request_over(
     request
 }
 
-/// The writer record the library of `target` states in its facts answer: what the plan hands a request for each other library
-/// of its build.
-fn writer_of(id: &str) -> aether_contract::json::Json {
-    let target = match id {
-        "cuda" => Target::Device,
-        _ => Target::Host,
-    };
-    let facts = Contract::parse(&request_over(target, "Float64", "[0]", "[]", "[]").facts).unwrap();
-    facts.0.get("writer").cloned().unwrap()
-}
-
 /// What the library of the request's one target answers to the request, from the data documents compiled into that library: its
 /// answer text, or the status and the error text as the door gives them.
 fn lowered(ctx: *mut Ctx, request: &KernelRequest) -> Result<String, String> {
@@ -158,14 +147,11 @@ fn lowered(ctx: *mut Ctx, request: &KernelRequest) -> Result<String, String> {
 
 /// The device answer of a build whose companion is the host, and the host answer lowered to its record.
 fn both(ctx: *mut Ctx, sink: u32) -> (String, String) {
-    let mut lead = request_for(Target::Device, sink);
-    lead.companions = vec!["host".into()];
-    lead.writers = vec![("host".into(), writer_of("host"))];
+    let lead = request_for(Target::Device, sink);
     let lead_text = lowered(ctx, &lead).unwrap();
     let record = KernelAnswer::from_json(&lead_text).unwrap().peer.unwrap();
     let mut beside = request_for(Target::Host, sink);
     beside.peer = Some(("cuda".into(), record));
-    beside.writers = vec![("cuda".into(), writer_of("cuda"))];
     (lead_text, lowered(ctx, &beside).unwrap())
 }
 
@@ -264,19 +250,16 @@ fn the_merge_of_the_two_answers_holds_both_targets_in_the_order_of_their_ids() {
 #[test]
 fn a_companion_refuses_a_cut_it_cannot_meet_by_naming_both_cuts() {
     let (ctx, sink) = plain_kernel();
-    let mut lead = request_for(Target::Device, sink);
-    lead.companions = vec!["host".into()];
-    lead.writers = vec![("host".into(), writer_of("host"))];
+    let lead = request_for(Target::Device, sink);
     let mut record = KernelAnswer::from_json(&lowered(ctx, &lead).unwrap())
         .unwrap()
         .peer
         .unwrap();
-    record.units = vec!["k".into(), "k_2".into()];
+    record.units = vec!["k".into(), "other".into()];
     let mut beside = request_for(Target::Host, sink);
     beside.peer = Some(("cuda".into(), record));
-    beside.writers = vec![("cuda".into(), writer_of("cuda"))];
     let why = lowered(ctx, &beside).unwrap_err();
-    assert!(why.contains("the cut") && why.contains("k_2"), "{why}");
+    assert!(why.contains("the cut") && why.contains("other"), "{why}");
     // SAFETY: the context is not used again.
     unsafe { rx_ctx_free(ctx) };
 }
@@ -379,8 +362,6 @@ fn the_fast_entry_setting_is_refused_by_the_host_card_by_name_and_taken_by_the_d
 fn a_companion_takes_a_setting_the_leader_declares_and_refuses_one_that_neither_declares() {
     let (ctx, sink) = plain_kernel();
     let mut lead = request_for(Target::Device, sink);
-    lead.companions = vec!["host".into()];
-    lead.writers = vec![("host".into(), writer_of("host"))];
     lead.settings.fold_rows = Some(2);
     let record = KernelAnswer::from_json(&lowered(ctx, &lead).unwrap())
         .unwrap()
@@ -391,7 +372,6 @@ fn a_companion_takes_a_setting_the_leader_declares_and_refuses_one_that_neither_
     let mut beside = request_for(Target::Host, sink);
     beside.settings.fold_rows = Some(2);
     beside.peer = Some(("cuda".into(), record.clone()));
-    beside.writers = vec![("cuda".into(), writer_of("cuda"))];
     lowered(ctx, &beside).unwrap();
     // a record that does not list it leaves the companion to its own card
     let mut silent = record;

@@ -12,13 +12,10 @@ use aether_contract::json::{Contract, Json};
 fn both_answers(build: &BuildAsk) -> (KernelAnswer, KernelAnswer) {
     let call = typed::calls().into_iter().next().unwrap();
     let mut lead = typed::request_for(&call, Target::Device, false);
-    lead.companions = vec!["host".into()];
-    lead.writers = vec![("host".into(), typed::writer_of("host"))];
     lead.build = build.clone();
     let device = typed::run(&call, &lead).unwrap();
     let mut beside = typed::request_for(&call, Target::Host, false);
     beside.peer = Some(("cuda".into(), device.peer.clone().unwrap()));
-    beside.writers = vec![("cuda".into(), typed::writer_of("cuda"))];
     beside.build = build.clone();
     (device, typed::run(&call, &beside).unwrap())
 }

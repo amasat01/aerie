@@ -11,14 +11,11 @@ use aerie_replay::Target;
 
 /// The answers of the two libraries to the call, device first.
 fn both(call: &typed::Call) -> (KernelAnswer, KernelAnswer) {
-    let mut lead = typed::request_for(call, Target::Device, false);
-    lead.companions = vec!["host".into()];
-    lead.writers = vec![("host".into(), typed::writer_of("host"))];
+    let lead = typed::request_for(call, Target::Device, false);
     let device =
         typed::run(call, &lead).unwrap_or_else(|why| panic!("{}: device: {why}", call.name));
     let mut beside = typed::request_for(call, Target::Host, false);
     beside.peer = Some(("cuda".into(), device.peer.clone().expect("a record")));
-    beside.writers = vec![("cuda".into(), typed::writer_of("cuda"))];
     let host = typed::run(call, &beside).unwrap_or_else(|why| panic!("{}: host: {why}", call.name));
     (device, host)
 }
@@ -67,19 +64,16 @@ fn every_call_of_the_fixture_merges_for_any_order_of_answers() {
                 &order
             };
             assert_eq!(ids(&unit.meta.targets), wanted, "{}: {name}", call.name);
-            // each library's own record survives the join as it was stated
-            assert_eq!(
-                unit.meta.record("cuda"),
-                d.meta.record("cuda"),
-                "{}: {name}",
-                call.name
-            );
-            assert_eq!(
-                unit.meta.record("host"),
-                h.meta.record("host"),
-                "{}: {name}",
-                call.name
-            );
+            // each library's own record survives the join as it was stated, with its plan when the library lowers the unit
+            // differently from the unit's own meta
+            for (key, own) in [("cuda", &d.meta), ("host", &h.meta)] {
+                let mut joined = unit.meta.record(key).cloned();
+                let plan = joined.as_mut().and_then(|record| record.plan.take());
+                assert_eq!(joined.as_ref(), own.record(key), "{}: {name}", call.name);
+                if let Some(plan) = plan {
+                    assert_eq!(plan, own.plan(), "{}: {name}: the plan of {key}", call.name);
+                }
+            }
             let keys: Vec<&str> = unit.texts.iter().map(|t| t.key.as_str()).collect();
             assert_eq!(keys, wanted, "{}: {name}", call.name);
         }
@@ -139,16 +133,16 @@ fn a_merge_of_answers_that_cannot_be_one_is_refused_by_name() {
     empty.units.clear();
     let nameless = over(&[&d_text, &empty.to_json()]);
     assert!(nameless.contains("target \"\""), "{nameless}");
-    // answers that hold different numbers of units do not join
+    // a unit one answer lists that is no stage of a unit both list does not join
     let many = typed::calls()
         .into_iter()
         .map(|call| both(&call))
         .find(|(_, host)| host.units.len() > 1)
         .expect("a call with several units");
     let mut short = many.1.clone();
-    short.units.pop();
+    short.units.last_mut().unwrap().meta.name = "stranger".into();
     let uneven = over(&[&many.0.to_json(), &short.to_json()]);
-    assert!(uneven.contains("units"), "{uneven}");
+    assert!(uneven.contains("stranger"), "{uneven}");
     // a unit whose records name one target twice is refused whatever the order of the answers
     let mut relabelled = host.clone();
     for unit in &mut relabelled.units {

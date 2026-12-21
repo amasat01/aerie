@@ -24,10 +24,9 @@ use std::sync::Mutex;
 static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The members that carry a node handle, a target or a name: the classes the mutations are made in.
-const CLASSES: [&str; 8] = [
+const CLASSES: [&str; 7] = [
     "sinks",
     "target",
-    "companions",
     "planes",
     "shared",
     "reserved_names",

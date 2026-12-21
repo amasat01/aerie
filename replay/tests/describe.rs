@@ -438,13 +438,10 @@ fn a_derived_unit_states_the_derivative_tag_of_its_own_entry_and_never_the_kerne
 /// The answers of the two libraries to the first call that has a unit with a text, and the merge input over them.
 fn both_answers() -> (KernelAnswer, KernelAnswer) {
     let call = typed::calls().into_iter().next().unwrap();
-    let mut lead = typed::request_for(&call, Target::Device, false);
-    lead.companions = vec!["host".into()];
-    lead.writers = vec![("host".into(), typed::writer_of("host"))];
+    let lead = typed::request_for(&call, Target::Device, false);
     let device = typed::run(&call, &lead).unwrap();
     let mut beside = typed::request_for(&call, Target::Host, false);
     beside.peer = Some(("cuda".into(), device.peer.clone().unwrap()));
-    beside.writers = vec![("cuda".into(), typed::writer_of("cuda"))];
     let host = typed::run(&call, &beside).unwrap();
     (device, host)
 }

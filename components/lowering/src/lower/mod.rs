@@ -222,9 +222,6 @@ const STEPS: [Step; 5] = [
     active::set,
 ];
 
-/// The steps of the cut: those of [`STEPS`] without the form only one target writes.
-const CUT_STEPS: [Step; 4] = [segment::split, blocks::plain, stages::split, active::set];
-
 /// The cards a request is lowered with: what the backend answers for the target it serves, and the numbers the steps decide on.
 pub(crate) struct Cards {
     /// The backend's answers for the request.
@@ -396,6 +393,7 @@ pub fn lower<B: Backend>(
         builds: vec![],
         units,
         meta_source,
+        meta_sources: vec![],
     })
 }
 
@@ -615,31 +613,14 @@ fn kernel_units(
                 .extend(group::plane_slots(ctx, &body.sinks, request.scalar)?);
         }
     }
-    // the cut is made without the form only this library's target writes; the form is applied over the same units for the text
-    let cut = request
-        .build_writers()?
-        .own_warp_form
-        .then(|| pending.clone());
     for step in STEPS {
         pending = step(ctx, request, cards, pending)?;
     }
-    let cut = match cut {
-        Some(mut cut) if pending.iter().any(|unit| unit.warp.is_some()) => {
-            for step in CUT_STEPS {
-                cut = step(ctx, request, cards, cut)?;
-            }
-            Some(cut)
-        }
-        _ => None,
-    };
     distinct_names(&pending)?;
     for unit in &mut pending {
         unit.exports_block = exports_block;
     }
-    let mut units = match cut {
-        None => written(ctx, request, cards, pending)?,
-        Some(cut) => formed(ctx, request, cards, (cut, pending), exports_block)?,
-    };
+    let mut units = written(ctx, request, cards, pending)?;
     if let Some(sweep) = segment::sweep_request(ctx, request)? {
         units.extend(kernel_units(ctx, &sweep, cards, docs, exports_block)?);
     }
@@ -660,61 +641,6 @@ fn written(
         .collect::<Result<Vec<_>, _>>()?;
     for block in &blocks {
         meta_fill::stages(&mut units, block, cards.deciding.scatter_max_chunks)?;
-    }
-    Ok(units)
-}
-
-/// The units of the cut, with the text of each unit this library writes in a form of its own. The cut's meta and slots stay the
-/// shared ones: the text of the form binds every slot of the cut (one it does not read stays bound, unread), so the one slot table
-/// serves both; the launch the form fixes is the record of this library's target, and its block stays the unit's for the runtime.
-fn formed(
-    ctx: *mut Ctx,
-    request: &KernelRequest,
-    cards: &Cards,
-    (cut, own): (Vec<Pending>, Vec<Pending>),
-    exports_block: bool,
-) -> Result<Vec<UnitAnswer>, Refusal> {
-    if cut.len() != own.len() {
-        return Err(fault(
-            "the form of a unit changed the number of units the cut lists",
-        ));
-    }
-    let mut cut = cut;
-    let mut forms = vec![];
-    for (shared, mine) in cut.iter_mut().zip(own) {
-        let Some(warp) = mine.warp.clone() else {
-            forms.push(None);
-            continue;
-        };
-        let mut mine = mine;
-        // the slots the cut binds that the form's own walk does not read (the scratch planes of a placement): the text binds them
-        // too, so its entry takes the handles of the cut's slot table in that table's order
-        let width = request.kernel_index_width()?;
-        let held = leaf_slots(ctx, canonical(ctx, &mine.member, width)?.0)?;
-        let unread: Vec<_> = leaf_slots(ctx, canonical(ctx, &shared.member, width)?.0)?
-            .into_iter()
-            .filter(|slot| {
-                !held
-                    .iter()
-                    .any(|own| (own.role, &own.name) == (slot.role, &slot.name))
-            })
-            .collect();
-        mine.member.declared.extend(unread);
-        let text = write(ctx, request, cards, mine)?;
-        forms.push(Some((text, warp.own_form())));
-    }
-    for unit in &mut cut {
-        unit.exports_block = exports_block;
-    }
-    let mut units = written(ctx, request, cards, cut)?;
-    for (unit, form) in units.iter_mut().zip(forms) {
-        if let Some((text, own_form)) = form {
-            unit.texts = text.texts;
-            unit.defines = text.defines;
-            unit.meta.targets = text.meta.targets;
-            unit.meta.launch.block = text.meta.launch.block;
-            unit.own_form = Some(own_form);
-        }
     }
     Ok(units)
 }
@@ -756,6 +682,8 @@ fn write(
     pending: Pending,
 ) -> Result<UnitAnswer, Refusal> {
     let (walk, digest) = canonical(ctx, &pending.member, request.kernel_index_width()?)?;
+    // the form only this library's target writes, for the record of its target
+    let own_form = pending.warp.as_ref().map(warp::Warp::own_form);
     let texts = vec![write_target(ctx, request, cards, &pending, walk)?];
     let defines = fast_entry_defines(
         request.settings.fast_entries,
@@ -776,7 +704,7 @@ fn write(
         defines: &defines,
     })?;
     Ok(UnitAnswer {
-        own_form: None,
+        own_form,
         texts,
         meta,
         defines: defines
@@ -1013,11 +941,6 @@ fn known_sinks(ctx: *mut Ctx, request: &KernelRequest) -> Result<(), Refusal> {
 /// Refuses by name what the written shapes do not cover: a request without a target, and a banded kernel (one with cells) for the
 /// host, because cells are written for device execution paths only.
 fn scope(request: &KernelRequest) -> Result<(), Refusal> {
-    if let Some(own) = request.companions.iter().find(|c| **c == request.target) {
-        return Err(bad(format!(
-            "companions: {own:?} is served by this library, which lists only the others"
-        )));
-    }
     let named =
         std::iter::once(request.name.as_str()).chain(request.derived.iter().map(|d| d.name()));
     for name in named {
@@ -1463,15 +1386,10 @@ mod tests {
         crate::testing::device_facts(arch)
     }
 
-    /// The warp rows a device request's split may take, for the scalar type, the companions and the architecture it states.
-    fn warp_rows_of(scalar: Scalar, companions: &[&str], arch: Option<&str>) -> Vec<(i64, String)> {
+    /// The warp rows a device request's split may take, for the scalar type and the architecture it states.
+    fn warp_rows_of(scalar: Scalar, arch: Option<&str>) -> Vec<(i64, String)> {
         let mut request = device_request(facts_of_arch(arch));
         request.scalar = scalar;
-        request.companions = companions.iter().map(|id| (*id).to_string()).collect();
-        request.writers = companions
-            .iter()
-            .map(|id| ((*id).to_string(), host_writer()))
-            .collect();
         let cards =
             crate::testing::load_cards(&request, &CardSet::new(crate::testing::DOCUMENTS)).unwrap();
         let rows = stages::stage_facts(&request, &cards.deciding)
@@ -1482,8 +1400,8 @@ mod tests {
     }
 
     /// Oracle: the old rule of the warp form (the removed hawk test): a float32 build takes the row on any device; a float64 build
-    /// only where the double rate is fast: the `fast` words yes, the `slow` words and no stated architecture no; a build with a
-    /// host target has no warp.
+    /// only where the double rate is fast: the `fast` words yes, the `slow` words and no stated architecture no; a host target has no
+    /// warp, and a device beside a host takes it as it does alone.
     #[test]
     fn a_double_build_takes_the_warp_row_only_where_fp64_is_fast_and_a_host_target_takes_none() {
         let row = |scalar: &str| vec![(32, scalar.to_string())];
@@ -1494,23 +1412,22 @@ mod tests {
             (Some("fast_a"), true),
             (Some("fast_b"), true),
         ] {
-            let rows = warp_rows_of(Scalar::Float64, &[], arch);
+            let rows = warp_rows_of(Scalar::Float64, arch);
             assert_eq!(
                 rows,
                 if double { row("float64") } else { vec![] },
                 "{arch:?}"
             );
-            let rows = warp_rows_of(Scalar::Float32, &[], arch);
+            let rows = warp_rows_of(Scalar::Float32, arch);
             assert_eq!(rows, row("float32"), "{arch:?}");
         }
-        assert_eq!(warp_rows_of(Scalar::Float32, &["host"], Some("fast_a")), []);
         let host = scalar_request(Scalar::Float32, "host");
         let card = card::TargetCards::deciding(&crate::testing::FixtureCards::host()).clone();
         assert_eq!(
             stages::stage_facts(&host, &card).unwrap().team.warp_eigh,
             []
         );
-        assert_eq!(warp_rows_of(Scalar::Banded, &[], Some("fast_a")), []);
+        assert_eq!(warp_rows_of(Scalar::Banded, Some("fast_a")), []);
     }
 
     #[test]
@@ -1561,15 +1478,7 @@ mod tests {
     }
 
     /// The writer record of the test host, as its wing answers it.
-    fn host_writer() -> Json {
-        crate::testing::writer_record(&TestHost)
-    }
-
     /// The writer record of the test device, as its wing answers it.
-    fn device_writer() -> Json {
-        crate::testing::writer_record(&crate::testing::TestDevice)
-    }
-
     /// A request for `scalar` for the test target `target` (`host` or `accel`), under a facts answer that states its writer only.
     fn scalar_request(scalar: Scalar, target: &str) -> KernelRequest {
         let facts = match target {
@@ -1588,32 +1497,17 @@ mod tests {
     /// writer, so the host library refuses it in a build with a device library too.
     #[test]
     fn a_banded_kernel_for_the_host_is_refused_with_the_sentence_of_the_old_build() {
-        let mut host_beside_a_device = scalar_request(Scalar::Banded, "host");
-        host_beside_a_device.companions = vec!["accel".into()];
-        host_beside_a_device.writers = vec![("accel".into(), device_writer())];
-        for request in [scalar_request(Scalar::Banded, "host"), host_beside_a_device] {
-            let why = scope(&request).unwrap_err();
-            assert_eq!(
-                why.reason,
-                "\"k\": banded runs on device execution paths; on the host use float64 (target 'host' is not a device)"
-            );
-        }
+        let why = scope(&scalar_request(Scalar::Banded, "host")).unwrap_err();
+        assert_eq!(
+            why.reason,
+            "\"k\": banded runs on device execution paths; on the host use float64 (target 'host' is not a device)"
+        );
     }
 
-    /// A device library that leads a build with a host library lowers a banded kernel (the host library refuses it by its own
-    /// writer), and a request that lists its own target among the companions is refused by name.
+    /// A device library lowers a banded kernel (the host library refuses it by its own writer).
     #[test]
-    fn a_device_library_beside_a_host_takes_a_banded_kernel_and_a_companion_is_never_its_own_target(
-    ) {
-        let mut lead = scalar_request(Scalar::Banded, "accel");
-        scope(&lead).unwrap();
-        lead.companions = vec!["host".into()];
-        lead.writers = vec![("host".into(), host_writer())];
-        scope(&lead).unwrap();
-        lead.scalar = Scalar::Float64;
-        lead.companions = vec!["accel".into()];
-        let why = scope(&lead).unwrap_err();
-        assert!(why.reason.contains("companions"), "{}", why.reason);
+    fn a_device_library_takes_a_banded_kernel() {
+        scope(&scalar_request(Scalar::Banded, "accel")).unwrap();
     }
 
     #[test]

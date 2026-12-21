@@ -74,11 +74,28 @@ pub fn retyped(call: &Call, from: &str, to: &str) -> Call {
 
 /// Every line of the fixture, in file order.
 pub fn calls() -> Vec<Call> {
-    let text = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/data/typed_calls.jsonl"
-    ))
-    .expect("the fixture");
+    calls_of("typed_calls.jsonl")
+}
+
+/// The call of the values-only eigen solve of 32 rows, which the device splits into stages only for a device whose architecture it
+/// knows (see [`run_on`]); it is a file of its own so that the calls every file sweeps stay the same.
+#[allow(dead_code, reason = "only the files that lower the eigen solve use it")]
+pub fn eigh_values_32() -> Call {
+    calls_of("eigh_values_32_call.jsonl")
+        .pop()
+        .expect("a line of the file")
+}
+
+/// The lines of a kernel that finishes samples and of a segmented one, lowered by a device whose card is known: each states a count
+/// or a mark only the device's own text gives.
+pub fn finishing_calls() -> Vec<Call> {
+    calls_of("finish_calls.jsonl")
+}
+
+/// Every line of the file `name` of the fixture folder, in file order.
+fn calls_of(name: &str) -> Vec<Call> {
+    let text = std::fs::read_to_string(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR")))
+        .expect("the fixture");
     let part = |line: &Json, key: &str| line.get(key).expect("a member of the line").clone();
     text.lines()
         .map(|line| {
@@ -94,7 +111,12 @@ pub fn calls() -> Vec<Call> {
 
 /// The facts the library of `target` answers for the test's machine.
 fn facts_of(target: Target) -> String {
-    let (name, compiler, stated) = match target {
+    facts_stating(target, None)
+}
+
+/// The facts the library of `target` answers for the test's machine, whose device states the architecture `arch`.
+fn facts_stating(target: Target, arch: Option<&str>) -> String {
+    let (name, compiler, mut stated) = match target {
         Target::Host => (
             "host",
             HOST_COMPILER,
@@ -110,6 +132,9 @@ fn facts_of(target: Target) -> String {
             vec![("device_release".to_string(), Json::Str("12.6".into()))],
         ),
     };
+    if let (Target::Device, Some(arch)) = (target, arch) {
+        stated.push(("device_arch".to_string(), Json::Str(arch.into())));
+    }
     aerie_replay::answer_named(
         name,
         compiler,
@@ -215,9 +240,18 @@ pub fn lowered_after(call: &Call, mutate: Mutation) -> Result<KernelAnswer, Stri
 /// What the library of the request's one target answers to `request` over the nodes of the call's dump, or its refusal's reason:
 /// the facts answer is derived as the door derives it from the machine, here the library's answer for the test's machine .
 pub fn run(call: &Call, request: &KernelRequest) -> Result<KernelAnswer, String> {
+    run_on(call, request, None)
+}
+
+/// [`run`] for a machine whose device states the architecture `arch`.
+pub fn run_on(
+    call: &Call,
+    request: &KernelRequest,
+    arch: Option<&str>,
+) -> Result<KernelAnswer, String> {
     // a request for an id no library here serves is lowered by the host library, which must refuse it
     let target = served_by(&request.target);
-    let own_facts = facts_of(target);
+    let own_facts = facts_stating(target, arch);
     let ctx = rx_ctx_new();
     // SAFETY: `ctx` is the live context just made; the dump and the handle buffer outlive the calls.
     let loaded = unsafe {

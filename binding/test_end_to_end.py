@@ -681,26 +681,25 @@ def run(done, not_run, o, raises, folders, make_nodes):
         facts = {f["name"]: f["value"] for f in unit["meta"]["targets"][0]["facts"]}
         assert facts["compiler"] == "nvcc 12.6", facts
     done.append("end to end: cuda lower writes the device text")
-    # a build of both libraries: the cpu request names the cuda library as its companion, with the
-    # writer record asked of that library through the binding and handed on unread
+    # a build of both libraries: the cpu library lowers its own text from a request that names
+    # no other library
     cpu = c.backend_open(os.path.dirname(path))
     beside = {
         **REQUEST,
         "machine": machine,
         "exports_block": False,
-        "companions": ["cuda"],
-        "writers": {"cuda": c.backend_writer(cuda)},
         "body": {"Plain": {**REQUEST["body"]["Plain"], "sinks": sinks}},
     }
     lowered = json.loads(c3.backend_lower(cpu, c3.dump(dump_nodes), "", json.dumps(beside)))
     assert [t["key"] for t in lowered["units"][0]["texts"]] == ["host"], lowered["units"][0]
-    unread = {**beside, "writers": {}}
-    e = raises(
-        o.BadRequest,
-        lambda: c3.backend_lower(cpu, c3.dump(dump_nodes), "", json.dumps(unread)),
-        "cpu lower: a companion without its writer record",
-    )
-    assert "the companion cuda states no writer record" in str(e), str(e)
+    for member, value in (("companions", ["cuda"]), ("writers", {"cuda": c.backend_writer(cuda)})):
+        stated = json.dumps({**beside, member: value})
+        e = raises(
+            o.BadRequest,
+            lambda stated=stated: c3.backend_lower(cpu, c3.dump(dump_nodes), "", stated),
+            f"cpu lower: a request that states {member}",
+        )
+        assert f"request key {member}" in str(e), str(e)
     c.backend_close(cpu)
-    done.append("end to end: a cpu request with the cuda companion lowers with its writer record")
+    done.append("end to end: a cpu request lowers its own text and refuses other libraries")
     c.backend_close(cuda)

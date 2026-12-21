@@ -1019,6 +1019,32 @@ record! {
     }
 }
 record! {
+    /// What a unit is to the library of one target when its stage split, its slots or its launch are that library's own: the members
+    /// of the unit's meta that the caller does not bind, which a library embeds for its target.
+    pub struct TargetPlan {
+        /// The flag bits of the unit.
+        pub flags: u32,
+        /// The digest of the unit's own walk.
+        pub digest: String,
+        /// How the unit is loaded.
+        pub pattern: Pattern,
+        /// The stages of the split unit.
+        pub stages: Vec<Stage>,
+        /// The typed walk, with the slots the target's text binds.
+        pub body: Body,
+        /// The launch shape.
+        pub launch: Launch,
+        /// The finish record.
+        pub finish: Option<Finish>,
+        /// What the unit is to its primal.
+        pub derived: Option<Derived>,
+        /// The matrix products the unit is.
+        pub gemm: Option<Gemm>,
+        /// The group of lanes the unit's body runs over.
+        pub group: Option<Group>,
+    }
+}
+record! {
     /// What the library of one target states of a unit: the members that differ between targets. A runtime reads its own key's record
     /// only.
     pub struct TargetRecord {
@@ -1036,6 +1062,9 @@ record! {
         pub steps_reverse: Option<StepsTable>,
         /// The library's own facts of the unit, sorted by name.
         pub facts: Vec<TargetFact>,
+        /// The unit as this target's library lowers it, stated only when it is not the unit's own meta: the stage split or the
+        /// slots a library's own form decides.
+        pub plan: Option<TargetPlan>,
     }
 }
 impl TargetRecord {
@@ -1168,6 +1197,45 @@ record! {
     }
 }
 impl UnitMeta {
+    /// The members of the unit that a target's plan may state differently.
+    #[must_use]
+    pub fn plan(&self) -> TargetPlan {
+        TargetPlan {
+            flags: self.flags,
+            digest: self.digest.clone(),
+            pattern: self.pattern,
+            stages: self.stages.clone(),
+            body: self.body.clone(),
+            launch: self.launch.clone(),
+            finish: self.finish.clone(),
+            derived: self.derived.clone(),
+            gemm: self.gemm.clone(),
+            group: self.group.clone(),
+        }
+    }
+
+    /// The unit as the library of the target `key` embeds it: its own plan over the shared members, the unit's own meta when the
+    /// target states no plan.
+    #[must_use]
+    pub fn for_target(&self, key: &str) -> UnitMeta {
+        let Some(plan) = self.record(key).and_then(|record| record.plan.clone()) else {
+            return self.clone();
+        };
+        UnitMeta {
+            flags: plan.flags,
+            digest: plan.digest,
+            pattern: plan.pattern,
+            stages: plan.stages,
+            body: plan.body,
+            launch: plan.launch,
+            finish: plan.finish,
+            derived: plan.derived,
+            gemm: plan.gemm,
+            group: plan.group,
+            ..self.clone()
+        }
+    }
+
     /// What the library of the target `key` states of the unit, none when no library of that target lowered it.
     #[must_use]
     pub fn record(&self, key: &str) -> Option<&TargetRecord> {

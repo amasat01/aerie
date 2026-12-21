@@ -17,18 +17,18 @@ fn with_member(call: &typed::Call, key: &str, value: Json) -> String {
 }
 
 #[test]
-fn a_companion_named_twice_and_the_retired_targets_and_facts_members_are_refused_by_name() {
+fn the_retired_members_of_a_request_are_refused_by_name() {
     let call = typed::calls().into_iter().next().unwrap();
-    let twice = Json::Arr(vec![Json::Str("cuda".into()), Json::Str("cuda".into())]);
-    let why = KernelRequest::from_json(&with_member(&call, "companions", twice)).unwrap_err();
-    assert!(
-        why.reason.contains("request key companions") && why.reason.contains("named twice"),
-        "{}",
-        why.reason
-    );
     let targets = Json::Arr(vec![Json::Str("Host".into())]);
     let facts = Json::Obj(vec![("Host".into(), Json::Str("{}".into()))]);
-    for (key, value) in [("targets", targets), ("facts", facts)] {
+    let others = Json::Arr(vec![Json::Str("cuda".into())]);
+    let records = Json::Obj(vec![("cuda".into(), Json::Str("{}".into()))]);
+    for (key, value) in [
+        ("targets", targets),
+        ("facts", facts),
+        ("companions", others),
+        ("writers", records),
+    ] {
         let why = KernelRequest::from_json(&with_member(&call, key, value)).unwrap_err();
         assert!(
             why.reason.contains(&format!("request key {key}")),
