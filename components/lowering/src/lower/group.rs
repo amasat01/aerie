@@ -187,7 +187,11 @@ fn realise(entries: &[m::GroupScratch], card: &BuildNumbers) -> Vec<m::ScratchRe
 
 /// Where the unit's text holds each scratch entry of its group, in the entries' order; none for a unit without a group.
 pub(super) fn realisations(parts: &Parts) -> Result<Vec<m::ScratchRealisation>, Refusal> {
-    let found = entries_among(parts.ctx, &parts.pending.member.sinks, parts.request.scalar)?;
+    let found = entries_among(
+        parts.ctx,
+        &parts.pending.member.sinks,
+        parts.request.precision,
+    )?;
     Ok(realise(&found, parts.card))
 }
 
@@ -267,7 +271,7 @@ fn key_slot(ctx: &Ctx, key: u32, parts: &Parts) -> Result<usize, Refusal> {
         Ok(Val::Str(name)) if is_plane => name,
         _ => {
             return Err(not_written(format!(
-                "{kernel:?}: a group by a key that is computed is not written; state the key as a per-lane plane"
+                "{kernel:?}: a group by a key that is computed is not written; state the key as a per-lane array"
             )))
         }
     };
@@ -350,7 +354,7 @@ pub(super) fn record(parts: &Parts) -> Result<Option<m::Group>, Refusal> {
         &parts.pending.member.sinks,
         group,
     )?;
-    let mut scratch = entries(parts.ctx, group, &work_arrays, parts.request.scalar)?;
+    let mut scratch = entries(parts.ctx, group, &work_arrays, parts.request.precision)?;
     let realised = realise(&scratch, parts.card);
     for (plane, realised) in scratch.iter_mut().zip(realised) {
         let held = realised == m::ScratchRealisation::Plane;
@@ -463,7 +467,7 @@ pub(super) fn plane_slots(
                 m::WireDtype::Bool => Dtype::Bool,
                 other => {
                     return Err(fault(format!(
-                        "a scratch plane of wire type {other:?} cannot be held by the runtime"
+                        "a scratch array of wire type {other:?} cannot be held by the runtime"
                     )))
                 }
             };
@@ -578,7 +582,7 @@ mod tests {
         target: Target,
     ) -> KernelRequest {
         let mut request = KernelRequest::from_json(&format!(
-            r#"{{"name": "{name}", "scalar": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "{name}", "sinks": [0], "declared": [], "exempt": []}}}}}}"#
+            r#"{{"name": "{name}", "precision": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "{name}", "sinks": [0], "declared": [], "exempt": []}}}}}}"#
         ))
         .unwrap();
         if target == Target::Device {
@@ -625,7 +629,7 @@ mod tests {
         }
         // as the lowering does before it types a walk: the member declares the slots the runtime makes for its group
         let mut request = request.clone();
-        let scalar = request.scalar;
+        let scalar = request.precision;
         let Body::Plain(member) = &mut request.body else {
             unreachable!("a plain request")
         };
@@ -670,7 +674,7 @@ mod tests {
     ) -> m::Group {
         let (ctx, group) = loaded(dump);
         let mut request = request_for(name, group, lanes, Target::Host);
-        request.scalar = scalar;
+        request.precision = scalar;
         let (found, slots) = described(ctx, &request).unwrap();
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };

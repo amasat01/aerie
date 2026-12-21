@@ -802,7 +802,7 @@ fn unit(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
         ("name", lit(&unit.name)),
         ("digest", digest_bytes(&unit.digest)?),
         ("pattern", unit.pattern.c_name().into()),
-        ("scalar_type", unit.scalar_type.c_name().into()),
+        ("precision", unit.precision.c_name().into()),
         ("n_stages", unit.stages.len().to_string()),
         ("reserved1", "0".into()),
         ("stages", stage_list),

@@ -20,6 +20,7 @@ use aether_contract::refuse::{bad, unknown, Refusal};
 use aether_contract::types::{
     Access, Dtype, FoldForm, Guard, MapBits, Role, Scalar, SinkPolicy, ThreadBox,
 };
+use aether_contract::wing::{Emulated, EMULATED};
 use raptor_wings::blocks::LinalgForm;
 use rcore::integers::{self, IndexWidth};
 use std::fmt::Debug;
@@ -129,7 +130,7 @@ pub struct Settings {
     pub wide_form: WideForm,
     /// How the linear algebra of a lane is held: block sums kept for a team of threads, or written per entry.
     pub linalg_form: LinalgForm,
-    /// Whether a keyed accumulate is routed to the ordered stages. A banded build routes whatever this says; for the other scalars it
+    /// Whether a keyed accumulate is routed to the ordered stages. An emulated build routes as its precision's sums are routed; for the other precisions it
     /// is as stated.
     pub route_to_ordered: bool,
     /// The launch bounds a device kernel states.
@@ -228,7 +229,7 @@ pub struct KernelRequest {
     /// The kernel's name.
     pub name: String,
     /// The scalar type.
-    pub scalar: Scalar,
+    pub precision: Scalar,
     /// The id of the target the request is for: the one the library serves (`Backend::target_id`).
     pub target: String,
     /// The kernel's kind.
@@ -306,8 +307,8 @@ pub struct TargetText {
     pub body: String,
     /// The entry function's name.
     pub entry: String,
-    /// The scalar mode's id.
-    pub mode: String,
+    /// The precision's id: `float64`, `float32` or `emulated`.
+    pub precision: String,
     /// Whether the lane loop runs its lanes side by side.
     pub vectorised: bool,
     /// The thread box, when the unit has one with an axis.
@@ -333,6 +334,39 @@ fn property(record: &Json, id: &str, name: &str) -> Result<bool, Refusal> {
         Some(Json::Bool(value)) => Ok(*value),
         _ => Err(bad(format!("the writer record of {id} states no {name}"))),
     }
+}
+
+/// The number the writer record `record` of `id` states as `name`.
+fn count(record: &Json, id: &str, name: &str) -> Result<u32, Refusal> {
+    match record.get(name) {
+        Some(Json::Num(text)) => text
+            .parse()
+            .map_err(|_| bad(format!("the writer record of {id} states {name} as {text}"))),
+        _ => Err(bad(format!("the writer record of {id} states no {name}"))),
+    }
+}
+
+/// The facts of the emulated precision the writer record `record` of `id` states: the widths of what its planes store, whether a
+/// partial carries its compensation and whether its sums take the ordered route. No fact names how the precision is emulated.
+fn emulated_facts(record: &Json, id: &str) -> Result<Emulated, Refusal> {
+    Ok(Emulated {
+        cell_bytes: count(record, id, "cell_bytes")?,
+        partial_bytes: count(record, id, "partial_bytes")?,
+        partial_compensated: property(record, id, "partial_compensated")?,
+        sums_ordered: property(record, id, "sums_ordered")?,
+    })
+}
+
+/// The facts of the emulated precision the writer record `record` of `id` states, which are those aether states for it in this build:
+/// a library written against another cell would cost its placement by another width than the lowering does.
+fn held_emulated(record: &Json, id: &str) -> Result<Emulated, Refusal> {
+    let stated = emulated_facts(record, id)?;
+    if stated != EMULATED {
+        return Err(bad(format!(
+            "the writer record of {id} states the emulated precision as {stated:?}, the build holds {EMULATED:?}"
+        )));
+    }
+    Ok(stated)
 }
 
 /// The index width of a kernel that states none: such a kernel runs at most 2^31 - 1 samples.
@@ -374,7 +408,8 @@ impl KernelRequest {
             own_unit_image: property(own, &self.target, "unit_image")?,
             own_warp_form: property(own, &self.target, "writes_warp_form")?,
             own_sample_per_thread: property(own, &self.target, "sample_per_thread")?,
-            own_banded: property(own, &self.target, "writes_banded")?,
+            own_emulated: property(own, &self.target, "writes_emulated")?,
+            emulated: held_emulated(own, &self.target)?,
         })
     }
 
@@ -406,8 +441,10 @@ pub struct BuildWriters {
     pub own_warp_form: bool,
     /// This library's writer writes one sample per thread.
     pub own_sample_per_thread: bool,
-    /// This library's writer writes the banded mode.
-    pub own_banded: bool,
+    /// This library's writer writes the emulated precision.
+    pub own_emulated: bool,
+    /// The facts of the emulated precision this library's writer states.
+    pub emulated: Emulated,
 }
 
 /// The facts of a text as a value.
@@ -684,7 +721,7 @@ fn pick<T: Debug + Copy>(all: &[T], name: &str, what: &str) -> Result<T, Refusal
 }
 
 /// The members of each closed set a request names, in declaration order.
-pub const SCALARS: [Scalar; 3] = [Scalar::Float64, Scalar::Float32, Scalar::Banded];
+pub const SCALARS: [Scalar; 3] = [Scalar::Float64, Scalar::Float32, Scalar::Emulated];
 /// The element type the IR names `name`: a real, `bool`, or a row of the integer table (`integers::of`); `None` for any other name.
 #[must_use]
 pub fn dtype_named(name: &str) -> Option<Dtype> {
@@ -1531,7 +1568,7 @@ impl KernelRequest {
         }
         let mut request = KernelRequest {
             name: kernel_name(keys.req("name")?)?,
-            scalar: member_of(&SCALARS, keys.req("scalar")?, "scalar")?,
+            precision: member_of(&SCALARS, keys.req("precision")?, "precision")?,
             target: text_of(keys.req("target")?, "target")?,
             kind: RequestKind::read(keys.req("kind")?)?,
             body: Body::read(keys.req("body")?)?,
@@ -1649,7 +1686,7 @@ impl KernelRequest {
     pub fn to_json(&self) -> String {
         let mut o: Vec<(String, Json)> = vec![
             ("name".into(), Json::Str(self.name.clone())),
-            ("scalar".into(), name_of(&self.scalar)),
+            ("precision".into(), name_of(&self.precision)),
             ("target".into(), Json::Str(self.target.clone())),
             ("kind".into(), self.kind.write()),
             ("body".into(), self.body.write()),
@@ -1727,7 +1764,7 @@ impl KernelAnswer {
                 ("body".into(), Json::Str(t.body.clone())),
                 ("entry".into(), Json::Str(t.entry.clone())),
                 ("symbol".into(), Json::Str(t.facts.symbol.clone())),
-                ("mode".into(), Json::Str(t.mode.clone())),
+                ("precision".into(), Json::Str(t.precision.clone())),
                 ("vectorised".into(), Json::Bool(t.vectorised)),
             ];
             o.push(("facts".into(), written_facts(&t.facts)));
@@ -1844,7 +1881,7 @@ impl KernelAnswer {
                 body: text_of(k.req("body")?, "body")?,
                 entry: text_of(k.req("entry")?, "entry")?,
                 facts: read_written_facts(k.req("facts")?, symbol)?,
-                mode: text_of(k.req("mode")?, "mode")?,
+                precision: text_of(k.req("precision")?, "precision")?,
                 vectorised: flag_of(k.req("vectorised")?, "vectorised")?,
                 thread_box,
             };
@@ -1949,7 +1986,7 @@ mod tests {
     fn request() -> KernelRequest {
         KernelRequest {
             name: "k".into(),
-            scalar: Scalar::Float64,
+            precision: Scalar::Float64,
             target: "host".into(),
             kind: RequestKind {
                 guard: Guard::Masks(vec!["m".into()]),
@@ -2310,15 +2347,18 @@ mod tests {
     fn a_scalar_the_library_does_not_know_is_refused_by_name() {
         let text = |scalar: &str| {
             format!(
-                r#"{{"name": "k", "scalar": "{scalar}", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}}}"#
+                r#"{{"name": "k", "precision": "{scalar}", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}}}"#
             )
         };
-        for known in ["Float64", "Float32", "Banded"] {
+        for known in ["Float64", "Float32", "Emulated"] {
             KernelRequest::from_json(&text(known)).unwrap();
         }
         let why = KernelRequest::from_json(&text("Float128")).unwrap_err();
         assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
-        assert_eq!(why.reason, "not in this build: member Float128 of scalar");
+        assert_eq!(
+            why.reason,
+            "not in this build: member Float128 of precision"
+        );
     }
 
     #[test]
@@ -2615,11 +2655,11 @@ mod tests {
         read
     }
 
-    /// Oracle: writer-door 3.6, each decision of a text is the own writer's: one sample per thread, the banded mode, the warp form.
+    /// Oracle: writer-door 3.6, each decision of a text is the own writer's: one sample per thread, the emulated precision, the warp form.
     #[test]
     fn the_build_values_are_formed_from_the_own_writer() {
         use crate::testing::{TestDevice, TestHost};
-        let values = |w: BuildWriters| (w.own_sample_per_thread, w.own_banded, w.own_warp_form);
+        let values = |w: BuildWriters| (w.own_sample_per_thread, w.own_emulated, w.own_warp_form);
         let device = build_of(&TestDevice, "accel").build_writers().unwrap();
         assert_eq!(values(device), (true, true, true));
         let host = build_of(&TestHost, "host").build_writers().unwrap();
@@ -2664,9 +2704,9 @@ mod tests {
         let member = good.replacen("\"Float64\"", "\"Float16\"", 1);
         assert_eq!(
             KernelRequest::from_json(&member),
-            Err(unknown("member Float16 of scalar"))
+            Err(unknown("member Float16 of precision"))
         );
-        let missing = good.replacen("\"name\":\"k\",\"scalar\"", "\"scalar\"", 1);
+        let missing = good.replacen("\"name\":\"k\",\"precision\"", "\"precision\"", 1);
         assert_eq!(
             KernelRequest::from_json(&missing),
             Err(unknown("request key name missing in request"))

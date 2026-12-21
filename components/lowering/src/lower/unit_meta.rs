@@ -180,10 +180,10 @@ closed! {
 }
 closed! {
     /// What `Real` is on the wire.
-    pub enum ScalarType {
-        /** 64-bit floats. */ Float64 = 0 => "EG_SCALAR_FLOAT64",
-        /** 32-bit floats. */ Float32 = 1 => "EG_SCALAR_FLOAT32",
-        /** Banded accumulators. */ Banded = 2 => "EG_SCALAR_BANDED",
+    pub enum Precision {
+        /** 64-bit floats. */ Float64 = 0 => "EG_PRECISION_FLOAT64",
+        /** 32-bit floats. */ Float32 = 1 => "EG_PRECISION_FLOAT32",
+        /** The emulated precision. */ Emulated = 2 => "EG_PRECISION_EMULATED",
     }
 }
 closed! {
@@ -209,7 +209,7 @@ closed! {
         /** Signed 32-bit. */ Int32 = 2 => "EG_DTYPE_INT32",
         /** Unsigned 32-bit. */ Uint32 = 3 => "EG_DTYPE_UINT32",
         /** A flag. */ Bool = 4 => "EG_DTYPE_BOOL",
-        /** A partial sum of a banded unit. */ BandPartial = 5 => "EG_DTYPE_BAND_PARTIAL",
+        /** A partial sum of an emulated unit. */ EmulatedPartial = 5 => "EG_DTYPE_EMULATED_PARTIAL",
         /** Unsigned 64-bit. */ Uint64 = 6 => "EG_DTYPE_UINT64",
     }
 }
@@ -239,7 +239,7 @@ impl WireDtype {
             Self::Uint32 => "uint32",
             Self::Uint64 => "uint64",
             Self::Bool => "bool",
-            Self::BandPartial => "band_partial",
+            Self::EmulatedPartial => "emulated_partial",
         }
     }
 
@@ -1099,7 +1099,7 @@ record! {
         /// How the unit is loaded.
         pub pattern: Pattern,
         /// What `Real` is.
-        pub scalar_type: ScalarType,
+        pub precision: Precision,
         /// The bytes of the unit's address type: 4, or 8 when the request states a count of elements that 32 bits do not hold.
         pub address_bytes: i32,
         /// The stages of a split unit.

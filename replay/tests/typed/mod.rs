@@ -114,6 +114,15 @@ fn facts_of(target: Target) -> String {
     facts_stating(target, None)
 }
 
+/// The caches of the test's host as its machine answer states them.
+fn host_caches() -> Vec<(String, Json)> {
+    vec![
+        ("l1d_cache_bytes".to_string(), Json::Num("32768".into())),
+        ("l2_cache_bytes".to_string(), Json::Num("1048576".into())),
+        ("cache_source".to_string(), Json::Str("stated".into())),
+    ]
+}
+
 /// The facts the library of `target` answers for the test's machine, whose device states the architecture `arch`.
 fn facts_stating(target: Target, arch: Option<&str>) -> String {
     let (name, compiler, mut stated) = match target {
@@ -124,6 +133,9 @@ fn facts_stating(target: Target, arch: Option<&str>) -> String {
             vec![
                 ("headers".to_string(), Json::Str("roots".into())),
                 ("gcc".to_string(), Json::Bool(false)),
+                ("l1d_bytes".to_string(), Json::Num("32768".into())),
+                ("l2_bytes".to_string(), Json::Num("1048576".into())),
+                ("cache_source".to_string(), Json::Str("stated".into())),
             ],
         ),
         Target::Device => (
@@ -176,11 +188,17 @@ fn members_of(call: &Call, target: Target) -> Vec<(String, Json)> {
     };
     members.retain(|(name, _)| name != "target");
     members.push(("target".into(), Json::Str(id_of(target).into())));
+    // the host's caches are stated in the machine answer, as a machine that states its own caches states them, so the host text's
+    // tile rule is the same on every machine
+    let stated = match target {
+        Target::Host => vec![("host".to_string(), Json::Obj(host_caches()))],
+        Target::Device => vec![],
+    };
     members.push((
         "machine".into(),
         Json::Obj(vec![
             ("key".into(), Json::Str(format!("replay-{}", id_of(target)))),
-            ("stated".into(), Json::Obj(vec![])),
+            ("stated".into(), Json::Obj(stated)),
             ("tools_absent".into(), Json::Null),
         ]),
     ));

@@ -473,3 +473,78 @@ fn two_libraries_entering_host_memory_are_refused_by_name_in_the_order_searched(
     let device = folder_with(&manifest_of("dev", &[&row_entered("dev", "device")]));
     assert!(roster::of_folders(&folders(&[&first, &device])).is_ok());
 }
+
+/// A row of `id` entered as `entry` and of the class `class` (a lowercase word).
+fn row_classed(id: &str, entry: &str, class: &str) -> String {
+    row_entered(id, entry).replace(r#""cut""#, &format!(r#""class":"{class}","cut""#))
+}
+
+#[test]
+fn a_row_states_its_class_as_one_lowercase_word() {
+    let wrong = row_classed("host", "host", "Wide Class");
+    let why = refusal(&manifest_of("m", &[&wrong]));
+    assert!(
+        why.contains("the target row member class is 'Wide Class'; it is one lowercase word"),
+        "{why}"
+    );
+    let number = row("host").replace(r#""cut""#, r#""class":3,"cut""#);
+    assert!(refusal(&manifest_of("m", &[&number])).contains("the target row member class is 3"));
+    let kept = manifest::read(&folder_with(&manifest_of(
+        "m",
+        &[&row_classed("host", "host", "serial")],
+    )))
+    .unwrap();
+    let rows = kept.get("targets").unwrap().arr();
+    assert_eq!(rows[0].get("class").and_then(J::str), Some("serial"));
+}
+
+#[test]
+fn a_class_word_resolves_to_the_one_target_of_that_class_and_two_of_one_class_are_refused_naming_both(
+) {
+    let one = roster::of_folders(&folders(&[&folder_with(&manifest_of(
+        "all",
+        &[
+            &row_classed("host", "host", "serial"),
+            &row_classed("gamma", "device", "gpu"),
+            &row_entered("embedded-c", "source"),
+        ],
+    ))]))
+    .unwrap();
+    assert_eq!(
+        roster::serving(&one, "gpu").unwrap(),
+        r#"{"id":"gamma","aerie":"all","backend":"all","ordinal":0}"#
+    );
+    assert_eq!(
+        roster::serving(&one, " GPU:1 ").unwrap(),
+        r#"{"id":"gamma","aerie":"all","backend":"all","ordinal":1}"#
+    );
+    assert_eq!(
+        roster::serving(&one, "serial").unwrap(),
+        r#"{"id":"host","aerie":"all","backend":"all"}"#
+    );
+    // a class no target states is a target nobody serves, as any other word
+    assert!(roster::serving(&one, "tpu")
+        .unwrap_err()
+        .contains("served by no backend"));
+    let two = roster::of_folders(&folders(&[
+        &folder_with(&manifest_of(
+            "first",
+            &[&row_classed("gamma", "device", "gpu")],
+        )),
+        &folder_with(&manifest_of(
+            "second",
+            &[&row_classed("delta", "device", "gpu")],
+        )),
+    ]))
+    .unwrap();
+    let why = roster::serving(&two, "gpu").unwrap_err();
+    assert!(
+        why.contains("'gamma'") && why.contains("'delta'") && why.contains("gpu"),
+        "{why}"
+    );
+    // the exact ids still resolve
+    assert!(roster::serving(&two, "delta")
+        .unwrap()
+        .contains(r#""id":"delta""#));
+    assert!(roster::serving(&two, "gpu:0").is_err());
+}

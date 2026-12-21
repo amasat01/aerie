@@ -638,7 +638,7 @@ fn join_pair(
 fn differs(a: &UnitMeta, b: &UnitMeta) -> Option<&'static str> {
     let rows: [(&'static str, bool); 3] = [
         ("name", a.name == b.name),
-        ("scalar_type", a.scalar_type == b.scalar_type),
+        ("precision", a.precision == b.precision),
         ("address_bytes", a.address_bytes == b.address_bytes),
     ];
     rows.into_iter()

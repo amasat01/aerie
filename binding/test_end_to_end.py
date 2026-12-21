@@ -25,7 +25,7 @@ ADD = "(('kind', 'add'), ('literal', None))"
 ASSIGN = "(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'))"
 REQUEST = {
     "name": "axpb",
-    "scalar": "Float64",
+    "precision": "Float64",
     "target": "host",
     "kind": {"guard": "Default", "active_set": False, "sink": "Plain"},
     "body": {"Plain": {"name": "axpb", "sinks": [3], "declared": [], "exempt": []}},
@@ -439,7 +439,7 @@ def published_corpus_kernel(c, lib, folder_of_lib, machine, work, root, name):
 # the members the published description of the corpus kernel states: those of every unit, those
 # its request's planes and broadcast pattern give, the costs the merge states and the record's own
 PUBLISHED_MEMBERS = {
-    "kernel", "scalar_type", "exec_access", "digest", "params", "mutables", "arg_widths",
+    "kernel", "precision", "exec_access", "digest", "params", "mutables", "arg_widths",
     "arg_shapes", "arg_dtypes", "slot_shapes", "wide_inputs", "plane_outputs", "zeroed_outputs",
     "dispatch", "planes_written", "buffers", "arg_spec", "arg_mirrors", "terminated_readonly",
     "launch", "slots", "broadcast", "unused_planes", "dispatch_costs",

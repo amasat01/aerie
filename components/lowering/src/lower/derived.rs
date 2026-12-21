@@ -361,7 +361,7 @@ fn taped_rows(
         return if none {
             Ok(vec![])
         } else {
-            Err(refuse(name, "taped", "only a taping twin has taped planes"))
+            Err(refuse(name, "taped", "only a taping twin has taped arrays"))
         };
     }
     let mut row0 = 0;

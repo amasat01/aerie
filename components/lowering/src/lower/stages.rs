@@ -76,10 +76,10 @@ pub(super) fn split(
 /// The warp rows this library's unit may take: those of the card for the build's scalar type when this library's writer writes the
 /// warp form, none otherwise. The card has already dropped a double row for a device whose FP64 rate is low.
 fn warp_rows(request: &KernelRequest, card: &BuildNumbers) -> Result<Vec<WarpEntry>, Refusal> {
-    let scalar = match request.scalar {
+    let scalar = match request.precision {
         Scalar::Float32 => "float32",
         Scalar::Float64 => "float64",
-        Scalar::Banded => return Ok(vec![]),
+        Scalar::Emulated => return Ok(vec![]),
     };
     let writers = request.build_writers()?;
     if !writers.own_warp_form {
@@ -98,7 +98,9 @@ pub(super) fn stage_facts(
     // sum no listed sample writes is read all the same
     let over_set = request.kind.active_set || request.kind.lanes.is_some();
     Ok(StageFacts {
-        routed: request.settings.route_to_ordered || request.scalar == Scalar::Banded,
+        routed: request.settings.route_to_ordered
+            || (request.precision == Scalar::Emulated
+                && request.build_writers()?.emulated.sums_ordered),
         serial: card.serial_lanes,
         team: TeamLimits {
             form: request.settings.linalg_form,
@@ -444,7 +446,7 @@ pub(super) fn source_unit(
         flags: meta_fill::checked(request, &slots),
         name: format!("{}_source", member.name),
         digest,
-        scalar_type: meta_fill::scalar(request.scalar),
+        precision: meta_fill::scalar(request.precision),
         body: Body {
             access: meta_fill::access(typed.access),
             slots,
@@ -484,7 +486,7 @@ fn own_scratch(slot: &DeclaredSlot) -> Result<PlaneRecord, Refusal> {
     let fill = match &slot.winner_of {
         Some(ranked) => Some(dtype.all_ones().ok_or_else(|| {
             bad(format!(
-                "{}: the winner plane of {ranked} holds lane numbers, an unsigned integer, not {}",
+                "{}: the winner array of {ranked} holds lane numbers, an unsigned integer, not {}",
                 slot.name,
                 dtype.word()
             ))
@@ -561,7 +563,7 @@ fn staged(
             n => format!("{}_{}", unit.member.name, n + 1),
         };
         let mut sinks = stage.sinks.clone();
-        let mut planes = team_planes(stage.team.as_ref(), request.scalar == Scalar::Banded);
+        let mut planes = team_planes(stage.team.as_ref(), request.precision == Scalar::Emulated);
         if wide && stage.team.is_none() && stage.space == Space::Lanes {
             if let Some(placed) = place_sinks(ctx, request, &cards.deciding, &sinks, &taken)? {
                 // SAFETY: `ctx` is the live context the caller holds; it is only read here.
@@ -679,9 +681,9 @@ fn add(block: &mut StageBlock, note: &Note) {
     }
 }
 
-/// The scratch planes of a team stage as the answer records them. A partial sum is the build's scalar, or a band of them when the
-/// scalar is banded.
-fn team_planes(team: Option<&TeamSpec>, banded: bool) -> Vec<PlaneRecord> {
+/// The scratch planes of a team stage as the answer records them. A partial sum is the build's precision, or the emulated
+/// precision's own partial when the precision is emulated.
+fn team_planes(team: Option<&TeamSpec>, emulated: bool) -> Vec<PlaneRecord> {
     let Some(spec) = team else { return vec![] };
     let keys = match &spec.grid {
         TeamGrid::Keys { keyed, .. } => Some(keyed_record(keyed)),
@@ -691,8 +693,8 @@ fn team_planes(team: Option<&TeamSpec>, banded: bool) -> Vec<PlaneRecord> {
         TeamGrid::Chunks { target } | TeamGrid::Targets { target } => Some(target.clone()),
         _ => None,
     };
-    let dtype = |plane: &Plane| match (plane.dtype, banded) {
-        ("partial", true) => "band_partial",
+    let dtype = |plane: &Plane| match (plane.dtype, emulated) {
+        ("partial", true) => "emulated_partial",
         ("partial", false) => "real",
         (other, _) => other,
     };
@@ -724,7 +726,7 @@ fn space_record(stage: &Stage, keyed: &[Keyed], kernel: &str) -> Result<StageSpa
             let plane = keyed.iter().find(|k| &k.kept == kept);
             let plane = plane.ok_or_else(|| {
                 nib(format!(
-                    "{kernel}: a stage over the keys {kept:?} that no keyed plane the kernel folds keeps"
+                    "{kernel}: a stage over the keys {kept:?} that no keyed array the kernel folds keeps"
                 ))
             })?;
             StageSpace::Keys(keyed_record(plane))
@@ -774,7 +776,8 @@ fn team_record(spec: &TeamSpec) -> TeamRecord {
 fn read_slots(ctx: *mut Ctx, reads: &[u32]) -> Result<Vec<DeclaredSlot>, Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let context = unsafe { &*ctx };
-    let missing = || fault("a plane read in place with a role or a type the request does not know");
+    let missing =
+        || fault("an array read in place with a role or a type the request does not know");
     reads
         .iter()
         .map(|&leaf| {
@@ -908,7 +911,7 @@ mod tests {
             )
             .unwrap();
         let request = KernelRequest::from_json(&format!(
-            r#"{{"name": "k", "scalar": "Float64", "target": "host", "kind": {kind}, "body": {{"Plain": {{"name": "k", "sinks": [{out}], "declared": [], "exempt": []}}}}}}"#
+            r#"{{"name": "k", "precision": "Float64", "target": "host", "kind": {kind}, "body": {{"Plain": {{"name": "k", "sinks": [{out}], "declared": [], "exempt": []}}}}}}"#
         ))
         .unwrap();
         let RequestBody::Plain(member) = &request.body else {
@@ -969,7 +972,7 @@ mod tests {
             .new_node("Assign", "(('name', 'z'), ('value', #0))", &[x])
             .unwrap();
         let request = KernelRequest::from_json(&format!(
-            r#"{{"name": "k", "scalar": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [{sum}, {keyed}], "declared": [{{"role": "PlaneOut", "name": "s_c", "dtype": "F64", "shape": [], "axes": [{{"label": "k"}}], "zeroed": true, "companion_of": "s"}}], "exempt": []}}}}}}"#
+            r#"{{"name": "k", "precision": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [{sum}, {keyed}], "declared": [{{"role": "PlaneOut", "name": "s_c", "dtype": "F64", "shape": [], "axes": [{{"label": "k"}}], "zeroed": true, "companion_of": "s"}}], "exempt": []}}}}}}"#
         ))
         .unwrap();
         let RequestBody::Plain(whole) = &request.body else {

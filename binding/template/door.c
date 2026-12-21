@@ -121,9 +121,10 @@
     X(eg_sync)                                                                                     \
     X(eg_plane_new)                                                                                \
     X(eg_plane_dlpack)                                                                             \
-    X(eg_banded_pack)                                                                              \
-    X(eg_banded_unpack)                                                                            \
-    X(eg_banded_pack_scalar)                                                                       \
+    X(eg_emulated_layout)                                                                          \
+    X(eg_emulated_pack)                                                                            \
+    X(eg_emulated_unpack)                                                                          \
+    X(eg_emulated_pack_scalar)                                                                     \
     X(eg_plan_entry_figures)                                                                       \
     X(eg_plan_counters)                                                                            \
     X(eg_runner_reset)                                                                             \
@@ -3084,7 +3085,7 @@ static PyObject* m_event_elapsed(PyObject* self, PyObject* args)
     return PyFloat_FromDouble(ms);
 }
 
-/* ---- planes the door makes, banded cells, figures and reset -------------------------------- */
+/* ---- planes the door makes, emulated cells, figures and reset -------------------------------- */
 
 /* plane_new(shape, dtype_code, dtype_bits, kind=EG_MEM_HOST, flags=0, device=EG_DEVICE_DEFAULT): a
  * plane the door owns on the member `device` names; the dtype is the DLPack code (kDLInt 0, kDLUInt
@@ -3762,74 +3763,105 @@ done:
     return res;
 }
 
-/* The bytes of a banded conversion's input: n 8-byte items, aligned as the door reads them. On a
- * refusal an exception is set and the buffer is not held. */
-static int banded_input(PyObject* obj, Py_buffer* view, const char* name)
+/* The bytes of an emulated conversion's input: whole items of `item` bytes, aligned as the door
+ * reads them. On a refusal an exception is set and the buffer is not held. */
+static int emulated_input(PyObject* obj, Py_buffer* view, const char* name, uint32_t item)
 {
     if (PyObject_GetBuffer(obj, view, PyBUF_SIMPLE) < 0)
         return -1;
-    if (view->len % 8 != 0 || (uintptr_t)view->buf % 8 != 0) {
+    if (view->len % item != 0 || (uintptr_t)view->buf % 8 != 0) {
         PyErr_Format(PyExc_ValueError,
-            "%s: the input is whole 8-byte items at an 8-byte aligned address; got %zd bytes", name,
-            view->len);
+            "%s: the input is whole %u-byte items at an 8-byte aligned address; got %zd bytes",
+            name, (unsigned)item, view->len);
         PyBuffer_Release(view);
         return -1;
     }
     return 0;
 }
 
-/* banded_pack(values): the bytes of the 8-byte banded cells of the float64 values, given as the
- * bytes of an array of float64 (any object with the buffer protocol). */
-static PyObject* m_banded_pack(PyObject* self, PyObject* args)
+/* The bytes of one emulated real and of one emulated partial sum, as the door states them. */
+static int emulated_layout(Door* d, uint32_t* cell, uint32_t* partial)
+{
+    return door_check(d, WITHOUT_GIL(d->fn.eg_emulated_layout(d->ctx, cell, partial)));
+}
+
+/* emulated_layout(): (the bytes of one emulated real, the bytes of one emulated partial sum). */
+static PyObject* m_emulated_layout(PyObject* self, PyObject* args)
+{
+    Door* d       = (Door*)self;
+    uint32_t cell = 0, partial = 0;
+    (void)args;
+    if (!door_ready(d) || emulated_layout(d, &cell, &partial) < 0)
+        return NULL;
+    return Py_BuildValue("(II)", (unsigned)cell, (unsigned)partial);
+}
+
+/* emulated_pack(values): the bytes of the emulated cells of the float64 values, given as the
+ * bytes of an array of float64 (any object with the buffer protocol). The result holds
+ * cell-bytes per value, as the door states it. */
+static PyObject* m_emulated_pack(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
     PyObject* source;
     Py_buffer view;
+    uint32_t cell = 0, partial = 0;
     if (!PyArg_ParseTuple(args, "O", &source) || !door_ready(d)
-        || banded_input(source, &view, "banded_pack") < 0)
+        || emulated_layout(d, &cell, &partial) < 0
+        || emulated_input(source, &view, "emulated_pack", 8) < 0)
         return NULL;
-    PyObject* res = PyBytes_FromStringAndSize(NULL, view.len);
+    uint64_t n         = (uint64_t)(view.len / 8);
+    uint64_t out_bytes = n * cell;
+    PyObject* res      = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)out_bytes);
     if (res
         && door_check(d,
-               WITHOUT_GIL(d->fn.eg_banded_pack(d->ctx, (const double*)view.buf,
-                   (uint64_t*)PyBytes_AsString(res), (uint64_t)(view.len / 8))))
+               WITHOUT_GIL(d->fn.eg_emulated_pack(
+                   d->ctx, (const double*)view.buf, n, PyBytes_AsString(res), out_bytes)))
             < 0)
         Py_CLEAR(res);
     PyBuffer_Release(&view);
     return res;
 }
 
-/* banded_unpack(cells): the bytes of the float64 of each banded cell, given as the bytes of an
- * array of uint64 (any object with the buffer protocol). */
-static PyObject* m_banded_unpack(PyObject* self, PyObject* args)
+/* emulated_unpack(cells): the bytes of the float64 of each emulated cell, given as the bytes of
+ * an array of cells (any object with the buffer protocol). */
+static PyObject* m_emulated_unpack(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
     PyObject* source;
     Py_buffer view;
+    uint32_t cell = 0, partial = 0;
     if (!PyArg_ParseTuple(args, "O", &source) || !door_ready(d)
-        || banded_input(source, &view, "banded_unpack") < 0)
+        || emulated_layout(d, &cell, &partial) < 0
+        || emulated_input(source, &view, "emulated_unpack", cell) < 0)
         return NULL;
-    PyObject* res = PyBytes_FromStringAndSize(NULL, view.len);
+    uint64_t n    = (uint64_t)view.len / cell;
+    PyObject* res = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(n * 8));
     if (res
         && door_check(d,
-               WITHOUT_GIL(d->fn.eg_banded_unpack(d->ctx, (const uint64_t*)view.buf,
-                   (double*)PyBytes_AsString(res), (uint64_t)(view.len / 8))))
+               WITHOUT_GIL(d->fn.eg_emulated_unpack(
+                   d->ctx, view.buf, (uint64_t)view.len, (double*)PyBytes_AsString(res), n)))
             < 0)
         Py_CLEAR(res);
     PyBuffer_Release(&view);
     return res;
 }
 
-static PyObject* m_banded_pack_scalar(PyObject* self, PyObject* args)
+/* emulated_pack_scalar(x): the bytes of the emulated cell of one float64 value. */
+static PyObject* m_emulated_pack_scalar(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
     double x;
-    uint64_t cell = 0;
-    if (!PyArg_ParseTuple(args, "d", &x) || !door_ready(d))
+    uint32_t cell = 0, partial = 0;
+    if (!PyArg_ParseTuple(args, "d", &x) || !door_ready(d)
+        || emulated_layout(d, &cell, &partial) < 0)
         return NULL;
-    if (door_check(d, WITHOUT_GIL(d->fn.eg_banded_pack_scalar(d->ctx, x, &cell))) < 0)
-        return NULL;
-    return PyLong_FromUnsignedLongLong(cell);
+    PyObject* res = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)cell);
+    if (res
+        && door_check(d,
+               WITHOUT_GIL(d->fn.eg_emulated_pack_scalar(d->ctx, x, PyBytes_AsString(res), cell)))
+            < 0)
+        Py_CLEAR(res);
+    return res;
 }
 
 /* plan_entry_figures(plan): what the driver reported for the plan's device function. */
@@ -4989,9 +5021,10 @@ static PyObject* m_launch_recipe_free(PyObject* self, PyObject* args)
     A(sync)                                                                                        \
     K(plane_new)                                                                                   \
     K(plane_dlpack)                                                                                \
-    A(banded_pack)                                                                                 \
-    A(banded_unpack)                                                                               \
-    A(banded_pack_scalar)                                                                          \
+    A(emulated_layout)                                                                             \
+    A(emulated_pack)                                                                               \
+    A(emulated_unpack)                                                                             \
+    A(emulated_pack_scalar)                                                                        \
     A(plan_entry_figures)                                                                          \
     A(plan_counters)                                                                               \
     A(runner_reset)                                                                                \

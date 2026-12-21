@@ -35,15 +35,15 @@ fn cut_pieces(
     row: &facts::FusionRow,
 ) -> Result<Vec<Piece>, Refusal> {
     let cutting = members.len() > 1 && request.group == 1;
-    if cutting && request.scalar == Scalar::Banded {
-        return Err(nib("the cuts of a chain of a banded kernel"));
+    if cutting && request.precision == Scalar::Emulated {
+        return Err(nib("the cuts of a chain of an emulated kernel"));
     }
     let cut = match cutting {
         true => cuts(
             ctx,
             members,
             row,
-            (real_bytes(request.scalar) == 4, CHAIN_SAMPLES),
+            (real_bytes(request.precision) == 4, CHAIN_SAMPLES),
         )
         .map_err(wing)?,
         false => vec![],
@@ -235,7 +235,7 @@ mod tests {
         let first = write(ctx, "y", op(ctx, "exp", &[read(ctx, "x")]));
         let second = write(ctx, "z", op(ctx, "exp", &[read(ctx, "y")]));
         let request = KernelRequest::from_json(&format!(
-            r#"{{"name": "k", "scalar": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Chain": [{{"name": "a", "sinks": [{first}], "declared": [], "exempt": []}}, {{"name": "b", "sinks": [{second}], "declared": [], "exempt": []}}]}}}}"#
+            r#"{{"name": "k", "precision": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Chain": [{{"name": "a", "sinks": [{first}], "declared": [], "exempt": []}}, {{"name": "b", "sinks": [{second}], "declared": [], "exempt": []}}]}}}}"#
         ))
         .unwrap();
         let RequestBody::Chain(bodies) = &request.body else {

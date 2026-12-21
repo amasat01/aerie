@@ -6,7 +6,7 @@ use super::derived::Events;
 use super::request::{declared_slots, DeclaredSlot, KernelRequest, RelationKind, UnitAnswer};
 use super::unit_meta::{
     Access, BranchCost, DerivedRole, Dispatch, DispatchStrategy, FactValue, Keyed, PlaneLayout,
-    PlaneUnit, ReduceOp, ScalarType, Slot, SlotRole, Stage, TargetRecord, Team, TeamGrid, UnitMeta,
+    PlaneUnit, Precision, ReduceOp, Slot, SlotRole, Stage, TargetRecord, Team, TeamGrid, UnitMeta,
     WideLayout, Wire, WireDtype, FINISH_ENTRY_COUNTS, SLOT_GATHER, SLOT_PARAM_PLANE, SLOT_PRIOR,
     SLOT_ZEROED,
 };
@@ -151,7 +151,7 @@ fn describe(
         .filter(|s| !is_fault_cells(request, &s.name))
         .cloned()
         .collect();
-    let scalar = scalar_word(meta.scalar_type);
+    let scalar = scalar_word(meta.precision);
     // the unit that lists the stages this unit is one of, and this unit's place among them
     let listing = family.metas.iter().copied().find_map(|source| {
         let at = source
@@ -175,7 +175,7 @@ fn describe(
     };
     let mut kept: Vec<(Cow<'static, str>, J)> = vec![
         ("kernel".into(), text(&meta.name)),
-        ("scalar_type".into(), text(scalar)),
+        ("precision".into(), text(scalar)),
         ("exec_access".into(), text(access_word(meta.body.access))),
         ("digest".into(), text(&meta.digest)),
         (
@@ -1377,11 +1377,11 @@ fn target_entry(record: &TargetRecord) -> TargetEntry {
 }
 
 /// The word the description states a scalar type with.
-fn scalar_word(scalar: ScalarType) -> &'static str {
+fn scalar_word(scalar: Precision) -> &'static str {
     match scalar {
-        ScalarType::Float64 => "float64",
-        ScalarType::Float32 => "float32",
-        ScalarType::Banded => "banded",
+        Precision::Float64 => "float64",
+        Precision::Float32 => "float32",
+        Precision::Emulated => "emulated",
     }
 }
 

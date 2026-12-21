@@ -220,7 +220,7 @@ fn full_tree() -> UnitMeta {
         }],
         keyed: vec![keyed],
         team_planes: vec![TeamPlane {
-            dtype: WireDtype::BandPartial,
+            dtype: WireDtype::EmulatedPartial,
             unit: PlaneUnit::Target,
             layout: PlaneLayout::PlaneMajor,
             wide: WideLayout::WarpTiled,
@@ -308,7 +308,7 @@ fn full_tree() -> UnitMeta {
         name: "u".into(),
         digest,
         pattern: Pattern::Pure,
-        scalar_type: ScalarType::Banded,
+        precision: Precision::Emulated,
         address_bytes: 4,
         stages: vec![Stage {
             unit: reference,
@@ -462,7 +462,7 @@ fn every_closed_set_and_name_is_the_headers() {
     }
     sets!(
         Pattern,
-        ScalarType,
+        Precision,
         SlotRole,
         WireDtype,
         Access,

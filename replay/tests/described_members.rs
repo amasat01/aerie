@@ -12,7 +12,7 @@ use codec::json::{parse, J};
 /// The members every unit's description states, whatever its kernel.
 const EVERY_UNIT: [&str; 16] = [
     "kernel",
-    "scalar_type",
+    "precision",
     "exec_access",
     "digest",
     "params",

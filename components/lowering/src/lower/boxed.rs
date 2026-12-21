@@ -16,7 +16,7 @@ pub(super) fn thread_box(
     walk: &Walk,
     box_lanes: &[(String, i64)],
 ) -> Result<Option<ThreadBox>, Refusal> {
-    let scalar = format!("{:?}", request.scalar).to_lowercase();
+    let scalar = format!("{:?}", request.precision).to_lowercase();
     let Some(&(_, card_lanes)) = box_lanes.iter().find(|(name, _)| *name == scalar) else {
         return Ok(None);
     };

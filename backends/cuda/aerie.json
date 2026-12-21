@@ -6,6 +6,7 @@
       "request": "cuda",
       "about": "CUDA device image for one GPU architecture",
       "cut": "leads",
+      "class": "gpu",
       "entry": "device",
       "format": "ptx"
     }

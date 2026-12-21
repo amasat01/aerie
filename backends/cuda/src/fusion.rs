@@ -16,7 +16,7 @@ pub fn device_row(arch: &str, scalar: Scalar, docs: &CardSet) -> Result<FusionRo
         .filter(|(_, dtype, _)| match scalar {
             Scalar::Float32 => dtype == "float32",
             Scalar::Float64 => dtype == "float64",
-            Scalar::Banded => false,
+            Scalar::Emulated => false,
         })
         .map(|(cc, _, row)| (cc, row))
         .collect();
@@ -62,7 +62,7 @@ mod tests {
             (64, None, Some(2.7))
         );
         assert_eq!(regs(&one, "sm_61", Scalar::Float64).regs_file, 255);
-        assert_eq!(regs(&one, "sm_61", Scalar::Banded).regs_file, 255);
+        assert_eq!(regs(&one, "sm_61", Scalar::Emulated).regs_file, 255);
     }
 
     /// Oracle: of two rows of one type the one of the architecture with hardware nearest the build's wins (`sm_61` and `sm_75` have an

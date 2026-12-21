@@ -153,6 +153,43 @@ fn entry_of<'a>(aeries: &'a [J], id: &str) -> &'a str {
         .unwrap_or_default()
 }
 
+/// The class the row of `id` states, none for a row of no class.
+fn class_of<'a>(aeries: &'a [J], id: &str) -> Option<&'a str> {
+    aeries
+        .iter()
+        .flat_map(|aerie| aerie.get("targets").map_or(&[][..], J::arr))
+        .find(|row| row.get("request").and_then(J::str) == Some(id))
+        .and_then(|row| row.get("class").and_then(J::str))
+}
+
+/// The exact id a class word names: the one target whose row states that class. Another word is returned as it is, and so is a word
+/// that is the id of a target served (an exact id wins).
+///
+/// # Errors
+/// The sentence naming the class and both targets when two states it.
+fn resolved(aeries: &[J], owned: &[(String, String)], word: &str) -> Result<String, String> {
+    if owned.iter().any(|(known, _)| known == word) {
+        return Ok(word.to_string());
+    }
+    let named: Vec<&str> = owned
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .filter(|id| class_of(aeries, id) == Some(word))
+        .collect();
+    match named[..] {
+        [] => Ok(word.to_string()),
+        [only] => Ok(only.to_string()),
+        _ => Err(format!(
+            "the class {word} is served by more than one target, {}; name the one",
+            named
+                .iter()
+                .map(|id| quote(id))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )),
+    }
+}
+
 /// The device targets served, comma separated; `none is served` for no device.
 fn devices_served(aeries: &[J], owned: &[(String, String)]) -> String {
     let devices: Vec<&str> = owned
@@ -184,6 +221,7 @@ fn placed(aeries: &[J], owned: &[(String, String)], place: &str) -> Result<Strin
         .filter(|_| digits)
         .ok_or_else(refused)?;
     let id = canonical(id).map_err(|_| refused())?;
+    let id = resolved(aeries, owned, &id)?;
     let (id, aerie) = owned
         .iter()
         .find(|(known, _)| *known == id && entry_of(aeries, known) == "device")
@@ -227,6 +265,7 @@ pub fn serving(roster: &str, target: &str) -> Result<String, String> {
     let roster = parse(roster)?;
     let aeries = roster.get("aeries").map_or(&[][..], J::arr);
     let owned = owners(aeries)?;
+    let id = resolved(aeries, &owned, &id)?;
     if let Some((id, aerie)) = owned.iter().find(|(known, _)| *known == id) {
         let mut members = vec![
             ("id".into(), J::Str(id.clone().into())),

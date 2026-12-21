@@ -1,6 +1,6 @@
 //! A build over the host and the device library: the device library leads and states a record, the host library lowers to it, and
 //! `merge` joins the two answers. A library's texts do not change with the other's presence, a companion refuses a cut it cannot
-//! meet, the answer states the steps table and the dispatch costs of its target, a reserved kernel name is refused, and a banded
+//! meet, the answer states the steps table and the dispatch costs of its target, a reserved kernel name is refused, and an emulated
 //! device kernel lowers by the correction planes its declaration states.
 #![allow(
     clippy::unwrap_used,
@@ -95,7 +95,7 @@ fn request_over(
     lane_space: &str,
 ) -> KernelRequest {
     let base = format!(
-        r#"{{"name": "k", "scalar": "{scalar}", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": {sinks}, "declared": {declared}, "exempt": []}}}}, "lane_space": {lane_space}}}"#
+        r#"{{"name": "k", "precision": "{scalar}", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": {sinks}, "declared": {declared}, "exempt": []}}}}, "lane_space": {lane_space}}}"#
     );
     let mut request = KernelRequest::from_json(&base).unwrap();
     let (name, compiler, stated) = match target {
@@ -725,9 +725,9 @@ root|#8
 root|#10
 ";
 
-/// The answer of the device library, banded, to a kernel of the dump with the correction plane `correction` of `plane`: declared
+/// The answer of the device library, emulated, to a kernel of the dump with the correction plane `correction` of `plane`: declared
 /// as the front end declares it, or left out.
-fn banded_device_answer(
+fn emulated_device_answer(
     (dump, sinks, lane_space): (&str, &str, &str),
     (correction, plane, axes): (&str, &str, &str),
     declared: bool,
@@ -738,7 +738,7 @@ fn banded_device_answer(
     );
     let request = request_over(
         Target::Device,
-        "Banded",
+        "Emulated",
         sinks,
         if declared { &slot } else { "[]" },
         lane_space,
@@ -750,10 +750,10 @@ fn banded_device_answer(
 }
 
 /// Oracle: the declaration of the front end (`companion_of` on the correction plane) is the only statement of the pair. The
-/// device lowers a banded default scatter and a compensated column sum, whose accumulates it compensates, by that declaration,
+/// device lowers an emulated default scatter and a compensated column sum, whose accumulates it compensates, by that declaration,
 /// with no stage declaring the correction plane; the same kernels with the plane left undeclared are refused by name.
 #[test]
-fn a_banded_device_kernel_with_a_declared_correction_plane_lowers_and_one_without_is_refused_by_name(
+fn an_emulated_device_kernel_with_a_declared_correction_plane_lowers_and_one_without_is_refused_by_name(
 ) {
     let scatter = (SCATTER_DUMP, "[3, 5]", "[{}]");
     let column_sum = (
@@ -766,7 +766,7 @@ fn a_banded_device_kernel_with_a_declared_correction_plane_lowers_and_one_withou
         (column_sum, ("y_c", "y", r#""axes": [{"label": "key"}], "#)),
     ] {
         let answer =
-            KernelAnswer::from_json(&banded_device_answer(kernel, pair, true).unwrap()).unwrap();
+            KernelAnswer::from_json(&emulated_device_answer(kernel, pair, true).unwrap()).unwrap();
         let slots: Vec<&str> = answer
             .units
             .iter()
@@ -778,11 +778,52 @@ fn a_banded_device_kernel_with_a_declared_correction_plane_lowers_and_one_withou
             slots.contains(&pair.1) && !slots.contains(&pair.0),
             "{slots:?}"
         );
-        let why = banded_device_answer(kernel, pair, false).unwrap_err();
+        let why = emulated_device_answer(kernel, pair, false).unwrap_err();
         assert!(
             why.contains("has no correction plane")
                 && why.contains(&format!("companion_of=\"{}\"", pair.1)),
             "{why}"
         );
     }
+}
+
+/// The precision ids the texts of an answer state, in the order of their units.
+fn precisions_of(answer: &str) -> Vec<String> {
+    let parsed = KernelAnswer::from_json(answer).unwrap();
+    let units = parsed.units.iter();
+    units
+        .flat_map(|u| u.texts.iter().map(|t| t.precision.clone()))
+        .collect()
+}
+
+/// Oracle: the member of a text that states the precision is named `precision` and holds float64, float32 or emulated; the
+/// member the writers once named otherwise is not written.
+#[test]
+fn a_text_states_its_precision_as_float64_float32_or_emulated_and_no_member_of_another_name() {
+    let (ctx, sink) = plain_kernel();
+    for (scalar, word) in [("Float64", "float64"), ("Float32", "float32")] {
+        let request = request_over(Target::Host, scalar, &format!("[{sink}]"), "[]", "[]");
+        let answer = lowered(ctx, &request).unwrap();
+        assert_eq!(precisions_of(&answer), [word], "{scalar}");
+        assert!(
+            answer.contains(&format!(r#""precision":"{word}""#)),
+            "{answer}"
+        );
+        assert!(!answer.contains(r#""mode""#), "{answer}");
+    }
+    // SAFETY: the context is not used again.
+    unsafe { rx_ctx_free(ctx) };
+}
+
+/// Oracle: an emulated build states the precision emulated.
+#[test]
+fn an_emulated_device_text_states_the_precision_emulated() {
+    let scatter = (SCATTER_DUMP, "[3, 5]", "[{}]");
+    let answer = emulated_device_answer(scatter, ("acc_c", "acc", ""), true).unwrap();
+    let found = precisions_of(&answer);
+    assert!(
+        !found.is_empty() && found.iter().all(|word| word == "emulated"),
+        "{found:?}"
+    );
+    assert!(!answer.contains(r#""mode""#), "{answer}");
 }

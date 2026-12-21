@@ -451,7 +451,7 @@ mod tests {
         };
         assert_eq!(status, RX_OK, "{:?}", unsafe { (*ctx).err.clone() });
         let request = KernelRequest::from_json(
-            r#"{"name": "k", "scalar": "Float64", "target": "host", "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}}"#,
+            r#"{"name": "k", "precision": "Float64", "target": "host", "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}}"#,
         )
         .unwrap();
         let member = Member {

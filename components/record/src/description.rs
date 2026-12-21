@@ -11,7 +11,7 @@ use std::borrow::Cow;
 pub const KEPT: [&str; 64] = [
     "exec_access",
     "exec_op",
-    "scalar_type",
+    "precision",
     "kernel",
     "params",
     "mutables",

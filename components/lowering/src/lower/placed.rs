@@ -91,7 +91,7 @@ pub(super) fn place_sinks(
     taken: &[String],
 ) -> Result<Option<Vec<u32>>, Refusal> {
     let limits = card
-        .wide_limits(real_bytes(request.scalar))
+        .wide_limits(real_bytes(request.precision))
         .ok_or_else(|| fault("the build card has no wide thresholds for the scalar"))?;
     let text = |text: String| CString::new(text).map_err(|_| bad("a NUL in a plane name"));
     let form = text(format!("{:?}", request.settings.fold_form).to_lowercase())?;

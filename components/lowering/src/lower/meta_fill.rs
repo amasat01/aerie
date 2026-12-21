@@ -103,11 +103,11 @@ fn dtype(role: Role, dtype: &Dtype, address_bytes: i32) -> Result<m::WireDtype, 
 }
 
 /// The scalar type of a request.
-pub(super) fn scalar(scalar: Scalar) -> m::ScalarType {
+pub(super) fn scalar(scalar: Scalar) -> m::Precision {
     match scalar {
-        Scalar::Float64 => m::ScalarType::Float64,
-        Scalar::Float32 => m::ScalarType::Float32,
-        Scalar::Banded => m::ScalarType::Banded,
+        Scalar::Float64 => m::Precision::Float64,
+        Scalar::Float32 => m::Precision::Float32,
+        Scalar::Emulated => m::Precision::Emulated,
     }
 }
 
@@ -491,10 +491,10 @@ fn branch_cost(cost: &BranchCost) -> m::BranchCost {
     }
 }
 
-/// The matrix products of a unit that is one dense contraction, whatever route the card chooses for it, or none. A banded unit
+/// The matrix products of a unit that is one dense contraction, whatever route the card chooses for it, or none. An emulated unit
 /// and a contraction whose shapes the strides do not state have none.
 fn recognised_products(parts: &Parts, slots: &[m::Slot]) -> Result<Option<m::Gemm>, Refusal> {
-    if parts.request.scalar == Scalar::Banded {
+    if parts.request.precision == Scalar::Emulated {
         return Ok(None);
     }
     // SAFETY: `ctx` is the live context the caller holds; the recogniser only reads it.
@@ -830,11 +830,11 @@ pub(super) fn unit(parts: &Parts) -> Result<(m::UnitMeta, Option<m::Contraction>
                     let ctx = unsafe { &*parts.ctx };
                     if super::group::group_of(ctx, &parts.pending.member.sinks).is_some() {
                         return not_written(format!(
-                            "{:?}: a compensated keyed add inside a group is not written yet: the kernel declares no companion plane {plane} for it; state the add with the plain contract",
+                            "{:?}: a compensated keyed add inside a group is not written yet: the kernel declares no companion array {plane} for it; state the add with the plain contract",
                             parts.pending.member.name
                         ));
                     }
-                    fault(format!("a companion pair over the plane {plane}"))
+                    fault(format!("a companion pair over the array {plane}"))
                 })
             };
             Ok(m::Companion {
@@ -849,7 +849,7 @@ pub(super) fn unit(parts: &Parts) -> Result<(m::UnitMeta, Option<m::Contraction>
         .map(|(count, of)| {
             let at = |plane: &str| {
                 slot_at(&slots, plane)
-                    .ok_or_else(|| fault(format!("a count over the plane {plane}")))
+                    .ok_or_else(|| fault(format!("a count over the array {plane}")))
             };
             Ok(m::Counted {
                 slot: at(count)?,
@@ -863,7 +863,7 @@ pub(super) fn unit(parts: &Parts) -> Result<(m::UnitMeta, Option<m::Contraction>
         .map(|(winner, of)| {
             let at = |plane: &str| {
                 slot_at(&slots, plane)
-                    .ok_or_else(|| fault(format!("a winner plane over the plane {plane}")))
+                    .ok_or_else(|| fault(format!("a winner array over the array {plane}")))
             };
             Ok(m::Ranked {
                 slot: at(winner)?,
@@ -879,7 +879,7 @@ pub(super) fn unit(parts: &Parts) -> Result<(m::UnitMeta, Option<m::Contraction>
         flags: checked(parts.request, &slots),
         name: name.clone(),
         digest: parts.digest.to_string(),
-        scalar_type: scalar(parts.request.scalar),
+        precision: scalar(parts.request.precision),
         gemm,
         group: super::group::record(parts)?,
         launch: launch(parts, &slots),
@@ -976,7 +976,8 @@ fn reduce_op(op: &str) -> Result<m::ReduceOp, Refusal> {
 
 /// The element type of a team plane as the header's closed set, read from the word the plane states.
 fn plane_dtype(name: &str) -> Result<m::WireDtype, Refusal> {
-    m::WireDtype::of_word(name).ok_or_else(|| not_written(format!("a team plane of type {name}")))
+    m::WireDtype::of_word(name)
+        .ok_or_else(|| not_written(format!("a scratch array of type {name}")))
 }
 
 /// The slots a kernel's scratch planes and scatters name: those of the unit that lists the stages, then those of each stage unit.
@@ -1455,7 +1456,7 @@ mod tests {
         let row = |plane: &&str| format!(r#"{{"plane": "{plane}", "axes": [true]}}"#);
         let rows: Vec<String> = rows.iter().map(row).collect();
         let text = format!(
-            r#"{{"name": "k", "scalar": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}, "planes": ["x", "y"], "broadcast": [{}]}}"#,
+            r#"{{"name": "k", "precision": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}, "planes": ["x", "y"], "broadcast": [{}]}}"#,
             rows.join(", ")
         );
         KernelRequest::from_json(&text).unwrap()

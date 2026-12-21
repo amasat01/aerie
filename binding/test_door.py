@@ -488,34 +488,36 @@ def check_gemm(door, done, raises):
 
     e = raises(
         o.NotWritten,
-        lambda: door.unit_load(GEMM, "bad_banded", digest(0x67)),
-        "unit_load: a banded unit with a gemm record",
+        lambda: door.unit_load(GEMM, "bad_emulated", digest(0x67)),
+        "unit_load: an emulated unit with a gemm record",
     )
-    assert "banded unit with a gemm record" in refusal_text(door, e)
+    assert "emulated unit with a gemm record" in refusal_text(door, e)
     e = raises(
         o.BadRequest,
         lambda: door.unit_load(GEMM, "bad_extent", digest(0x64)),
         "unit_load: a gemm call extent of 0",
     )
     assert "extent 0" in refusal_text(door, e)
-    done.append("gemm record refusals at load: a banded unit, an extent of 0")
+    done.append("gemm record refusals at load: an emulated unit, an extent of 0")
 
-    # banded cells ride as unsigned 64-bit planes, never as doubles
-    cells = np.frombuffer(door.banded_pack(np.array([0.5, -2.0, 3.25]).tobytes()), dtype=np.uint64)
+    # emulated cells ride as unsigned 64-bit planes, never as doubles
+    cells = np.frombuffer(
+        door.emulated_pack(np.array([0.5, -2.0, 3.25]).tobytes()), dtype=np.uint64
+    )
     plane = door.plane_wrap(cells)
     door.plane_free(plane)
     made = door.plane_new([3], 1, 64, flags=o.EG_PLANE_ZERO)
     view = np.from_dlpack(Export(door.plane_dlpack(made, (1, 0))))
     assert view.dtype == np.uint64
     view[:] = cells
-    assert np.frombuffer(door.banded_unpack(view.tobytes()), dtype=np.float64).tolist() == [
+    assert np.frombuffer(door.emulated_unpack(view.tobytes()), dtype=np.float64).tolist() == [
         0.5,
         -2.0,
         3.25,
     ]
     door.plane_free(made)
     done.append(
-        "banded planes: packed cells wrap and export as uint64 planes and unpack to the values"
+        "emulated planes: packed cells wrap and export as uint64 planes and unpack to the values"
     )
 
 
@@ -2434,7 +2436,7 @@ def device_door(backend):
 
 
 DEVICE_PLAN_ROWS = (
-    "banded slot on a device plan",
+    "emulated slot on a device plan",
     "device gemm_new, gemm_run",
     "gemm units on a device plan",
 )
@@ -2464,7 +2466,7 @@ def check_device_streams(door, done, raises):
 
 
 def check_device(door, done, raises):
-    """Rows on a device context: a banded slot's refusal, routed gemm units, direct gemm calls.
+    """Rows on a device context: an emulated slot's refusal, routed gemm units, direct gemm calls.
 
     Data moves through the door's copy between host planes and device planes; numpy is the oracle,
     with the bound of `product`.
@@ -2490,15 +2492,17 @@ def check_device(door, done, raises):
     unit = door.unit_load(DEVICE_FIXTURE, "banded", digest(0xC4))
     plan = door.plan_new(unit, o.EG_STRUCTURE_DEVICE, o.EG_REDUCE_COMPENSATED, N)
     packed = door.plane_new([N], 1, 64, kind=o.EG_MEM_DEVICE)
-    door.bind(plan, [0], [packed])  # the packed cell is the banded real slot's own element type
+    door.bind(plan, [0], [packed])  # the packed cell is the emulated real slot's own element type
     doubles = door.plane_new([N], 2, 64, kind=o.EG_MEM_DEVICE)
     e = raises(o.BadRequest, lambda: door.bind(plan, [0], [doubles]), "bind: a double on a band")
-    assert "a banded cell is not a double; pack it with eg_banded_pack" in refusal_text(door, e)
+    assert "an emulated cell is not a double; pack it with eg_emulated_pack" in refusal_text(
+        door, e
+    )
     for plane in (packed, doubles):
         door.plane_free(plane)
     door.plan_free(plan)
     door.unit_free(unit)
-    done.append("banded slot on a device plan: a packed cell binds, a float64 plane is refused")
+    done.append("emulated slot on a device plan: a packed cell binds, a float64 plane is refused")
 
     m, k, n = 3, 5, 4
     for bits, dtype in ((64, np.float64), (32, np.float32)):
@@ -3080,33 +3084,63 @@ def run(done, raises, not_run, backends):
     )
     done.append("plane_wrap: the door owns the tensor after a wrap, the caller after a refusal")
 
-    # ---- banded cells ----
+    # ---- emulated cells ----
     values = [0.0, 1.0, -2.5, 0.125, 3.75]
 
     def pack(xs):
-        return np.frombuffer(door.banded_pack(np.array(xs, dtype=np.float64).tobytes()), np.uint64)
+        return np.frombuffer(
+            door.emulated_pack(np.array(xs, dtype=np.float64).tobytes()), np.uint64
+        )
 
     def unpack(cs):
-        return tuple(np.frombuffer(door.banded_unpack(np.asarray(cs, np.uint64).tobytes()), float))
+        return tuple(
+            np.frombuffer(door.emulated_unpack(np.asarray(cs, np.uint64).tobytes()), float)
+        )
 
     cells = pack(values)
-    assert isinstance(door.banded_pack(b""), bytes) and len(cells) == 5
+    assert isinstance(door.emulated_pack(b""), bytes) and len(cells) == 5
     assert unpack(cells) == tuple(values)
-    assert door.banded_pack_scalar(-2.5) == cells[2]
-    assert door.banded_pack(b"") == b"" and door.banded_unpack(b"") == b""
+    assert door.emulated_pack_scalar(-2.5) == cells[2].tobytes()
+    # the widths are the door's to state: eight and sixteen bytes today
+    cell_bytes, partial_bytes = door.emulated_layout()
+    assert (cell_bytes, partial_bytes) == (8, 16) and len(
+        door.emulated_pack_scalar(1.0)
+    ) == cell_bytes
+    assert door.emulated_pack(b"") == b"" and door.emulated_unpack(b"") == b""
     inf = float("inf")
     special = unpack(pack([float("nan"), inf, -inf]))
     assert math.isnan(special[0]) and special[1:] == (inf, -inf), special
     flushed = unpack(pack([5e-324, -5e-324]))
     assert flushed == (0.0, 0.0) and all(math.copysign(1.0, v) == 1.0 for v in flushed), flushed
+    held = "is outside the range the emulated precision holds [2^-94, 2^126)"
+    refused = []
     for bad in (1e300, 1e-300):
-        e = raises(o.BadRequest, lambda: pack([1.0, bad]), "banded_pack: outside the band")
-        assert "outside tier 1" in refusal_text(door, e)
-        raises(o.BadRequest, lambda: door.banded_pack_scalar(bad), "banded_pack_scalar: outside")
-    raises(ValueError, lambda: door.banded_pack(b"\0" * 12), "banded_pack: a partial item")
-    raises(ValueError, lambda: door.banded_unpack(bytearray(b"\0" * 9)), "banded_unpack: 9 bytes")
+        shown = f"value {bad:.17g} {held}"
+        e = raises(o.BadRequest, lambda: pack([1.0, bad]), "emulated_pack: outside the range")
+        assert refusal_text(door, e) == f"eg_emulated_pack: element 1: {shown}", str(e)
+        refused.append(str(e))
+        e = raises(
+            o.BadRequest, lambda: door.emulated_pack_scalar(bad), "emulated_pack_scalar: outside"
+        )
+        assert refusal_text(door, e) == f"eg_emulated_pack_scalar: {shown}", str(e)
+        refused.append(str(e))
+    # a refusal of the pack entries names the value and the range, never how the precision is built
+    values = np.array([1.0]).tobytes()
+    for call in (
+        lambda: door.emulated_pack(values[:7]),
+        lambda: door.emulated_unpack(values[:7]),
+    ):
+        try:
+            call()
+        except (o.BadRequest, ValueError) as e:
+            refused.append(str(e))
+    assert all(w not in text.lower() for text in refused for w in ("band", "tier")), refused
+    raises(ValueError, lambda: door.emulated_pack(b"\0" * 12), "emulated_pack: a partial item")
+    raises(
+        ValueError, lambda: door.emulated_unpack(bytearray(b"\0" * 9)), "emulated_unpack: 9 bytes"
+    )
     done.append(
-        "banded cells: round trip, NaN and inf kept, subnormals flushed, out-of-band refused"
+        "emulated cells: round trip, NaN and inf kept, subnormals flushed, out-of-band refused"
     )
 
     # ---- planes the door makes, exported through DLPack ----

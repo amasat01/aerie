@@ -103,7 +103,7 @@ fn accumulates(name: &str) -> Refusal {
 fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result<Pending, Refusal> {
     let name = &request.name;
     let what = if request.kind.lanes.is_some() {
-        "a lane set"
+        "an index set"
     } else {
         "an active set"
     };

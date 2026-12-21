@@ -819,14 +819,14 @@ impl TargetCards for DeviceCards {
         self.image.as_ref()
     }
     fn fusion_row(&self, request: &KernelRequest, docs: &CardSet) -> Result<FusionRow, Refusal> {
-        crate::fusion::device_row(&self.arch, request.scalar, docs)
+        crate::fusion::device_row(&self.arch, request.precision, docs)
     }
     fn dispatch_costs(
         &self,
         request: &KernelRequest,
         docs: &CardSet,
     ) -> Result<Option<DispatchCosts>, Refusal> {
-        let row = crate::fusion::device_row(&self.arch, request.scalar, docs)?;
+        let row = crate::fusion::device_row(&self.arch, request.precision, docs)?;
         Ok(Some(DispatchCosts {
             launch_us: row.launch_us,
             plane_us_per_byte: row.plane_us_per_byte,
@@ -965,7 +965,7 @@ mod tests {
     /// A request with no body of its own, the caller's settings all at their defaults.
     fn plain_request() -> KernelRequest {
         KernelRequest::from_json(
-            r#"{"name": "k", "scalar": "Float64", "target": "host", "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}}"#,
+            r#"{"name": "k", "precision": "Float64", "target": "host", "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}}"#,
         )
         .unwrap()
     }

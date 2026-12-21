@@ -70,7 +70,7 @@ pub fn description(
 ) -> Description {
     let mut kept = vec![
         ("exec_access".into(), J::Str("map".into())),
-        ("scalar_type".into(), J::Str("float64".into())),
+        ("precision".into(), J::Str("float64".into())),
         ("kernel".into(), J::Str(name.to_string().into())),
         (
             "arg_dtypes".into(),

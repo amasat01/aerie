@@ -24,6 +24,7 @@ import test_door
 import test_door_serving
 import test_door_threads
 import test_end_to_end
+import test_reading
 import test_record_entries
 import test_sideways
 
@@ -934,7 +935,7 @@ render = lambda contract: c3.backend_render(  # noqa: E731
 )
 e = raises(o.BadRequest, lambda: render("{}"), "backend_render: a bad request")
 assert str(e).startswith("render: not in this build"), str(e)
-banded = json.dumps({**UNIT, "scalar": "Banded"})
+banded = json.dumps({**UNIT, "scalar": "Emulated"})
 e = raises(o.NotWritten, lambda: render(banded), "backend_render: a construct not written")
 assert str(e) == "render: not in this build: banded mode", str(e)
 lost = json.dumps({**UNIT, "sinks": [99]})
@@ -983,6 +984,7 @@ else:
         {"cpu": lib_path, "cuda": cuda_folder},
         lambda opened: render_in(c3, every, opened, json.dumps(UNIT)),
     )
+test_reading.run(done)
 dist = os.environ.get("AERIE_DIST")
 if not dist:
     sys.exit("test_binding: AERIE_DIST is not set: it names the folder of the built backends")
@@ -1251,6 +1253,25 @@ with tempfile.TemporaryDirectory() as root:
         "backend": "cpu",
     }
     done.append("backend_serving: the AERIE that serves a target in any spelling")
+    kinds = [
+        aerie_folder(root, "classed_cpu", [{**ROW, "class": "cpu"}]),
+        aerie_folder(
+            root, "classed_gpu", [{**ROW, "request": "cuda", "entry": "device", "class": "gpu"}]
+        ),
+    ]
+    classed = c.backend_roster(json.dumps(kinds))
+    assert json.loads(c.backend_serving(classed, "gpu"))["id"] == "cuda"
+    assert json.loads(c.backend_serving(classed, "cpu"))["id"] == "host"
+    assert json.loads(c.backend_serving(classed, "gpu:1"))["ordinal"] == 1
+    second = aerie_folder(
+        root, "classed_gpu2", [{**ROW, "request": "rocm", "entry": "device", "class": "gpu"}]
+    )
+    both = c.backend_roster(json.dumps([*kinds, second]))
+    e = raises(
+        ValueError, lambda: c.backend_serving(both, "gpu"), "backend_serving: two gpu targets"
+    )
+    assert "'cuda' and 'rocm'" in str(e), str(e)
+    done.append("backend_serving: cpu and gpu name the one target of their class, two gpus refused")
     e = raises(
         ValueError,
         lambda: c.backend_serving(made, "tpu"),

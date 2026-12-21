@@ -76,7 +76,7 @@ pub(super) fn slice(
     let Some(explicit) = asked(request)? else {
         return Ok(pending);
     };
-    let Some(form) = cards.target.warp_form(request.scalar) else {
+    let Some(form) = cards.target.warp_form(request.precision) else {
         return Ok(pending);
     };
     let plain = matches!(request.body, Body::Plain(_)) && request.group == 1;
@@ -136,7 +136,7 @@ fn one_unit(
     let bodies = 1 + i64::from(single.is_some());
     let plain = !request.kind.active_set && request.kind.lanes.is_none();
     let rows = if plain {
-        tile_rows(ctx, &main, request.scalar, bodies, form)
+        tile_rows(ctx, &main, request.precision, bodies, form)
     } else {
         1
     };

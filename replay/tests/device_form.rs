@@ -723,6 +723,102 @@ fn effective(description: &Json, id: &str) -> Vec<(String, String)> {
     members
 }
 
+/// The digest `hex` as the C source of a meta writes it: `0x00, 0x98, ...`.
+fn digest_bytes(hex: &str) -> String {
+    let pairs: Vec<String> = (0..hex.len())
+        .step_by(2)
+        .map(|at| format!("0x{}", &hex[at..at + 2]))
+        .collect();
+    pairs.join(", ")
+}
+
+/// The digest the description of `unit` states for the target `id`: the target's plan digest, else the unit's own.
+fn described_digest(unit: &UnitAnswer, id: &str) -> String {
+    let description = described(unit);
+    let plan = description
+        .get("targets")
+        .and_then(|t| t.get(id))
+        .and_then(|t| t.get("plan"))
+        .and_then(|p| p.get("digest"))
+        .and_then(Json::str);
+    let own = description.get("digest").and_then(Json::str);
+    plan.or(own).expect("a description states a digest").into()
+}
+
+/// The digest a library registers for a unit and the runtime matches by name is the one the description states for the target,
+/// and the one the same unit built alone for that target states: one rule decides a target's digest, whoever else is in the build.
+#[test]
+fn the_digest_a_unit_meta_states_for_a_target_is_the_one_the_description_states_and_the_one_built_alone(
+) {
+    let mut differ = vec![];
+    let mut checked = 0;
+    let calls: Vec<_> = typed::calls()
+        .into_iter()
+        .chain(typed::finishing_calls())
+        .collect();
+    for (call, arch, device_leads) in calls.iter().flat_map(|call| {
+        [ARCH, "sm_61"]
+            .into_iter()
+            .flat_map(move |arch| [true, false].map(|device_leads| (call, arch, device_leads)))
+    }) {
+        let device_alone = typed::request_for(call, Target::Device, true);
+        let device_alone = typed::run_on(call, &device_alone, Some(arch)).unwrap();
+        let host_alone = typed::request_for(call, Target::Host, true);
+        let host_alone = typed::run_on(call, &host_alone, None).unwrap();
+        // the leader is lowered alone; the other library lowers beside it, handed the leader's record
+        let (lead_id, lead, other_target, other_arch) = if device_leads {
+            ("cuda", &device_alone, Target::Host, None)
+        } else {
+            ("host", &host_alone, Target::Device, Some(arch))
+        };
+        let mut beside = typed::request_for(call, other_target, true);
+        beside.peer = lead
+            .peer
+            .clone()
+            .map(|record| (lead_id.to_string(), record));
+        let other = typed::run_on(call, &beside, other_arch).unwrap();
+        let order = if device_leads {
+            ["cuda", "host"]
+        } else {
+            ["host", "cuda"]
+        };
+        let answers = [lead.to_json(), other.to_json()];
+        let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
+        let merged = aerie_lowering::lower::merge(&merge_input::input(&order, &answers)).unwrap();
+        let merged = KernelAnswer::from_json(&merged).unwrap();
+        for (id, alone) in [("cuda", &device_alone), ("host", &host_alone)] {
+            for unit in &alone.units {
+                let Some(joined) = merged.units.iter().find(|u| u.meta.name == unit.meta.name)
+                else {
+                    continue;
+                };
+                // a target that lists no record of the unit has no library holding it
+                if joined.meta.record(id).is_none() {
+                    continue;
+                }
+                checked += 1;
+                let held = joined.meta.for_target(id).digest;
+                let stated = described_digest(joined, id);
+                let built = unit.meta.for_target(id).digest;
+                // the C source the library of the target embeds states the unit under that digest, byte by byte
+                let registered = merged
+                    .meta_sources
+                    .iter()
+                    .find(|(key, _)| key == id)
+                    .is_some_and(|(_, source)| source.contains(&digest_bytes(&held)));
+                if held != stated || held != built || !registered {
+                    differ.push(format!(
+                        "{} ({arch}, {order:?}): {} on {id}: meta {held}, description {stated}, alone {built}, registered {registered}",
+                        call.name, unit.meta.name
+                    ));
+                }
+            }
+        }
+    }
+    assert!(checked > 0);
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
 /// What a target states of a unit is what its library states of it built alone, member by member, whoever else is in the build:
 /// the plan of a target is taken from its own answer, before anything is left off the surface.
 #[test]

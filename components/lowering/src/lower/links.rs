@@ -166,7 +166,7 @@ fn of_slot(
             ) {
                 return Err(refuse(
                     name,
-                    format!("the step plane {} is not an integer", link.slot),
+                    format!("the step array {} is not an integer", link.slot),
                 ));
             }
             of.as_deref()
@@ -194,7 +194,7 @@ fn of_slot(
                 }
                 Time0 => {
                     if primal.dtype != WireDtype::Real {
-                        return Err(refuse(name, format!("{of} is not a real time plane")));
+                        return Err(refuse(name, format!("{of} is not a real time array")));
                     }
                     real_only(name, link, mine)?;
                 }
@@ -272,7 +272,7 @@ fn real_only(name: &str, link: &LinkFact, dtype: WireDtype) -> Result<(), Refusa
     } else {
         Err(refuse(
             name,
-            format!("{} is not of the time plane's real type", link.slot),
+            format!("{} is not of the time array's real type", link.slot),
         ))
     }
 }

@@ -133,13 +133,15 @@ pub(super) fn sample_plane(width: IndexWidth) -> Dtype {
     Dtype::integer(width.sample_plane_dtype())
 }
 
-/// The bytes of one real of a scalar mode, the one place that says it. A banded kernel is placed and tiled as double
-/// precision: the recorded units and the build this replaces read it so for wide placement and warp tiles. The one rule
-/// that costed it as single precision (the fusion rule of a chain) is refused for a banded kernel instead.
+/// The bytes of one real of a precision, the one place that says it. An emulated real is as wide as aether states a cell of the
+/// precision (the writer record of each library states the same, which `build_writers` holds it to): wide placement and warp tiles
+/// are costed by that width. The one rule that costed an emulated kernel as single precision (the fusion rule of a chain) is refused
+/// for it instead.
 pub(super) fn real_bytes(scalar: Scalar) -> i64 {
     match scalar {
         Scalar::Float32 => 4,
-        Scalar::Float64 | Scalar::Banded => 8,
+        Scalar::Float64 => 8,
+        Scalar::Emulated => i64::from(aether_contract::wing::EMULATED.cell_bytes),
     }
 }
 
@@ -269,7 +271,7 @@ impl Cards {
     ) -> Result<card::ContractionRoute, Refusal> {
         Ok(self
             .target
-            .contraction_route(request.scalar)
+            .contraction_route(request.precision)
             .unwrap_or(match &request.peer {
                 Some((_, leader)) if leader.direct_contraction => card::ContractionRoute::Direct,
                 _ => card::ContractionRoute::Gemm,
@@ -610,7 +612,7 @@ fn kernel_units(
             body.declared
                 .extend(finished_slot(ctx, body, request.kernel_index_width()?));
             body.declared
-                .extend(group::plane_slots(ctx, &body.sinks, request.scalar)?);
+                .extend(group::plane_slots(ctx, &body.sinks, request.precision)?);
         }
     }
     for step in STEPS {
@@ -745,8 +747,12 @@ fn write_target(
         unit.exports = Exports::Text(String::new());
     }
     unit.functions = functions::table(ctx, walk, cards.served_name)?;
-    unit.planed_scratch =
-        group::planed_names(ctx, &pending.member.sinks, request.scalar, &cards.deciding)?;
+    unit.planed_scratch = group::planed_names(
+        ctx,
+        &pending.member.sinks,
+        request.precision,
+        &cards.deciding,
+    )?;
     unit.segment = pending.segment.clone();
     unit.one_step = pending
         .one_step
@@ -795,7 +801,7 @@ fn write_target(
         body,
         entry,
         facts,
-        mode: meta.mode,
+        precision: meta.precision,
         vectorised: meta.vectorised,
         thread_box: meta.thread_box.filter(|b| b.axis.is_some()),
     })
@@ -938,7 +944,7 @@ fn known_sinks(ctx: *mut Ctx, request: &KernelRequest) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Refuses by name what the written shapes do not cover: a request without a target, and a banded kernel (one with cells) for the
+/// Refuses by name what the written shapes do not cover: a request without a target, and an emulated kernel (one with cells) for the
 /// host, because cells are written for device execution paths only.
 fn scope(request: &KernelRequest) -> Result<(), Refusal> {
     let named =
@@ -954,9 +960,9 @@ fn scope(request: &KernelRequest) -> Result<(), Refusal> {
             )));
         }
     }
-    if request.scalar == Scalar::Banded && !request.build_writers()?.own_banded {
+    if request.precision == Scalar::Emulated && !request.build_writers()?.own_emulated {
         return Err(bad(format!(
-            "{:?}: banded runs on device execution paths; on the host use float64 (target 'host' is not a device)",
+            "{:?}: emulated runs on device execution paths; on the host use float64 (target 'host' is not a device)",
             request.name
         )));
     }
@@ -1204,7 +1210,7 @@ fn unit_of(request: &KernelRequest, member: &Member, walk: Walk, cards: &Cards) 
     let settings = &request.settings;
     Unit {
         name: member.name.clone(),
-        scalar: request.scalar,
+        scalar: request.precision,
         kind: Kind {
             guard: request.kind.guard.clone(),
             lanes: request.kind.lanes.is_some(),
@@ -1389,7 +1395,7 @@ mod tests {
     /// The warp rows a device request's split may take, for the scalar type and the architecture it states.
     fn warp_rows_of(scalar: Scalar, arch: Option<&str>) -> Vec<(i64, String)> {
         let mut request = device_request(facts_of_arch(arch));
-        request.scalar = scalar;
+        request.precision = scalar;
         let cards =
             crate::testing::load_cards(&request, &CardSet::new(crate::testing::DOCUMENTS)).unwrap();
         let rows = stages::stage_facts(&request, &cards.deciding)
@@ -1427,7 +1433,7 @@ mod tests {
             stages::stage_facts(&host, &card).unwrap().team.warp_eigh,
             []
         );
-        assert_eq!(warp_rows_of(Scalar::Banded, Some("fast_a")), []);
+        assert_eq!(warp_rows_of(Scalar::Emulated, Some("fast_a")), []);
     }
 
     #[test]
@@ -1441,7 +1447,7 @@ mod tests {
     /// A host request with no body of its own, the caller's settings all at their defaults.
     fn plain_request() -> KernelRequest {
         let mut request = KernelRequest::from_json(
-            r#"{"name": "k", "scalar": "Float64", "target": "host", "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}}"#,
+            r#"{"name": "k", "precision": "Float64", "target": "host", "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}}"#,
         )
         .unwrap();
         request.facts = crate::testing::host_writer_facts();
@@ -1486,34 +1492,34 @@ mod tests {
             _ => crate::testing::device_writer_facts(),
         };
         KernelRequest {
-            scalar,
+            precision: scalar,
             target: target.into(),
             facts,
             ..plain_request()
         }
     }
 
-    /// Oracle: the sentence the old build refused a banded kernel with when a target was not a device; each library refuses by its own
+    /// Oracle: the sentence the old build refused an emulated kernel with when a target was not a device; each library refuses by its own
     /// writer, so the host library refuses it in a build with a device library too.
     #[test]
-    fn a_banded_kernel_for_the_host_is_refused_with_the_sentence_of_the_old_build() {
-        let why = scope(&scalar_request(Scalar::Banded, "host")).unwrap_err();
+    fn an_emulated_kernel_for_the_host_is_refused_with_the_sentence_of_the_old_build() {
+        let why = scope(&scalar_request(Scalar::Emulated, "host")).unwrap_err();
         assert_eq!(
             why.reason,
-            "\"k\": banded runs on device execution paths; on the host use float64 (target 'host' is not a device)"
+            "\"k\": emulated runs on device execution paths; on the host use float64 (target 'host' is not a device)"
         );
     }
 
-    /// A device library lowers a banded kernel (the host library refuses it by its own writer).
+    /// A device library lowers an emulated kernel (the host library refuses it by its own writer).
     #[test]
-    fn a_device_library_takes_a_banded_kernel() {
-        scope(&scalar_request(Scalar::Banded, "accel")).unwrap();
+    fn a_device_library_takes_an_emulated_kernel() {
+        scope(&scalar_request(Scalar::Emulated, "accel")).unwrap();
     }
 
     #[test]
-    fn a_host_kernel_without_cells_and_a_banded_kernel_for_the_device_are_not_refused() {
+    fn a_host_kernel_without_cells_and_an_emulated_kernel_for_the_device_are_not_refused() {
         scope(&scalar_request(Scalar::Float64, "host")).unwrap();
-        scope(&scalar_request(Scalar::Banded, "accel")).unwrap();
+        scope(&scalar_request(Scalar::Emulated, "accel")).unwrap();
     }
 
     /// The answer for the host to the kernel with two dispatch groups over one sink (an IR dump recorded from the front end), with a
@@ -1574,11 +1580,11 @@ mod tests {
         answer
     }
 
-    /// Oracle: the old build set the routing of a banded build itself (a banded mode has cells, which route to the ordered stages), so a
-    /// banded request that does not say so lowers to the answer of one that does; a request of another scalar is as it states.
+    /// Oracle: the old build set the routing of an emulated build itself (an emulated mode has cells, which route to the ordered stages), so a
+    /// emulated request that does not say so lowers to the answer of one that does; a request of another scalar is as it states.
     #[test]
-    fn a_banded_request_routes_to_ordered_whether_or_not_it_says_so() {
-        let banded = |route: bool| {
+    fn an_emulated_request_routes_to_ordered_whether_or_not_it_says_so() {
+        let emulated = |route: bool| {
             let ctx = rx_ctx_new();
             // SAFETY: `ctx` is the live context just made, and is not used after the free below.
             let c = unsafe { &mut *ctx };
@@ -1616,7 +1622,7 @@ mod tests {
                     "(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'))",
                 )
                 .unwrap();
-            let mut request = scalar_request(Scalar::Banded, "accel");
+            let mut request = scalar_request(Scalar::Emulated, "accel");
             request.facts = facts_of_arch(None);
             request.image_format = Some("Blob".into());
             request.settings.route_to_ordered = route;
@@ -1629,14 +1635,14 @@ mod tests {
             unsafe { rx_ctx_free(ctx) };
             answer.unwrap().to_json()
         };
-        assert_eq!(banded(false), banded(true));
+        assert_eq!(emulated(false), emulated(true));
         let card = card::TargetCards::deciding(&crate::testing::FixtureCards::host()).clone();
         for (scalar, route, routed) in [
             (Scalar::Float64, false, false),
             (Scalar::Float64, true, true),
             (Scalar::Float32, false, false),
             (Scalar::Float32, true, true),
-            (Scalar::Banded, false, true),
+            (Scalar::Emulated, false, true),
         ] {
             let mut request = scalar_request(scalar, "accel");
             request.settings.route_to_ordered = route;
@@ -1730,7 +1736,7 @@ mod tests {
     fn a_scalar_mode_has_one_byte_width() {
         assert_eq!(real_bytes(Scalar::Float32), 4);
         assert_eq!(real_bytes(Scalar::Float64), 8);
-        assert_eq!(real_bytes(Scalar::Banded), 8);
+        assert_eq!(real_bytes(Scalar::Emulated), 8);
     }
 
     #[test]
