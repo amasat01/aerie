@@ -6,6 +6,7 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
+mod merge_input;
 mod typed;
 use aerie_lowering::lower::request::{KernelAnswer, WideForm};
 use aerie_replay::Target;
@@ -87,6 +88,106 @@ fn the_thread_form_of_the_device_is_the_same_text_beside_a_host_and_alone() {
         beside.units.iter().all(|unit| unit.own_form.is_none()),
         "the thread form fixes no launch of its own"
     );
+}
+
+/// The threads of a block the text of the warp form was written for: the stride of its block-wide copy loop, `hawk_c += <threads>`.
+fn block_of_text(answer: &KernelAnswer) -> i64 {
+    let text = texts(answer).into_iter().next().expect("a text");
+    let at = text
+        .find("hawk_c += ")
+        .expect("the warp text strides its copy by the block");
+    let digits: String = text[at + "hawk_c += ".len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().expect("a number")
+}
+
+/// The member `name` of the record of the target `cuda` in the unit's description.
+fn cuda_record(answer: &KernelAnswer, name: &str) -> Option<Json> {
+    let text = answer.units[0].description.clone().expect("a description");
+    let parsed = Contract::parse(&text).unwrap().0;
+    let Json::Obj(members) = parsed.get("targets").expect("targets").clone() else {
+        panic!("targets is an object");
+    };
+    let (_, record) = members.into_iter().find(|(id, _)| id == "cuda")?;
+    let Json::Obj(record) = record else {
+        panic!("a record")
+    };
+    record
+        .into_iter()
+        .find(|(member, _)| member == name)
+        .map(|(_, value)| value)
+}
+
+#[test]
+fn the_block_the_text_was_written_for_is_the_block_the_description_and_the_meta_state() {
+    for (beside, form) in [
+        (false, WideForm::Auto),
+        (true, WideForm::Auto),
+        (false, WideForm::Team),
+        (true, WideForm::Team),
+    ] {
+        let answer = answer(Target::Device, beside, form).unwrap();
+        let written = block_of_text(&answer);
+        let what = format!("beside a host {beside}, form {form:?}");
+        assert!(written > 0, "{what}: the text states a block");
+        assert_eq!(
+            answer.units[0].meta.launch.block, written,
+            "{what}: the meta's block"
+        );
+        let described = cuda_record(&answer, "block")
+            .unwrap_or_else(|| panic!("{what}: no block in the record of cuda"));
+        assert_eq!(
+            described.to_text(),
+            written.to_string(),
+            "{what}: the description's block"
+        );
+        let team = cuda_record(&answer, "team")
+            .unwrap_or_else(|| panic!("{what}: no team in the record of cuda"));
+        let field = |name: &str| {
+            team.get(name)
+                .and_then(|n| n.to_text().parse::<i64>().ok())
+                .unwrap_or(0)
+        };
+        assert_eq!(field("threads"), written, "{what}: the team's threads");
+        assert_eq!(
+            field("threads"),
+            32 * field("lanes") * field("warps"),
+            "{what}: threads are lanes times warps of 32"
+        );
+    }
+}
+
+#[test]
+fn the_merged_answer_states_the_block_in_the_record_of_the_device_and_in_the_meta() {
+    for (order, beside) in [(vec!["cuda"], false), (vec!["cuda", "host"], true)] {
+        let lead = answer(Target::Device, beside, WideForm::Auto).unwrap();
+        let mut given = vec![lead.to_json()];
+        if beside {
+            given.push(
+                answer(Target::Host, true, WideForm::Auto)
+                    .unwrap()
+                    .to_json(),
+            );
+        }
+        let given: Vec<&str> = given.iter().map(String::as_str).collect();
+        let merged = aerie_lowering::lower::merge(&merge_input::input(&order, &given)).unwrap();
+        let merged = KernelAnswer::from_json(&merged).unwrap();
+        let written = block_of_text(&lead);
+        let what = format!("targets {order:?}");
+        assert_eq!(
+            merged.units[0].meta.launch.block, written,
+            "{what}: the merged meta's block"
+        );
+        let described = cuda_record(&merged, "block")
+            .unwrap_or_else(|| panic!("{what}: no block in the merged record of cuda"));
+        assert_eq!(
+            described.to_text(),
+            written.to_string(),
+            "{what}: the merged description's block"
+        );
+    }
 }
 
 #[test]

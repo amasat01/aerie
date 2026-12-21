@@ -18,6 +18,7 @@ import threading
 # the unguarded import fails the script here, naming the missing module.
 import numpy  # noqa: F401
 import test_backend_handles
+import test_bind_arrays
 import test_build_script
 import test_door
 import test_door_serving
@@ -1289,6 +1290,7 @@ gc.collect()
 c.backend_close(underscored)
 done.append("backend_shown, Door.backend: the word a user reads, with Door.machine_name beside it")
 test_door.run(done, raises, not_run, backends)
+test_bind_arrays.run(done, raises, backends)
 
 test_door_serving.run(done, raises, not_run, backends)
 

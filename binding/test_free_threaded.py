@@ -111,6 +111,75 @@ def door_rows(done, backend):
     done.append("eight threads on one door give the single-thread values")
 
 
+def bind_arrays_rows(done, backend):
+    """Binding arrays from eight threads gives one thread's values; no free races a bind.
+
+    Every thread binds planes of its own into plans of its own on one door, by `plan_bind` and then
+    by `bind_arrays` over the same plan. In the race row the odd threads free plans bound
+    beforehand, whose arrays each give up the plane the plan held (a deleter that runs on the
+    freeing thread), while the even threads bind, launch and free other plans and collect garbage:
+    no call touches a plane another call is releasing.
+    """
+    door = o.Door(backend)
+    unit = door.unit_load(FIXTURE, "axpb", digest(0xA1))
+    count = 64
+
+    def bound(index):
+        """The y a plan makes from the thread's own planes: bound by `plan_bind`, then rebound."""
+        x, y = np.arange(count, dtype=np.float64) + index, np.zeros(count)
+        plan, found, _, _ = door.plan_bind(
+            unit, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, -1, [0, 1], [y, x],
+            [2, 3], [2.0, float(index)], votes=[0, 1],
+        )  # fmt: skip
+        assert found == count
+        door.launch(plan)
+        first = y.copy()
+        x2 = x + 1.0
+        door.bind_arrays(plan, [1], [x2])
+        door.launch(plan)
+        door.plan_free(plan)
+        return first, y.copy()
+
+    want = [bound(i) for i in range(THREADS)]
+    got = threaded("sections", "bind_arrays", lambda index: [bound(index) for _ in range(ROUNDS)])
+    for index, results in enumerate(got):
+        assert all(
+            np.array_equal(a, want[index][0]) and np.array_equal(b, want[index][1])
+            for a, b in results
+        ), f"thread {index}: another y"
+
+    def stored(index):
+        """A plan bound over arrays of the thread's own, and the y it will make."""
+        x, y = np.arange(count, dtype=np.float64) + index, np.zeros(count)
+        plan = door.plan_bind(
+            unit, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, count, [0, 1], [y, x],
+            [2, 3], [2.0, 1.0],
+        )[0]  # fmt: skip
+        return plan, x
+
+    waiting = {index: [stored(index) for _ in range(ROUNDS)] for index in range(1, THREADS, 2)}
+
+    def race(index):
+        """Odd threads free their plans; even threads bind, launch and free others, and collect."""
+        if index % 2:
+            for plan, _ in waiting[index]:
+                door.plan_free(plan)
+            return 0
+        for round_ in range(ROUNDS):
+            first, _ = bound(index)
+            assert np.array_equal(first, want[index][0])
+            if round_ % 10 == 0:
+                gc.collect()
+        return ROUNDS
+
+    threaded("counts", "bind_free_race", race)
+    door.unit_free(unit)
+    done.append(
+        "eight threads binding arrays into plans of their own give the single-thread values, and "
+        "a free races no bind"
+    )
+
+
 def recording_rows(done, backend):
     """Recordings on one door from eight threads, one at a time, give one thread's node calls.
 
@@ -294,6 +363,7 @@ def main():
     c = o.Ctx()
     backend = c.backend_open(os.path.dirname(os.environ["HOST_LIB"]))
     door_rows(done, backend)
+    bind_arrays_rows(done, backend)
     recording_rows(done, backend)
     free_rows(done, backend)
     context_free_rows(done, backend)

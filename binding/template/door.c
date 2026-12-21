@@ -1434,6 +1434,231 @@ static PyObject* m_bind(PyObject* self, PyObject* args, PyObject* kw)
     Py_RETURN_NONE;
 }
 
+/* ---- the arrays of a bind, wrapped and bound in one crossing ------------------------------- */
+
+/* The arrays of one call: the arrays held, the planes made over them (the call's own reference to
+ * each), the slots and uniforms they are bound with, the number each states for the sample count,
+ * and the place they sit on. */
+typedef struct {
+    Bind bind;
+    PyObject* held;
+    Py_ssize_t n;
+    int64_t* leads;
+    int device_type;
+    int device_id;
+} ArrayBind;
+
+/* The call's own reference to each plane, dropped: what was bound is held by the plan. */
+static void arrays_close(Door* d, ArrayBind* a)
+{
+    for (Py_ssize_t i = 0; i < a->n && a->bind.planes; ++i)
+        if (a->bind.planes[i])
+            (void)WITHOUT_GIL(d->fn.eg_plane_free(d->ctx, a->bind.planes[i]));
+    bind_free(&a->bind);
+    PyMem_Free(a->leads);
+    Py_XDECREF(a->held);
+    *a = (ArrayBind){ 0 };
+}
+
+/* Wraps array `i` once (its export is read once, and its leading extent and place with it); the
+ * place of array 0 is the place of the bind. */
+static int arrays_wrap_one(Door* d, ArrayBind* a, PyObject* stream, Py_ssize_t i)
+{
+    Offer offer;
+    if (offer_open(PyTuple_GetItem(a->held, i), stream, &offer) < 0)
+        return -1;
+    const DLTensor* t = &offer.tensor->dl_tensor;
+    if (i == 0) {
+        a->device_type = (int)t->device.device_type;
+        a->device_id   = (int)t->device.device_id;
+    } else if ((int)t->device.device_type != a->device_type
+        || (int)t->device.device_id != a->device_id) {
+        PyErr_Format(PyExc_ValueError,
+            "the arrays of a bind sit on one place: array %zd is on (%d, %d), array 0 on (%d, %d)",
+            i, (int)t->device.device_type, (int)t->device.device_id, a->device_type, a->device_id);
+        offer_close(&offer, 0);
+        return -1;
+    }
+    a->leads[i]     = t->ndim > 0 ? t->shape[0] : -1;
+    eg_plane* plane = NULL;
+    const int taken
+        = door_check(d, WITHOUT_GIL(d->fn.eg_plane_wrap(d->ctx, offer.tensor, &plane))) == 0;
+    offer_close(&offer, taken);
+    if (!taken)
+        return -1;
+    a->bind.planes[i] = plane;
+    return 0;
+}
+
+/* Reads the call's sequences and wraps each array; 0, or -1 with the exception raised and
+ * nothing held. `slots` and `arrays` pair up. */
+static int arrays_open(Door* d, ArrayBind* a, PyObject* sequences[4], PyObject* stream)
+{
+    PyObject *slots = sequences[0], *arrays = sequences[1];
+    Bind* b = &a->bind;
+    Py_ssize_t n_slots, n_uslots, n_uvalues = 0;
+    *a      = (ArrayBind){ 0 };
+    a->held = PySequence_Tuple(arrays);
+    if (!a->held)
+        return -1;
+    a->n = PyTuple_Size(a->held);
+    if (seq_ints(slots, "slots", sizeof(int32_t), &b->plane_slots, &n_slots) < 0
+        || seq_ints(sequences[2], "uniform_slots", sizeof(int32_t), &b->uniform_slots, &n_uslots)
+            < 0)
+        goto fail;
+    if (sequences[3] != NULL && sequences[3] != Py_None
+        && (n_uvalues = PySequence_Size(sequences[3])) < 0)
+        goto fail;
+    if (n_slots != a->n || n_uslots != n_uvalues) {
+        PyErr_SetString(PyExc_ValueError, "slots and the values they name must have one length");
+        goto fail;
+    }
+    b->planes = PyMem_Calloc((size_t)a->n + 1, sizeof *b->planes);
+    a->leads  = PyMem_Calloc((size_t)a->n + 1, sizeof *a->leads);
+    if (!b->planes || !a->leads) {
+        PyErr_NoMemory();
+        goto fail;
+    }
+    if (bind_uniforms(sequences[3], b, n_uvalues) < 0)
+        goto fail;
+    for (Py_ssize_t i = 0; i < a->n; ++i)
+        if (arrays_wrap_one(d, a, stream, i) < 0)
+            goto fail;
+    b->desc = (struct eg_bind_desc){ .struct_size = sizeof b->desc,
+        .n_planes                                 = (int32_t)a->n,
+        .n_uniforms                               = (int32_t)n_uvalues,
+        .plane_slots                              = b->plane_slots,
+        .planes                                   = (eg_plane* const*)b->planes,
+        .uniform_slots                            = b->uniform_slots,
+        .uniform_kinds                            = b->uniform_kinds,
+        .uniform_values                           = b->uniform_values };
+    return 0;
+fail:
+    arrays_close(d, a);
+    return -1;
+}
+
+/* The sample count the arrays at `votes` state alike (the leading extent of each); 0 with `count`
+ * set, or -1 with a refusal raised when none is named, one is not an array of the bind, or two
+ * differ. */
+static int arrays_count(const ArrayBind* a, PyObject* votes, int64_t* count)
+{
+    void* at        = NULL;
+    Py_ssize_t m    = 0;
+    const char* why = "n_samples is -1: name the arrays that vote on the sample count";
+    if (votes == NULL || votes == Py_None) {
+        PyErr_SetString(PyExc_ValueError, why);
+        return -1;
+    }
+    if (seq_ints(votes, "votes", sizeof(int32_t), &at, &m) < 0)
+        return -1;
+    int status = 0;
+    if (m == 0) {
+        PyErr_SetString(PyExc_ValueError, why);
+        status = -1;
+    }
+    for (Py_ssize_t k = 0; k < m && status == 0; ++k) {
+        const int32_t index = ((const int32_t*)at)[k];
+        if (index < 0 || index >= a->n) {
+            PyErr_Format(PyExc_ValueError, "votes: array %d of %zd", (int)index, a->n);
+            status = -1;
+        } else if (k == 0) {
+            *count = a->leads[index];
+        } else if (a->leads[index] != *count) {
+            PyErr_Format(PyExc_ValueError,
+                "the arrays of a bind state different sample counts: array %d has %lld, array %d "
+                "has "
+                "%lld",
+                (int)((const int32_t*)at)[0], (long long)*count, (int)index,
+                (long long)a->leads[index]);
+            status = -1;
+        }
+    }
+    PyMem_Free(at);
+    return status;
+}
+
+/* The plan's sample count: `n_samples` as given, or -1 for the count the arrays at `votes` state
+ * (votes beside a given count are refused: they would be ignored). */
+static int plan_count(const ArrayBind* a, long long n_samples, PyObject* votes, int64_t* count)
+{
+    *count = n_samples;
+    if (n_samples == -1)
+        return arrays_count(a, votes, count);
+    if (votes != NULL && votes != Py_None) {
+        PyErr_SetString(PyExc_ValueError,
+            "votes name the arrays that state the count: give n_samples -1 with them");
+        return -1;
+    }
+    return 0;
+}
+
+/* bind_arrays(plan, slots, arrays, uniform_slots=None, uniform_values=None, stream=None): wraps
+ * each array once and binds them (and the uniforms) in one crossing; the plan holds the planes.
+ * Answers the place the arrays sit on, (device type, device id). */
+static PyObject* m_bind_arrays(PyObject* self, PyObject* args, PyObject* kw)
+{
+    static char* names[]
+        = { "plan", "slots", "arrays", "uniform_slots", "uniform_values", "stream", NULL };
+    Door* d = (Door*)self;
+    PyObject *oplan, *stream = Py_None, *sequences[4] = { NULL, NULL, NULL, NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OOO|OOO", names, &oplan, &sequences[0],
+            &sequences[1], &sequences[2], &sequences[3], &stream)
+        || !door_ready(d))
+        return NULL;
+    void* plan;
+    ArrayBind a;
+    PyObject* res = NULL;
+    if (handle_ptr(d, oplan, KIND_PLAN, &plan) == 0 && arrays_open(d, &a, sequences, stream) == 0) {
+        if (door_check(d, WITHOUT_GIL(d->fn.eg_bind(d->ctx, plan, &a.bind.desc))) == 0)
+            res = Py_BuildValue("(ii)", a.device_type, a.device_id);
+        arrays_close(d, &a);
+    }
+    return res;
+}
+
+/* plan_bind(unit, structure, policy, n_samples, slots, arrays, uniform_slots=None,
+ * uniform_values=None, stream=None, votes=None): a plan over the unit with the arrays bound, in one
+ * crossing. `n_samples` is the plan's count, or -1: the count the arrays at `votes` state. Answers
+ * (plan, n_samples, device type, device id). */
+static PyObject* m_plan_bind(PyObject* self, PyObject* args, PyObject* kw)
+{
+    static char* names[] = { "unit", "structure", "policy", "n_samples", "slots", "arrays",
+        "uniform_slots", "uniform_values", "stream", "votes", NULL };
+    Door* d              = (Door*)self;
+    PyObject *ounit, *stream = Py_None, *votes = NULL, *sequences[4] = { NULL, NULL, NULL, NULL };
+    int structure, policy;
+    long long n_samples;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OiiLOO|OOOO", names, &ounit, &structure, &policy,
+            &n_samples, &sequences[0], &sequences[1], &sequences[2], &sequences[3], &stream, &votes)
+        || !door_ready(d))
+        return NULL;
+    void* unit;
+    ArrayBind a;
+    PyObject* res = NULL;
+    if (handle_ptr(d, ounit, KIND_UNIT, &unit) < 0 || arrays_open(d, &a, sequences, stream) < 0)
+        return NULL;
+    int64_t count;
+    if (plan_count(&a, n_samples, votes, &count) == 0) {
+        eg_plan* plan            = NULL;
+        struct eg_plan_desc desc = { .struct_size = sizeof desc,
+            .unit                                 = unit,
+            .structure                            = structure,
+            .policy                               = policy,
+            .n_samples                            = count };
+        if (door_check(d, WITHOUT_GIL(d->fn.eg_plan_new(d->ctx, &desc, &plan))) == 0) {
+            PyObject* handle = NULL;
+            if (door_check(d, WITHOUT_GIL(d->fn.eg_bind(d->ctx, plan, &a.bind.desc))) == 0
+                && (handle = handle_make(d, KIND_PLAN, plan)) != NULL)
+                res = Py_BuildValue("(NLii)", handle, (long long)count, a.device_type, a.device_id);
+            if (!handle)
+                (void)WITHOUT_GIL(d->fn.eg_plan_free(d->ctx, plan));
+        }
+    }
+    arrays_close(d, &a);
+    return res;
+}
+
 /* unbind(plan, slots): drops the planes of the named slots; every refusal is the door's. */
 static PyObject* m_unbind(PyObject* self, PyObject* args)
 {
@@ -4703,6 +4928,8 @@ static PyObject* m_launch_recipe_free(PyObject* self, PyObject* args)
     K(plan_new)                                                                                    \
     A(plan_free)                                                                                   \
     K(bind)                                                                                        \
+    K(bind_arrays)                                                                                 \
+    K(plan_bind)                                                                                   \
     A(unbind)                                                                                      \
     A(clear)                                                                                       \
     A(set_count)                                                                                   \

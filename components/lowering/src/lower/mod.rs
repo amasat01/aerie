@@ -687,18 +687,17 @@ fn formed(
             continue;
         };
         let mut mine = mine;
-        let unread: Vec<_> = shared
-            .member
-            .declared
-            .iter()
+        // the slots the cut binds that the form's own walk does not read (the scratch planes of a placement): the text binds them
+        // too, so its entry takes the handles of the cut's slot table in that table's order
+        let width = request.kernel_index_width()?;
+        let held = leaf_slots(ctx, canonical(ctx, &mine.member, width)?.0)?;
+        let unread: Vec<_> = leaf_slots(ctx, canonical(ctx, &shared.member, width)?.0)?
+            .into_iter()
             .filter(|slot| {
-                !mine
-                    .member
-                    .declared
+                !held
                     .iter()
-                    .any(|held| held.name == slot.name)
+                    .any(|own| (own.role, &own.name) == (slot.role, &slot.name))
             })
-            .cloned()
             .collect();
         mine.member.declared.extend(unread);
         let text = write(ctx, request, cards, mine)?;
