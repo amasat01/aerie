@@ -11,8 +11,11 @@
 mod common;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
-use aerie_lowering::lower::unit_meta::{DerivedRole, TargetPlan, TargetRecord, Wire};
-use aerie_lowering::lower::{set_text as set_text_for, SET_HEADERS};
+use aerie_lowering::lower::unit_meta::{
+    Derived, DerivedRole, TargetPlan, TargetRecord, UnitMeta, Wire,
+};
+use aerie_lowering::lower::{set_text, SET_HEADERS};
+use aerie_replay::Target;
 use aether_contract::json::Json;
 use aether_contract::types::Exports;
 use std::path::{Path, PathBuf};
@@ -47,11 +50,6 @@ fn input(answers: &[&KernelAnswer]) -> String {
         ("answers".into(), Json::Arr(counts.collect())),
     ])
     .to_text()
-}
-
-/// The set text of the library of the host target.
-fn set_text(input: &str) -> Result<String, aether_contract::refuse::Refusal> {
-    set_text_for(input, "host")
 }
 
 /// The array of the self-check exports a text holds once per library: the layout sizes the loader compares with its own.
@@ -719,37 +717,205 @@ fn answer_counts_that_wrap_around_to_the_number_of_units_are_refused_by_name() {
     assert!(why.reason.contains("answers"), "{}", why.reason);
 }
 
-#[test]
-fn the_set_text_of_a_library_embeds_each_unit_as_its_own_target_states_it() {
+/// The answer of the first kernel with a record of each target in `keys`, the host one stating `plan` when given.
+fn two_targets(keys: &[&str], plan: Option<&TargetPlan>) -> KernelAnswer {
     let mut answer = answer(KERNELS[0], true);
-    let own_text = set_text_for(&input(&[&answer]), "host").unwrap();
-    let stated = TargetPlan {
-        digest: "ab".repeat(32),
-        ..answer.units[0].meta.plan()
+    let meta = &mut answer.units[0].meta;
+    let record = |key: &str| TargetRecord {
+        key: key.into(),
+        entry: Some(format!("{key}_entry")),
+        plan: plan.filter(|_| key == "host").cloned(),
+        ..TargetRecord::default()
     };
-    let records = &mut answer.units[0].meta.targets;
-    match records.iter_mut().find(|record| record.key == "host") {
-        Some(record) => record.plan = Some(stated),
-        None => records.push(TargetRecord {
-            key: "host".into(),
-            plan: Some(stated),
-            ..TargetRecord::default()
-        }),
+    meta.targets = keys.iter().map(|key| record(key)).collect();
+    answer
+}
+
+/// How many units the library record of a set text lists.
+fn listed(text: &str) -> usize {
+    let at = text.find("M(n_units, ").expect("the library record") + "M(n_units, ".len();
+    let end = text[at..].find('u').expect("the count");
+    text[at..at + end].parse().expect("a count")
+}
+
+#[test]
+fn a_file_two_targets_load_holds_a_unit_once_per_distinct_plan() {
+    let stated = |digest: &str| {
+        let alone = two_targets(&["host"], None);
+        TargetPlan {
+            digest: digest.repeat(32),
+            ..alone.units[0].meta.plan()
+        }
+    };
+    let top = &two_targets(&["cuda", "host"], None).units[0].meta.digest;
+    let differing = two_targets(&["cuda", "host"], Some(&stated("ab")));
+    let text = set_text(&input(&[&differing])).unwrap();
+    assert_eq!(
+        listed(&text),
+        2,
+        "an entry for the plan and one for the rest"
+    );
+    assert!(text.contains("0xab"), "the host plan's digest");
+    let top_bytes = format!(
+        "0x{:02x}, 0x{:02x}",
+        u8::from_str_radix(&top[0..2], 16).unwrap(),
+        u8::from_str_radix(&top[2..4], 16).unwrap()
+    );
+    assert!(
+        text.contains(&top_bytes),
+        "the top digest of the target without a plan"
+    );
+    for key in ["cuda", "host"] {
+        let own = format!("M(key, \"{key}\")");
+        assert_eq!(
+            text.matches(&own).count(),
+            1,
+            "{key}: one record, in its own entry"
+        );
     }
-    let (host, other) = (
-        set_text_for(&input(&[&answer]), "host").unwrap(),
-        set_text_for(&input(&[&answer]), "cuda").unwrap(),
+    // the plan equal to the unit's own: one entry that holds both records
+    let alike = two_targets(
+        &["cuda", "host"],
+        Some(&two_targets(&["host"], None).units[0].meta.plan()),
     );
-    assert_ne!(
-        host, own_text,
-        "the host library embeds the host plan's unit"
+    let shared = set_text(&input(&[&alike])).unwrap();
+    assert_eq!(listed(&shared), 1, "targets that agree share one entry");
+    assert_eq!(shared.matches("M(key, ").count(), 2, "both records in it");
+}
+
+#[test]
+fn a_file_of_one_target_holds_one_entry_per_unit_as_that_library_states_it() {
+    let alone = two_targets(&["host"], None);
+    let text = set_text(&input(&[&alone])).unwrap();
+    assert_eq!(listed(&text), alone.units.len());
+    let stated = TargetPlan {
+        digest: "cd".repeat(32),
+        ..alone.units[0].meta.plan()
+    };
+    let planned = two_targets(&["host"], Some(&stated));
+    let text = set_text(&input(&[&planned])).unwrap();
+    assert_eq!(
+        listed(&text),
+        planned.units.len(),
+        "no second entry for the one target"
     );
-    assert!(
-        host.contains("0xab"),
-        "the host plan's digest is in its text"
+    assert!(text.contains("0xcd"), "the entry is the plan's");
+}
+
+#[test]
+fn two_different_units_of_one_name_are_refused_whatever_their_digests() {
+    let one = answer(KERNELS[0], true);
+    let refusal = set_text(&input(&[&one, &one])).expect_err("the same unit twice");
+    assert!(refusal.reason.contains("both named"), "{}", refusal.reason);
+    let mut other = one.clone();
+    other.units[0].meta.digest = "ee".repeat(32);
+    let refusal = set_text(&input(&[&one, &other])).expect_err("a name clash of two units");
+    assert!(refusal.reason.contains("both named"), "{}", refusal.reason);
+}
+
+#[test]
+fn a_unit_whose_plans_state_one_digest_is_refused_naming_it_and_both_targets() {
+    let one = answer(KERNELS[0], true);
+    let name = one.units[0].meta.name.clone();
+    let mut planned = two_targets(&["cuda", "host"], None);
+    let own = planned.units[0].meta.plan();
+    // a plan that differs from the unit's own in the finish alone keeps the walk's digest
+    let other = TargetPlan {
+        flags: own.flags | 1,
+        ..own
+    };
+    planned.units[0].meta.targets[1].plan = Some(other);
+    let refusal = set_text(&input(&[&planned])).expect_err("two entries under one digest");
+    for word in [name.as_str(), "cuda", "host", "one digest"] {
+        assert!(refusal.reason.contains(word), "{word}: {}", refusal.reason);
+    }
+}
+
+/// The values `M(of_unit, N)` a set text states, in table order.
+fn primals_named(text: &str) -> Vec<usize> {
+    text.match_indices("M(of_unit, ")
+        .map(|(at, found)| {
+            let from = at + found.len();
+            text[from..from + text[from..].find(')').unwrap()]
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// A primal of the first kernel and a derivative of it, each with the records of the targets given and the plan stated to the
+/// targets named.
+fn pair(primal_plan: bool, derived_plan: bool) -> KernelAnswer {
+    let mut pair = two_targets(&["cuda", "host"], None);
+    let stated = |meta: &UnitMeta| TargetPlan {
+        digest: "ab".repeat(32),
+        ..meta.plan()
+    };
+    let mut derived = pair.units[0].clone();
+    derived.meta.name = format!("{}_derived", derived.meta.name);
+    derived.meta.digest = "cd".repeat(32);
+    derived.meta.derived = Some(Derived::default());
+    if primal_plan {
+        let plan = stated(&pair.units[0].meta);
+        pair.units[0].meta.targets[1].plan = Some(plan);
+    }
+    if derived_plan {
+        let plan = TargetPlan {
+            digest: "ef".repeat(32),
+            ..stated(&derived.meta)
+        };
+        derived.meta.targets[1].plan = Some(plan);
+    }
+    pair.units.push(derived);
+    pair
+}
+
+#[test]
+fn a_derived_entry_names_the_entry_of_its_primal_for_the_same_targets() {
+    // the primal has an entry per target and the derivative states one digest for both: no entry can name both primals
+    let refusal = set_text(&input(&[&pair(true, false)])).expect_err("one digest, two primals");
+    for word in [
+        "square_lanes_derived",
+        "cuda",
+        "host",
+        "its primal has an entry for each",
+    ] {
+        assert!(refusal.reason.contains(word), "{word}: {}", refusal.reason);
+    }
+    // each states its own digest: an entry each, each naming its own target's primal
+    let text = set_text(&input(&[&pair(true, true)])).unwrap();
+    assert_eq!(listed(&text), 4);
+    assert_eq!(
+        primals_named(&text),
+        [0, 1],
+        "each derivative entry names its own target's primal"
     );
-    assert!(
-        other == own_text,
-        "a target that states no plan embeds the unit's own meta"
-    );
+    // the primal has one entry and the derivative one per target: both name the one primal
+    let text = set_text(&input(&[&pair(false, true)])).unwrap();
+    assert_eq!(listed(&text), 3);
+    assert_eq!(primals_named(&text), [0, 0]);
+    // the two agree: one entry each
+    let text = set_text(&input(&[&pair(false, false)])).unwrap();
+    assert_eq!(listed(&text), 2);
+    assert_eq!(primals_named(&text), [0]);
+}
+
+#[test]
+fn the_set_text_of_one_library_alone_ends_with_the_meta_that_library_wrote_for_the_answer() {
+    let mut checked = 0;
+    for call in typed::calls() {
+        for target in [Target::Host, Target::Device] {
+            let request = typed::request_for(&call, target, true);
+            let alone = typed::run(&call, &request).unwrap();
+            let text = set_text(&input(&[&alone])).unwrap();
+            assert!(text.starts_with(SET_HEADERS), "{}", call.name);
+            assert!(
+                text.ends_with(&alone.meta_source),
+                "{} {target:?}: one library's file registers what that library wrote",
+                call.name
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 50, "{checked} libraries alone");
 }

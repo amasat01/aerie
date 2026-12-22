@@ -1,6 +1,5 @@
 //! The merge of the answers of the libraries of one build: each library lowered the kernel for its own target, and the merge
 //! returns the one answer a single library serving every target would have given.
-use super::meta_c;
 use super::request::{texts, BuildCall, KernelAnswer, UnitAnswer};
 use super::unit_meta::{TargetRecord, UnitMeta, Wire};
 use aerie_record::description::{Description, TargetEntry};
@@ -71,14 +70,6 @@ pub fn merge(input: &str) -> Result<String, Refusal> {
     for answer in &mut found {
         surfaced(answer)?;
     }
-    // the units each library lists, in its order: its meta embeds those and no other library's
-    let held: Vec<(String, Vec<String>)> = found
-        .iter()
-        .map(|answer| {
-            let names = answer.units.iter().map(|u| u.meta.name.clone());
-            (key_of(answer), names.collect())
-        })
-        .collect();
     let mut merged = found.remove(0);
     for next in found {
         merged = join(merged, next)?;
@@ -101,23 +92,6 @@ pub fn merge(input: &str) -> Result<String, Refusal> {
     merged.peer = None;
     merged.machine = None;
     merged.builds = builds_of(&merged, &plan, &machines)?;
-    merged.meta_sources = held
-        .iter()
-        .map(|(key, names)| {
-            let own: Vec<UnitMeta> = names
-                .iter()
-                .filter_map(|name| merged.units.iter().find(|u| u.meta.name == *name))
-                .map(|unit| unit.meta.for_target(key))
-                .collect();
-            let metas: Vec<&UnitMeta> = own.iter().collect();
-            Ok((key.clone(), meta_c::source(&metas)?))
-        })
-        .collect::<Result<_, Refusal>>()?;
-    merged.meta_source = merged
-        .meta_sources
-        .first()
-        .map(|(_, source)| source.clone())
-        .unwrap_or_default();
     Ok(merged.to_json())
 }
 
@@ -413,7 +387,6 @@ fn join(first: KernelAnswer, second: KernelAnswer) -> Result<KernelAnswer, Refus
     Ok(KernelAnswer {
         units,
         meta_source: first.meta_source,
-        meta_sources: vec![],
         working_set_bytes: first.working_set_bytes,
         wide_class: either(first.wide_class, second.wide_class, "wide classes")?,
         steps_reverse: super::unit_meta::StepsPair {
@@ -871,6 +844,18 @@ fn join_unit(first: UnitAnswer, second: UnitAnswer, key: &str) -> Result<UnitAns
     } else {
         // the libraries lower the unit differently: the first's is the unit's own, the second's is its target's plan
         merged = first.meta.clone();
+        // two libraries that each write a text of the unit register two entries, which one digest cannot tell apart
+        let stated = theirs
+            .iter()
+            .find_map(|record| record.plan.as_ref().map(|plan| plan.digest.clone()))
+            .unwrap_or_else(|| second.meta.digest.clone());
+        if !first.meta.targets.is_empty() && !theirs.is_empty() && stated == first.meta.digest {
+            let leading: Vec<&str> = first.meta.targets.iter().map(|r| r.key.as_str()).collect();
+            return Err(bad(format!(
+                "merge: the libraries of {} and of {key:?} lower the unit {name:?} differently and state one digest for both ({stated}): a plan states the digest of the unit it lowers to",
+                leading.join(", ")
+            )));
+        }
         if theirs.is_empty() {
             theirs.push(TargetRecord {
                 key: key.to_string(),

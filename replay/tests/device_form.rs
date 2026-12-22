@@ -348,6 +348,19 @@ fn the_entry_states_the_caller_surface_and_the_stage_plan_of_the_device() {
     }
 }
 
+/// The set text of the one file a merged answer is linked into: what the file registers.
+fn file_of(merged: &KernelAnswer) -> String {
+    let units = merged.units.iter().map(|u| u.meta.put()).collect();
+    let input = Json::Obj(vec![
+        ("units".into(), Json::Arr(units)),
+        (
+            "answers".into(),
+            Json::Arr(vec![Json::Num(merged.units.len().to_string())]),
+        ),
+    ]);
+    aerie_lowering::lower::set_text(&input.to_text()).unwrap()
+}
+
 /// Each library embeds the unit as its own plan states it, and the build ask of the unit carries the meta of its target.
 #[test]
 fn each_library_embeds_the_units_it_lists_as_its_own_plan_states_them() {
@@ -372,24 +385,19 @@ fn each_library_embeds_the_units_it_lists_as_its_own_plan_states_them() {
         slots(&entry.meta.for_target("cuda")),
         slots(&entry.meta.for_target("host"))
     );
-    let keys: Vec<&str> = merged
-        .meta_sources
+    // the one file registers the source unit the device lists; it holds no text of its own, so no target record
+    let file = file_of(&merged);
+    assert!(file.contains("la_eigh_values_32_source"));
+    let source = merged
+        .units
         .iter()
-        .map(|(key, _)| key.as_str())
-        .collect();
-    assert_eq!(keys, ["cuda", "host"]);
-    let source = |key: &str| {
-        merged
-            .meta_sources
-            .iter()
-            .find(|(k, _)| k == key)
-            .unwrap()
-            .1
-            .clone()
-    };
-    assert!(source("cuda").contains("la_eigh_values_32_source"));
-    assert!(!source("host").contains("la_eigh_values_32_source"));
-    assert_eq!(merged.meta_source, source("cuda"));
+        .find(|u| u.meta.name == "la_eigh_values_32_source")
+        .unwrap();
+    assert_eq!(
+        source.meta.targets.len(),
+        0,
+        "no record: the unit holds no text"
+    );
     for call in &merged.builds {
         if call.unit == "la_eigh_values_32" {
             let meta = call.ask.get("meta").unwrap().to_text();
@@ -786,6 +794,7 @@ fn the_digest_a_unit_meta_states_for_a_target_is_the_one_the_description_states_
         let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
         let merged = aerie_lowering::lower::merge(&merge_input::input(&order, &answers)).unwrap();
         let merged = KernelAnswer::from_json(&merged).unwrap();
+        let file = file_of(&merged);
         for (id, alone) in [("cuda", &device_alone), ("host", &host_alone)] {
             for unit in &alone.units {
                 let Some(joined) = merged.units.iter().find(|u| u.meta.name == unit.meta.name)
@@ -801,11 +810,7 @@ fn the_digest_a_unit_meta_states_for_a_target_is_the_one_the_description_states_
                 let stated = described_digest(joined, id);
                 let built = unit.meta.for_target(id).digest;
                 // the C source the library of the target embeds states the unit under that digest, byte by byte
-                let registered = merged
-                    .meta_sources
-                    .iter()
-                    .find(|(key, _)| key == id)
-                    .is_some_and(|(_, source)| source.contains(&digest_bytes(&held)));
+                let registered = file.contains(&digest_bytes(&held));
                 if held != stated || held != built || !registered {
                     differ.push(format!(
                         "{} ({arch}, {order:?}): {} on {id}: meta {held}, description {stated}, alone {built}, registered {registered}",

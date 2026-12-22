@@ -16,6 +16,7 @@ pub mod card;
 mod chain;
 pub mod derived;
 pub mod describe;
+mod entries;
 pub mod events;
 mod functions;
 mod fused;
@@ -395,7 +396,6 @@ pub fn lower<B: Backend>(
         builds: vec![],
         units,
         meta_source,
-        meta_sources: vec![],
     })
 }
 
@@ -473,50 +473,20 @@ fn working_set(ctx: *mut Ctx, request: &KernelRequest, cards: &Cards) -> Result<
     })
 }
 
-/// The C++ text of a set of units built into one library of the target `target`: the headers the exports block needs, the block once, and
-/// the library record over all the units in the order given, each as the library of that target embeds it (`UnitMeta::for_target`: its
-/// own plan over the shared members, the unit's own meta when the target states no plan, the one rule `merge` states `meta_sources` by).
-/// The text of the units of one answer is `SET_HEADERS`, that answer's own exports block (the one its first unit carries when asked with
-/// the block) and its `meta_source`. Two units of one name are refused, as is an empty list; nothing is read from the environment: the
-/// sizes are the five stated or the ones the headers give.
-pub fn set_text(input: &str, target: &str) -> Result<String, Refusal> {
-    let mut set = UnitSet::from_json(input)?;
-    set.units = set
-        .units
-        .iter()
-        .map(|unit| unit.for_target(target))
-        .collect();
+/// The C++ text of a set of units built into one library file: the headers the exports block needs, the block once, and the library
+/// record over the entries of all the units in the order given (`entries::of_set`: one per distinct plan of a unit, so a file that
+/// several targets load holds what each of them states). The text of the units of one answer is `SET_HEADERS`, that answer's own
+/// exports block (the one its first unit carries when asked with the block) and its `meta_source`. Two entries of one name and digest
+/// are refused, as is an empty list; nothing is read from the environment: the sizes are the five stated or the ones the headers give.
+pub fn set_text(input: &str) -> Result<String, Refusal> {
+    let set = UnitSet::from_json(input)?;
     if set.units.is_empty() {
         return Err(bad("a unit set without a unit"));
     }
-    for (at, unit) in set.units.iter().enumerate() {
-        if let Some(first) = set.units[..at].iter().position(|u| u.name == unit.name) {
-            return Err(bad(format!(
-                "units {first} and {at} of the set are both named {}",
-                unit.name
-            )));
-        }
-    }
     let block = crate::writer_core::exports_block(set.exports)?;
-    let units = in_table_numbers(&set);
+    let units = entries::of_set(&set)?;
     let meta = meta_c::source(&units.iter().collect::<Vec<_>>())?;
     Ok(format!("{SET_HEADERS}{block}{meta}"))
-}
-
-/// The units of `set` with the primal each derived record names numbered in the library's table: an answer states it within its own
-/// units, and the table lists the answers one after another.
-fn in_table_numbers(set: &UnitSet) -> Vec<unit_meta::UnitMeta> {
-    let mut units = set.units.clone();
-    let mut start = 0;
-    for count in &set.answers {
-        for unit in &mut units[start..start + count] {
-            if let Some(derived) = unit.derived.as_mut() {
-                derived.of_unit += start;
-            }
-        }
-        start += count;
-    }
-    units
 }
 
 /// The headers the exports block of a set text needs, which a unit text has from its own prelude.

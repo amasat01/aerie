@@ -712,7 +712,7 @@ root|#5
 const COLUMN_SUM_DUMP: &str = "raptor.ir.dump/2
 n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
 n|SampleIndex|i32|()|None|()|()
-n|RoleConst|i32|()|None|()|(('literal', 64), ('label', 'lane_key_stride'))
+n|RoleConst|i32|()|None|()|(('literal', 64), ('label', 'sample_key_stride'))
 n|Op|i32|()|None|(#1, #2)|(('kind', 'div'), ('literal', None))
 n|Leaf|i32|()|None|()|(('kind', 'nsamples'), ('role', 'nsamples'), ('name', 'n_samples'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
 n|Const|i32|()|None|()|(('literal', 64),)

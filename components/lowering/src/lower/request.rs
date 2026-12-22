@@ -627,11 +627,9 @@ pub struct UnitAnswer {
 pub struct KernelAnswer {
     /// The units.
     pub units: Vec<UnitAnswer>,
-    /// The C source of the meta.
+    /// The C source of the meta of the library that lowered the answer (in a merged answer, the leading library's). What a linked
+    /// file registers is the set text, made once for the file.
     pub meta_source: String,
-    /// The C source of the meta each library of a merged answer embeds, by the id of its target: the units it lists, each as its own
-    /// plan states it. `meta_source` is the leading library's. Empty in the answer of one library.
-    pub meta_sources: Vec<(String, String)>,
     /// Bytes of per-lane storage the kernel's body declares for its library results (a chain or a fused body: all its members
     /// together), under the fold threshold and form the lowering decided its rolled sites with.
     pub working_set_bytes: i64,
@@ -1827,14 +1825,6 @@ impl KernelAnswer {
             ("dispatch_costs".into(), self.dispatch_costs.put()),
             ("peer".into(), self.peer.put()),
         ];
-        if !self.meta_sources.is_empty() {
-            let sources = self
-                .meta_sources
-                .iter()
-                .map(|(key, text)| (key.clone(), Json::Str(text.clone())))
-                .collect();
-            members.push(("meta_sources".into(), Json::Obj(sources)));
-        }
         if let Some(build) = self.build.write() {
             members.push(("build".into(), build));
         }
@@ -1920,14 +1910,6 @@ impl KernelAnswer {
         };
         let units = list_of(keys.req("units")?, "units", read_unit)?;
         let meta_source = text_of(keys.req("meta_source")?, "meta_source")?;
-        let meta_sources = match keys.opt("meta_sources") {
-            Some(Json::Obj(members)) => members
-                .iter()
-                .map(|(key, text)| Ok((key.clone(), text_of(text, "meta_sources")?)))
-                .collect::<Result<Vec<_>, Refusal>>()?,
-            Some(_) => return Err(wrong("meta_sources", "not an object")),
-            None => vec![],
-        };
         let working_set_bytes = int_of(keys.req("working_set_bytes")?, "working_set_bytes")?;
         let wide_class = keys
             .opt("wide_class")
@@ -1964,7 +1946,6 @@ impl KernelAnswer {
         Ok(KernelAnswer {
             units,
             meta_source,
-            meta_sources,
             working_set_bytes,
             wide_class,
             steps_reverse,
@@ -2367,7 +2348,6 @@ mod tests {
             let answer = KernelAnswer {
                 units: vec![],
                 meta_source: String::new(),
-                meta_sources: vec![],
                 working_set_bytes: 0,
                 wide_class,
                 steps_reverse: Default::default(),
@@ -2425,7 +2405,6 @@ mod tests {
                     description: None,
                 }],
                 meta_source: String::new(),
-                meta_sources: vec![],
                 working_set_bytes: 0,
                 wide_class: None,
                 steps_reverse: Default::default(),

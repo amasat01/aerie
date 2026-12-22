@@ -1,10 +1,10 @@
-"""A library of a two-target build registers each unit under the digest its target's plan states.
+"""A file two targets load registers each unit under the digest each target asks with.
 
 Every call of the corpus is lowered for the device and the host (each lead order), merged, and
-the host half is built and linked. Every unit of the merged answer the host lists must then hold
-the digest bytes the host target states (its plan's, else the unit's own) and not the top
-meta's, and load through the door by that digest. The device half is lowered and merged but
-never built, so no device compiler is needed.
+the host half is built and linked. For every unit and every target its description names, the
+digest that target's door is asked with (its plan's, else the unit's own) must be held by the
+file, and every unit the host lists must load through the door by the host's digest. The device
+half is lowered and merged but never built, so no device compiler is needed.
 """
 
 import json
@@ -47,7 +47,7 @@ def run(done, dist):
     roster = c.backend_roster(json.dumps([folders["host"], folders["cuda"]]))
     door = o.Door(libs["host"])
     ext = "dylib" if sys.platform == "darwin" else "so"
-    loaded, differing, refused, unloaded = 0, 0, 0, 0
+    loaded, differing, refused, unloaded, asks, crossed = 0, 0, 0, 0, 0, 0
     with open(e2.CORPUS) as lines:
         calls = [json.loads(line) for line in lines]
     for call in calls:
@@ -84,6 +84,26 @@ def run(done, dist):
             )
             with open(linked["library"], "rb") as built:
                 raw = built.read()
+            # every target the description names asks its door with a digest the file holds
+            for unit in merged["units"]:
+                described = unit["description"]
+                for target, record in described["targets"].items():
+                    ask = (record.get("plan") or {}).get("digest") or described["digest"]
+                    where = f"{call['name']} {'/'.join(order)} {unit['meta']['name']} {target}"
+                    assert bytes.fromhex(ask) in raw, f"{where}: the file holds no {ask[:12]}"
+                    asks += 1
+            # the host door asked for another target's entry is refused by name
+            for unit in merged["units"]:
+                top = unit["meta"]["digest"]
+                if host_digest(unit) == top or not any(
+                    r["key"] == "host" for r in unit["meta"]["targets"]
+                ):
+                    continue
+                try:
+                    door.unit_load(linked["library"], unit["meta"]["name"], bytes.fromhex(top))
+                except o.BadRequest as why:
+                    assert unit["meta"]["name"] in str(why), str(why)
+                    crossed += 1
             # a unit only the device lists is not in the host library; a split unit's stages and
             # a dispatch group's branches are listed whether or not they write a text of their
             # own, and they load first, as the unit that names them takes them in deps
@@ -100,8 +120,6 @@ def run(done, dist):
                     want, top = host_digest(unit), unit["meta"]["digest"]
                     where = f"{call['name']} {'/'.join(order)} {name}"
                     assert bytes.fromhex(want) in raw, f"{where}: the library holds no {want[:12]}"
-                    if want != top and not host_stages(unit):
-                        assert bytes.fromhex(top) not in raw, f"{where}: holds the top {top[:12]}"
                     try:
                         handles[name] = door.unit_load(
                             linked["library"],
@@ -126,9 +144,12 @@ def run(done, dist):
                 pending = waiting
     assert differing, "no corpus unit differs between the targets: the row proves nothing"
     assert loaded > refused, (loaded, refused)
+    assert crossed, "no host door refused the entry of the other target's plan"
     done.append(
         f"link digests: {loaded} units load by their host plan's digest ({differing} differ from "
-        f"the top), {unloaded} only group branches are checked by bytes, {refused} calls refused"
+        f"the top), {asks} asks of every target found in the file, {crossed} entries of "
+        f"the other plan refused by name, {unloaded} only group branches are checked "
+        f"by bytes, {refused} calls refused"
     )
     return loaded
 
