@@ -691,10 +691,10 @@ record! {
         pub index_count_slot: Option<usize>,
         /// The lanes per compaction group.
         pub group: i64,
-        /// One label per lane axis; the axis count is its length.
-        pub lane_labels: Vec<Option<String>>,
-        /// One extent per lane axis, -1 for a runtime one.
-        pub lane_extents: Vec<i64>,
+        /// One label per axis of the sample space; the axis count is its length.
+        pub sample_labels: Vec<Option<String>>,
+        /// One extent per axis of the sample space, -1 for a runtime one.
+        pub sample_extents: Vec<i64>,
         /// The named axes of the sinks.
         pub plane_axes: Vec<PlaneAxes>,
     }

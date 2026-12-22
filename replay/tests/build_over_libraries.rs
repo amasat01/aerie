@@ -11,7 +11,7 @@
 mod fakes;
 mod merge_input;
 use aerie_lowering::backend::Backend;
-use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, LaneAxis};
+use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, SampleAxis};
 use aerie_lowering::tool;
 use aerie_replay::Target;
 use aether_contract::json::Contract;
@@ -85,17 +85,17 @@ fn request_for(target: Target, sink: u32) -> KernelRequest {
     request_over(target, "Float64", &format!("[{sink}]"), "[]", "[]")
 }
 
-/// The request of a kernel of the sinks and declared slots (JSON arrays) over the lane axes `lane_space`, built at `scalar`, for
+/// The request of a kernel of the sinks and declared slots (JSON arrays) over the lane axes `sample_space`, built at `scalar`, for
 /// one target, with the facts that target's library states.
 fn request_over(
     target: Target,
     scalar: &str,
     sinks: &str,
     declared: &str,
-    lane_space: &str,
+    sample_space: &str,
 ) -> KernelRequest {
     let base = format!(
-        r#"{{"name": "k", "precision": "{scalar}", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": {sinks}, "declared": {declared}, "exempt": []}}}}, "lane_space": {lane_space}}}"#
+        r#"{{"name": "k", "precision": "{scalar}", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": {sinks}, "declared": {declared}, "exempt": []}}}}, "sample_space": {sample_space}}}"#
     );
     let mut request = KernelRequest::from_json(&base).unwrap();
     let (name, compiler, stated) = match target {
@@ -568,7 +568,7 @@ fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_la
     for name in ["mv_small", "solve3", "mm_rolled", "inv_det"] {
         let (ctx, sink) = kernel_named(name);
         let mut plain = request_for(Target::Host, sink);
-        plain.lane_space = vec![LaneAxis {
+        plain.sample_space = vec![SampleAxis {
             label: Some("a".into()),
             extent: None,
         }];
@@ -577,7 +577,7 @@ fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_la
         for request in [plain, stated] {
             let answer = KernelAnswer::from_json(&lowered(ctx, &request).unwrap()).unwrap();
             for unit in &answer.units {
-                let axes = unit.meta.launch.lane_labels.len();
+                let axes = unit.meta.launch.sample_labels.len();
                 for slot in &unit.meta.body.slots {
                     let gathered = slot.flags & aerie_lowering::lower::unit_meta::SLOT_GATHER != 0;
                     assert_eq!(gathered, slot.gather.is_some(), "{name}: {}", slot.name);
@@ -613,12 +613,12 @@ fn a_table_of_scalars_with_a_stated_pattern_and_payload_is_a_gathered_lookup_and
         let case = cases.get(case).unwrap();
         let (ctx, sink, _) = kernel_dumped(case.get("dump").and_then(J::str).unwrap());
         let mut request = request_for(Target::Host, sink);
-        request.lane_space = case
-            .get("lane_space")
+        request.sample_space = case
+            .get("sample_space")
             .unwrap()
             .arr()
             .iter()
-            .map(|axis| LaneAxis {
+            .map(|axis| SampleAxis {
                 label: axis.get("label").and_then(J::str).map(str::to_string),
                 extent: axis.get("extent").map(J::int),
             })
@@ -728,7 +728,7 @@ root|#10
 /// The answer of the device library, emulated, to a kernel of the dump with the correction plane `correction` of `plane`: declared
 /// as the front end declares it, or left out.
 fn emulated_device_answer(
-    (dump, sinks, lane_space): (&str, &str, &str),
+    (dump, sinks, sample_space): (&str, &str, &str),
     (correction, plane, axes): (&str, &str, &str),
     declared: bool,
 ) -> Result<String, String> {
@@ -741,7 +741,7 @@ fn emulated_device_answer(
         "Emulated",
         sinks,
         if declared { &slot } else { "[]" },
-        lane_space,
+        sample_space,
     );
     let answer = lowered(ctx, &request);
     // SAFETY: the context is not used again.

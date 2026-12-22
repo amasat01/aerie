@@ -118,7 +118,7 @@ impl DerivedKernel {
             planes: vec![],
             settings: Settings::read(&Json::Obj(vec![]))?,
             steps: None,
-            lane_space: vec![],
+            sample_space: vec![],
             shared: vec![],
             broadcast: vec![],
             table_payloads: vec![],

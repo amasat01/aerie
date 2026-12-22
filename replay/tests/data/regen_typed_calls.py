@@ -177,7 +177,7 @@ def square_lanes(lane: Grid["a", "b":4, "c":6], x: Scalar) -> Scalar:
 
 def square_over_c() -> Kernel:
     """`square_lanes` with `x` given along `c` only, as the twin that reads its compact plane."""
-    kept = _broadcast.kept_axes((6,), (), square_lanes.lane_space, 3)
+    kept = _broadcast.kept_axes((6,), (), square_lanes.sample_space, 3)
     return _broadcast.twin(square_lanes, {"x": kept})
 
 

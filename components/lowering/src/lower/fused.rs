@@ -1,6 +1,6 @@
 //! The fused step: lanes written one after the other in one body, each in a scope of its own, as one unit. The unit's walk binds
 //! every slot each lane binds, so that the fused entry has the signature of all its lanes.
-use super::request::{DeclaredSlot, LaneAxis, Member, PlaneFacts};
+use super::request::{DeclaredSlot, Member, PlaneFacts, SampleAxis};
 use super::{
     canonical, carries_no_forced_access, held_exempt, merge_slot, typed_walk, walk_of, Pending,
 };
@@ -54,7 +54,7 @@ fn bound_slots(
                 .axes
                 .unwrap_or_default()
                 .into_iter()
-                .map(|a| LaneAxis {
+                .map(|a| SampleAxis {
                     label: Some(a.label),
                     extent: a.extent,
                 })

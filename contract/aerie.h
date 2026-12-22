@@ -64,7 +64,7 @@ extern "C" {
    or of a key, member or meaning of a text that crosses it moves this number. ob_open refuses a
    library of another number with code door_number: "open: the library speaks backend door N, this
    binding speaks M". */
-#define OB_ABI 18
+#define OB_ABI 19
 
 typedef struct ob_backend ob_backend;
 

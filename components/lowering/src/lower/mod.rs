@@ -868,7 +868,7 @@ fn address_bytes(request: &KernelRequest) -> Result<i32, Refusal> {
             product(&mut slot.shape.iter().copied().chain(axes)),
         )
     });
-    let lanes = product(&mut request.lane_space.iter().filter_map(|axis| axis.extent));
+    let lanes = product(&mut request.sample_space.iter().filter_map(|axis| axis.extent));
     let steps = match request.steps {
         Some(Steps::Fixed(n) | Steps::Auto { max: n }) => n.unsigned_abs(),
         None => 0,
@@ -969,7 +969,7 @@ fn declared_leaf(slot: &DeclaredSlot) -> ((String, String), Tt) {
 }
 
 /// The axes of a plane from the text a type states them in (empty text: none).
-fn axes_of(text: &str) -> Vec<request::LaneAxis> {
+fn axes_of(text: &str) -> Vec<request::SampleAxis> {
     let Ok(Val::Tuple(declared)) = raptor_ir::value::parse(text) else {
         return vec![];
     };
@@ -977,7 +977,7 @@ fn axes_of(text: &str) -> Vec<request::LaneAxis> {
         .iter()
         .filter_map(|axis| match axis {
             Val::Tuple(pair) => match pair.as_slice() {
-                [Val::Str(label), extent] => Some(request::LaneAxis {
+                [Val::Str(label), extent] => Some(request::SampleAxis {
                     label: Some(label.clone()),
                     extent: match extent {
                         Val::Int(n) => i64::try_from(*n).ok(),
@@ -992,7 +992,7 @@ fn axes_of(text: &str) -> Vec<request::LaneAxis> {
 }
 
 /// An axis as the writers state it.
-fn axis_of(axis: &request::LaneAxis) -> Axis {
+fn axis_of(axis: &request::SampleAxis) -> Axis {
     Axis {
         label: axis.label.clone().unwrap_or_default(),
         extent: axis.extent,
@@ -1001,11 +1001,11 @@ fn axis_of(axis: &request::LaneAxis) -> Axis {
 
 /// The axis list of a declared plane in the text the digest states it in: a tuple of `(label, extent)` pairs, an extent
 /// known at run time being `None`; empty for a plane declared without axes.
-fn axes_text(axes: &[request::LaneAxis]) -> String {
+fn axes_text(axes: &[request::SampleAxis]) -> String {
     if axes.is_empty() {
         return String::new();
     }
-    let pair = |a: &request::LaneAxis| {
+    let pair = |a: &request::SampleAxis| {
         Val::Tuple(vec![
             Val::Str(a.label.clone().unwrap_or_default()),
             a.extent.map_or(Val::None, |n| Val::Int(i128::from(n))),
@@ -1786,7 +1786,7 @@ mod tests {
         assert_eq!(address_bytes(&with_extent(4_294_967_295)).unwrap(), 4);
         assert_eq!(address_bytes(&with_extent(4_294_967_296)).unwrap(), 8);
         let mut axes = with_extent(65_536);
-        axes.lane_space = vec![request::LaneAxis {
+        axes.sample_space = vec![request::SampleAxis {
             label: None,
             extent: Some(65_536),
         }];

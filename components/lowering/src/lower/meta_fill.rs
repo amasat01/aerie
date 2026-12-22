@@ -2,7 +2,9 @@
 //! stages decided for the kernel. A member nothing here knows is left absent (see `NOT_COMPUTED`), never given a value.
 use super::active::{COUNT_PLANE, MAP_PLANE};
 use super::card::{BuildNumbers, ContractionRoute};
-use super::request::{Body, KernelRequest, LaneAxis, RelationKind, Steps, TargetText, UnitAnswer};
+use super::request::{
+    Body, KernelRequest, RelationKind, SampleAxis, Steps, TargetText, UnitAnswer,
+};
 use super::segment::FUSED_STEPS_PLANE;
 use super::stage_block::{KeyedRecord, PlaneRecord, StageBlock, StageSpace, TeamRecord};
 use super::stages::cell_records;
@@ -160,7 +162,7 @@ pub(super) fn slots(
                     !axes.is_empty()
                         && axes.iter().all(|axis| {
                             request
-                                .lane_space
+                                .sample_space
                                 .iter()
                                 .any(|lane| lane.label.as_deref() == Some(axis.label.as_str()))
                         })
@@ -173,7 +175,7 @@ pub(super) fn slots(
                 patterns,
                 (&s.name, primal_of(request, &s.name)),
                 gathered.contains(&s.name),
-                request.lane_space.len(),
+                request.sample_space.len(),
             );
             // the writers cross the boundary by the rank of the walk's slot; the record's shape is the caller's payload, which a
             // sink plane may state wider than the slot the entry binds
@@ -223,7 +225,7 @@ fn patterns<'a>(
     request: &'a KernelRequest,
     typed: &Walk,
 ) -> Result<&'a [(String, Vec<bool>)], Refusal> {
-    let axes = request.lane_space.len().max(1);
+    let axes = request.sample_space.len().max(1);
     for (plane, flags) in &request.broadcast {
         let declared = request.planes.iter().any(|p| p == plane);
         let bound = typed.slots.iter().any(|s| {
@@ -378,21 +380,21 @@ pub(super) fn mark_set(launch: &mut m::Launch, request: &KernelRequest, slots: &
 fn launch(parts: &Parts, slots: &[m::Slot]) -> m::Launch {
     // a later stage that runs on a team runs over its blocks, not over the caller's lanes: its space is one axis with
     // neither label nor extent
-    let anonymous = [LaneAxis {
+    let anonymous = [SampleAxis {
         label: None,
         extent: None,
     }];
     let teamed = later_stage(parts) && parts.pending.team.is_some();
-    let space: &[LaneAxis] = if teamed {
+    let space: &[SampleAxis] = if teamed {
         &anonymous
     } else {
-        &parts.request.lane_space
+        &parts.request.sample_space
     };
     let mut found = m::Launch {
         group: parts.request.group,
         block: block_threads(parts),
-        lane_labels: space.iter().map(|a| a.label.clone()).collect(),
-        lane_extents: space.iter().map(|a| a.extent.unwrap_or(-1)).collect(),
+        sample_labels: space.iter().map(|a| a.label.clone()).collect(),
+        sample_extents: space.iter().map(|a| a.extent.unwrap_or(-1)).collect(),
         plane_axes: if later_stage(parts) {
             vec![]
         } else {

@@ -470,7 +470,7 @@ fn launch(out: &mut Out, unit: &UnitMeta) -> String {
         axes.push(out.record("eg_unit_plane_axes", &format!("pa{at}"), &members));
     }
     let members = [
-        ("n_lane_axes", l.lane_labels.len().to_string()),
+        ("n_sample_axes", l.sample_labels.len().to_string()),
         ("block", l.block.to_string()),
         ("active_map_slot", index(l.active_map_slot)),
         ("active_count_slot", index(l.active_count_slot)),
@@ -478,10 +478,13 @@ fn launch(out: &mut Out, unit: &UnitMeta) -> String {
         ("index_count_slot", index(l.index_count_slot)),
         ("n_plane_axes", axes.len().to_string()),
         ("group", l.group.to_string()),
-        ("lane_labels", out.labels("lane_labels", &l.lane_labels)),
         (
-            "lane_extents",
-            out.numbers("int64_t", "lane_extents", &l.lane_extents),
+            "sample_labels",
+            out.labels("sample_labels", &l.sample_labels),
+        ),
+        (
+            "sample_extents",
+            out.numbers("int64_t", "sample_extents", &l.sample_extents),
         ),
         (
             "plane_axes",

@@ -1267,9 +1267,9 @@ fn param(slot: &Slot) -> J {
 fn launch(meta: &UnitMeta) -> J {
     let l = &meta.launch;
     let axes = l
-        .lane_labels
+        .sample_labels
         .iter()
-        .zip(&l.lane_extents)
+        .zip(&l.sample_extents)
         .map(|(label, extent)| {
             J::Obj(
                 vec![

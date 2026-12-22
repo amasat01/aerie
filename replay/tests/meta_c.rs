@@ -326,8 +326,8 @@ fn full_tree() -> UnitMeta {
             index_map_slot: Some(0),
             index_count_slot: Some(1),
             group: 4,
-            lane_labels: vec![Some("key".into()), None],
-            lane_extents: vec![-1, 5],
+            sample_labels: vec![Some("key".into()), None],
+            sample_extents: vec![-1, 5],
             plane_axes: vec![PlaneAxes {
                 slot: 0,
                 labels: vec![Some("k".into())],
@@ -752,4 +752,20 @@ fn lowered_kernels_of_every_shape_write_sources_that_compile() {
     for (member, knows) in NOT_COMPUTED {
         println!("not computed yet: {member} -> {knows}");
     }
+}
+
+#[test]
+fn the_meta_text_names_the_axes_of_the_sample_space() {
+    let mut seen = 0;
+    for call in typed::calls() {
+        let text = typed::lowered(&call, false).meta_source;
+        for word in ["n_sample_axes", "sample_labels", "sample_extents"] {
+            assert!(text.contains(word), "{}: no {word}", call.name);
+        }
+        for word in ["n_lane_axes", "lane_labels", "lane_extents"] {
+            assert!(!text.contains(word), "{}: still {word}", call.name);
+        }
+        seen += 1;
+    }
+    assert!(seen >= 25, "{seen} calls");
 }

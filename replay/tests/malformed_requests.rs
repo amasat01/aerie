@@ -305,3 +305,17 @@ fn a_plane_stated_twice_is_refused() {
         ),
     );
 }
+
+#[test]
+fn a_request_states_its_sample_space_and_refuses_the_retired_member_by_name() {
+    let call = typed::calls()
+        .into_iter()
+        .find(|call| call.name == "matrix_item_device")
+        .expect("a kernel of the fixture");
+    let text = typed::request_for(&call, Target::Device, false).to_json();
+    assert!(text.contains("\"sample_space\""), "{text}");
+    assert!(!text.contains("lane_space"), "{text}");
+    let retired = text.replace("\"sample_space\"", "\"lane_space\"");
+    let refusal = KernelRequest::from_json(&retired).expect_err("the retired member");
+    assert!(refusal.reason.contains("lane_space"), "{}", refusal.reason);
+}

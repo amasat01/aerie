@@ -430,9 +430,13 @@ pub(super) fn source_unit(
     });
     let mut launch = Launch {
         group: request.group,
-        lane_labels: request.lane_space.iter().map(|a| a.label.clone()).collect(),
-        lane_extents: request
-            .lane_space
+        sample_labels: request
+            .sample_space
+            .iter()
+            .map(|a| a.label.clone())
+            .collect(),
+        sample_extents: request
+            .sample_space
             .iter()
             .map(|a| a.extent.unwrap_or(-1))
             .collect(),

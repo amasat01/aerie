@@ -39,7 +39,7 @@ pub struct DeclaredSlot {
     /// The type's tag, when it has one.
     pub tag: Option<String>,
     /// The axes of a plane the slot declares, in storage order (empty for a plane declared without axes).
-    pub axes: Vec<LaneAxis>,
+    pub axes: Vec<SampleAxis>,
     /// Whether the slot is a written plane the runtime zeroes before the run.
     pub zeroed: bool,
     /// The plane this slot counts the appends into, when it is the one-element count of an appended plane.
@@ -155,9 +155,9 @@ pub struct Settings {
     pub fast_entries: bool,
 }
 
-/// One axis the caller declares: its label and extent, each when it has one (a runtime axis has no extent).
+/// One axis of the sample space the caller declares: its label and extent, each when it has one (a runtime axis has no extent).
 #[derive(Debug, Clone, PartialEq)]
-pub struct LaneAxis {
+pub struct SampleAxis {
     /// The axis's label.
     pub label: Option<String>,
     /// The axis's extent, at least 1.
@@ -250,8 +250,8 @@ pub struct KernelRequest {
     pub image_format: Option<String>,
     /// The steps of one launch, when the kernel finishes samples and the caller declares them.
     pub steps: Option<Steps>,
-    /// The kernel's lane axes.
-    pub lane_space: Vec<LaneAxis>,
+    /// The axes of the kernel's samples, in order.
+    pub sample_space: Vec<SampleAxis>,
     /// The parameter planes the caller declares shared: one value for every lane.
     pub shared: Vec<String>,
     /// The kernel's broadcast pattern: for a matrix plane or a table the kernel reads at lane indices, whether it varies along each lane
@@ -990,7 +990,7 @@ impl DeclaredSlot {
             tag: keys.opt("tag").map(|t| text_of(t, "tag")).transpose()?,
             axes: keys
                 .opt("axes")
-                .map(|a| list_of(a, "axes", LaneAxis::read))
+                .map(|a| list_of(a, "axes", SampleAxis::read))
                 .transpose()?
                 .unwrap_or_default(),
             zeroed: keys
@@ -1049,7 +1049,7 @@ impl DeclaredSlot {
         if !self.axes.is_empty() {
             o.push((
                 "axes".into(),
-                Json::Arr(self.axes.iter().map(LaneAxis::write).collect()),
+                Json::Arr(self.axes.iter().map(SampleAxis::write).collect()),
             ))
         }
         if self.zeroed {
@@ -1085,11 +1085,11 @@ pub(super) fn texts(values: &[String]) -> Json {
     Json::Arr(values.iter().map(|s| Json::Str(s.clone())).collect())
 }
 
-impl LaneAxis {
+impl SampleAxis {
     /// Reads an axis: both keys are optional, and an extent is at least 1.
-    fn read(json: &Json) -> Result<LaneAxis, Refusal> {
+    fn read(json: &Json) -> Result<SampleAxis, Refusal> {
         let mut keys = Keys::of(json, "axis")?;
-        let axis = LaneAxis {
+        let axis = SampleAxis {
             label: keys.opt("label").map(|l| text_of(l, "label")).transpose()?,
             extent: keys
                 .opt("extent")
@@ -1221,8 +1221,8 @@ pub(super) fn read_part(keys: &mut Keys, into: &mut KernelRequest) -> Result<(),
     if steps.is_some() || max.is_some() {
         into.steps = steps_read(steps, max)?;
     }
-    if let Some(l) = keys.opt("lane_space") {
-        into.lane_space = list_of(l, "lane_space", LaneAxis::read)?;
+    if let Some(l) = keys.opt("sample_space") {
+        into.sample_space = list_of(l, "sample_space", SampleAxis::read)?;
     }
     if let Some(l) = keys.opt("shared") {
         into.shared = list_of(l, "shared", |n| text_of(n, "shared"))?;
@@ -1580,7 +1580,7 @@ impl KernelRequest {
                 .map(|f| text_of(f, "image_format"))
                 .transpose()?,
             steps: None,
-            lane_space: vec![],
+            sample_space: vec![],
             shared: vec![],
             broadcast: vec![],
             table_payloads: vec![],
@@ -1653,9 +1653,9 @@ impl KernelRequest {
             }
             None => {}
         }
-        if !self.lane_space.is_empty() {
-            let axes = self.lane_space.iter().map(LaneAxis::write).collect();
-            o.push(("lane_space".into(), Json::Arr(axes)))
+        if !self.sample_space.is_empty() {
+            let axes = self.sample_space.iter().map(SampleAxis::write).collect();
+            o.push(("sample_space".into(), Json::Arr(axes)))
         }
         if !self.shared.is_empty() {
             o.push(("shared".into(), texts(&self.shared)))
@@ -1992,11 +1992,11 @@ mod tests {
                     winner_of: None,
                     companion_of: None,
                     axes: vec![
-                        LaneAxis {
+                        SampleAxis {
                             label: Some("i".into()),
                             extent: None,
                         },
-                        LaneAxis {
+                        SampleAxis {
                             label: Some("k".into()),
                             extent: Some(3),
                         },
@@ -2012,7 +2012,7 @@ mod tests {
             settings: Settings::read(&Json::Obj(vec![])).unwrap(),
             image_format: None,
             steps: None,
-            lane_space: vec![],
+            sample_space: vec![],
             shared: vec![],
             broadcast: vec![],
             table_payloads: vec![],
@@ -2126,7 +2126,7 @@ mod tests {
         let mut full = request();
         full.steps = Some(Steps::Auto { max: 64 });
         full.image_format = Some("Blob".into());
-        full.lane_space = vec![LaneAxis {
+        full.sample_space = vec![SampleAxis {
             label: Some("a".into()),
             extent: Some(3),
         }];

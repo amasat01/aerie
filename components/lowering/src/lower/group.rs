@@ -200,7 +200,7 @@ pub(super) fn realisations(parts: &Parts) -> Result<Vec<m::ScratchRealisation>, 
 fn spanned(ctx: &Ctx, group: u32, parts: &Parts) -> Result<(Vec<usize>, Option<i64>), Refusal> {
     let named = labels(&fact(ctx, group, "axes")?, "the axes of a group")?;
     let grid = axis_pairs(&fact(ctx, group, "grid")?, "the grid of a group")?;
-    let launch = &parts.request.lane_space;
+    let launch = &parts.request.sample_space;
     let kernel = &parts.pending.member.name;
     let (mut at, mut lanes) = (vec![], Some(1i64));
     for label in &named {
@@ -513,7 +513,7 @@ mod tests {
     use super::*;
     use crate::facts::CardSet;
     use crate::lower::card::TargetCards;
-    use crate::lower::request::{LaneAxis, Member};
+    use crate::lower::request::{Member, SampleAxis};
     use crate::testing::Kind as Target;
     use crate::testing::{load_cards, TestDevice, TestHost, DOCUMENTS};
     use aether_contract::refuse::RefusalKind;
@@ -590,9 +590,9 @@ mod tests {
             request.image_format = Some("Blob".to_string());
         }
         request.facts = facts_of(target);
-        request.lane_space = lanes
+        request.sample_space = lanes
             .iter()
-            .map(|(label, extent)| LaneAxis {
+            .map(|(label, extent)| SampleAxis {
                 label: Some((*label).into()),
                 extent: *extent,
             })
