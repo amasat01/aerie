@@ -96,6 +96,32 @@ fn the_description_of_every_unit_of_the_fixture_states_its_meta() {
 /// Oracle: the request's `steps`. A unit that finishes samples states a fixed count as that number and no cap, and an auto
 /// count as `"auto"` with the request's cap.
 #[test]
+fn the_launch_of_a_description_states_its_sample_space_and_no_lane_space() {
+    let mut seen = 0;
+    for call in typed::calls() {
+        for unit in &typed::lowered(&call, false).units {
+            let description = description_of(unit);
+            let launch = description.get("launch").expect("a launch");
+            let members = keys(launch);
+            assert!(
+                !members.contains(&"lane_space"),
+                "{}: {members:?}",
+                call.name
+            );
+            let space = launch.get("sample_space").unwrap_or_else(|| {
+                panic!(
+                    "{}: {}: no sample_space in {members:?}",
+                    call.name, unit.meta.name
+                )
+            });
+            assert!(space.get("axes").is_some() && space.get("group").is_some());
+            seen += 1;
+        }
+    }
+    assert!(seen > 25, "{seen} units");
+}
+
+#[test]
 fn the_finish_record_states_the_step_count_the_request_declares() {
     let mut fixed = 0;
     for call in typed::calls() {

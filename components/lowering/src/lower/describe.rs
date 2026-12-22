@@ -1288,7 +1288,7 @@ fn launch(meta: &UnitMeta) -> J {
         })
         .collect();
     let mut members = vec![(
-        "lane_space".into(),
+        "sample_space".into(),
         J::Obj(
             vec![
                 ("axes".into(), J::Arr(axes)),
