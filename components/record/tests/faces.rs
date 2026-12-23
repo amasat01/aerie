@@ -194,16 +194,18 @@ fn a_published_record_cut_at_every_byte_is_refused_by_name_never_a_panic() {
             answer(|r| unsafe { abi::orc_published(path.as_ptr(), any.as_ptr(), r) })
         })
         .collect();
-    let sentence = format!(
-        "{}: published.json is not a build record; build again",
+    let opening = format!(
+        "{}: published.json is not a build record (",
         folder.display()
     );
     for (at, cut) in cuts.iter().enumerate() {
-        assert_eq!(
-            (cut.0, cut.1.as_str(), cut.2.as_str()),
-            (1, "io", sentence.as_str()),
-            "cut at {at}"
-        );
+        assert_eq!((cut.0, cut.1.as_str()), (1, "io"), "cut at {at}");
+        let reason = cut
+            .2
+            .strip_prefix(&opening)
+            .and_then(|rest| rest.strip_suffix("); build again"))
+            .unwrap_or_else(|| panic!("cut at {at}: {}", cut.2));
+        assert!(!reason.is_empty(), "cut at {at}");
     }
     std::fs::write(folder.join("published.json"), &record).unwrap();
     // SAFETY: as above.

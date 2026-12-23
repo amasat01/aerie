@@ -211,6 +211,21 @@ def check_legacy_dlpack(door, done, raises):
     assert stated == [start, start, start, start + 3 * values.itemsize], (stated, start)
     done.append("array_layout: one memory states one address, an offset view data plus offset")
 
+    class Asked(Legacy):
+        """A producer that records the stream each export was asked with."""
+
+        streams = []
+
+        def __dlpack__(self, stream=None):
+            """Record `stream`, then export as the legacy producer does."""
+            self.streams.append(stream)
+            return super().__dlpack__()
+
+    door.array_layout(Asked(values))
+    door.array_layout(Asked(values), -1)
+    assert Asked.streams == [None, -1], Asked.streams
+    done.append("array_layout: the producer is asked with the stream the caller states, else none")
+
     held = np.zeros(8)
     alive = weakref.ref(held)
     plane = door.plane_wrap(Legacy(held))
@@ -2457,8 +2472,9 @@ def check_device_streams(door, done, raises):
     door.stream_use(stream)
     door.stream_sync(stream)
     door.stream_use(0)  # the context's own stream again
-    # no capture can hold a host context's work back
-    assert door.stream_blocked() is False
+    # no capture is in the way of this stream: the answer is the door's constant, an int
+    assert door.stream_blocked() == o.EG_STREAM_FREE == 0
+    assert (o.EG_STREAM_BLOCKED, o.EG_STREAM_CAPTURED, o.EG_STREAM_BESIDE_CAPTURE) == (1, 2, 3)
     # a device context's stream is a word of its driver, never the host's -1
     assert door.stream == door.ctx_info()["stream"] != -1, door.stream
     door.stream_free(stream)

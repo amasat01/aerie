@@ -1,6 +1,6 @@
 #!/bin/sh
 # The gate of the AERIE libraries (components/lowering and every folder of backends/) and the tools that prove them. Usage: sh ci/gate.sh [leg ...]   (no argument: every leg, in this order)
-#   fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders isolation
+#   fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders docs isolation
 # Environment: PYTHON (the interpreter the binding is built for; the binding leg is red without it), AERIE_EAGLE_SRC (the eagle source root; every leg that builds is red without it), CXX (the C++ compiler of the cpu library's runtime), CLANG_TIDY (the clang-tidy
 # program; the tidy leg is RED without it), the cformat leg skips, saying so, unless clang-format is major version 23, PYTHON_FLOOR and FLOOR_INCLUDE (a Python 3.12 interpreter with NumPy and its headers; the floor leg
 # skips, saying so, when the interpreter is absent; the default is the macOS command line tools' one). The siblings ../raptor and ../aether are inputs (RAPTOR names the first);
@@ -341,7 +341,20 @@ leg_isolation() {
   return $status
 }
 
-legs=${*:-fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders isolation}
+# The documentation builds from nothing with every warning an error: DOCS_PYTHON is an interpreter that has the packages of
+# docs/requirements.txt, and SITE_SRC is a checkout of the landing site, which holds the shared docs skin (module raptor_docs).
+# The leg is RED when either is unset. Pages are prose only: no sibling repository and no compiler is needed.
+leg_docs() {
+  [ -n "$DOCS_PYTHON" ] && [ -n "$SITE_SRC" ] || { echo "RED: set DOCS_PYTHON (an interpreter with docs/requirements.txt installed) and SITE_SRC (a checkout of the landing site); examined: 0 pages"; return 1; }
+  built=$(mktemp -d "${TMPDIR:-/tmp}/aerie_docs.XXXXXX")
+  (cd docs && PYTHONPATH="$SITE_SRC" "$DOCS_PYTHON" -m sphinx -q -W --keep-going -E -b html -j 1 . "$built") >"$out" 2>&1 \
+    || { tail -8 "$out"; rm -rf "$built"; echo "RED: the strict documentation build"; return 1; }
+  n=$(find "$built" -name '*.html' | wc -l | tr -d ' ')
+  rm -rf "$built"
+  echo "examined: $n html pages built with warnings as errors"; need docs "$n"
+}
+
+legs=${*:-fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders docs isolation}
 # a leg that skipped has proven nothing: it is listed as SKIPPED, never as green
 green=; red=; skipped=
 for l in $legs; do

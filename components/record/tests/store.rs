@@ -349,13 +349,32 @@ fn a_file_cut_short_is_refused_by_name() {
 }
 
 #[test]
+fn a_build_record_whose_description_is_refused_gives_the_reason() {
+    let (_root, folder, answer) = one_build("reason");
+    let planted = answer.replacen(
+        "\"description\":{",
+        "\"description\":{\"schema_version\":3,",
+        1,
+    );
+    assert_ne!(planted, answer);
+    std::fs::write(folder.join("published.json"), planted).unwrap();
+    assert_eq!(
+        refusal(&folder),
+        format!(
+            "{}: published.json is not a build record (unit 'k' states schema_version 3: a 0.7 sidecar; this release reads unit descriptions of schema v2; build again); build again",
+            folder.display()
+        )
+    );
+}
+
+#[test]
 fn a_build_record_cut_short_or_absent_is_refused_by_name() {
     let (_root, folder, answer) = one_build("record");
     std::fs::write(folder.join("published.json"), &answer[..answer.len() / 2]).unwrap();
     assert_eq!(
         refusal(&folder),
         format!(
-            "{}: published.json is not a build record; build again",
+            "{}: published.json is not a build record (the build record cannot be read as JSON: json: the text ends early); build again",
             folder.display()
         )
     );

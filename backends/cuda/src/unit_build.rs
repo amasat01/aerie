@@ -175,8 +175,9 @@ fn device_unit(
     ))
 }
 /// The unit's `launch` record of a device build: the local memory one thread holds (`local_bytes`), how that was measured
-/// (`local_source`) and the device's per-thread limit (`local_limit`, a fact of the card). A unit that holds more than the limit is
-/// refused by name. An image that states no frame and has no text to read states no `launch` (`None`). The record is a member of the
+/// (`local_source`: `ptxas` is the assembler's final figure, `ptx` was read from the text and is not final) and the device's
+/// per-thread limit (`local_limit`, a fact of the card). A unit that holds more than the limit is refused by name, also on a `ptx`
+/// figure, which can only grow; a `ptx` figure under the limit is not a check (see [`report_with_limit_check`]). An image that states no frame and has no text to read states no `launch` (`None`). The record is a member of the
 /// build answer of its own: `figures` keeps only the entries of the unit.
 fn launch_record(facts: &Json, name: &str, answer: &J) -> Result<Option<J>, toolkit::Refusal> {
     use J;
@@ -204,6 +205,29 @@ fn launch_record(facts: &Json, name: &str, answer: &J) -> Result<Option<J>, tool
         ("local_source", wire::s(held.1)),
         ("local_limit", wire::n(limit)),
     ])))
+}
+/// The toolkit's `report` of the build, with the local memory limit named in its `checks` as not checked unless the `launch` record
+/// holds the assembler's figure: a figure read from the text, or none, cannot show that the limit holds.
+fn report_with_limit_check(report: Option<&J>, launch: Option<&J>) -> J {
+    let final_figure = launch
+        .and_then(|l| l.get("local_source"))
+        .and_then(J::str)
+        .is_some_and(|source| source == "ptxas");
+    if final_figure {
+        return report.cloned().unwrap_or(J::Null);
+    }
+    let skipped = wire::obj(vec![(
+        "local_memory_limit",
+        wire::obj(vec![(
+            "skipped",
+            wire::s("the local memory limit was not checked: no assembler figure exists"),
+        )]),
+    )]);
+    let mut members: Vec<(&str, J)> = report
+        .map(|r| r.obj().iter().map(|(k, v)| (&**k, v.clone())).collect())
+        .unwrap_or_default();
+    members.push(("checks", skipped));
+    wire::obj(members)
 }
 /// The build of a device unit through the toolkit (see [`device_unit`]).
 fn build_device(
@@ -272,8 +296,11 @@ fn build_device(
             "figures",
             answer.get("figures").cloned().unwrap_or_else(null),
         ),
-        ("launch", launch.unwrap_or_else(null)),
-        ("report", answer.get("report").cloned().unwrap_or_else(null)),
+        ("launch", launch.clone().unwrap_or_else(null)),
+        (
+            "report",
+            report_with_limit_check(answer.get("report"), launch.as_ref()),
+        ),
         (
             "link_recipe",
             wire::parse("recipe", &link_recipe.to_text())?,
@@ -433,5 +460,84 @@ mod tests {
             &machine
         )
         .is_err());
+    }
+
+    /// The toolkit's answer of a unit whose image is the PTX `text` (no frame figures), written under a scratch folder `tag`.
+    fn text_answer(tag: &str, text: &str) -> J {
+        let dir = std::env::temp_dir().join(format!("unit-build-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("k.ptx");
+        std::fs::write(&output, text).unwrap();
+        wire::obj(vec![
+            (
+                "files",
+                wire::obj(vec![("output", wire::s(output.to_str().unwrap()))]),
+            ),
+            ("figures", J::Null),
+            ("report", wire::obj(vec![("seconds", wire::n(1))])),
+        ])
+    }
+
+    fn limit_facts(limit: i64) -> Json {
+        Contract::parse(&format!(
+            "{{\"device_build\":{{\"local_limit_B\":{limit}}}}}"
+        ))
+        .unwrap()
+        .0
+    }
+
+    const DEPOT: &str = ".visible .entry k()\n{\n.local .align 8 .b8 __local_depot0[1000];\n}\n";
+
+    #[test]
+    fn a_figure_read_from_the_text_is_not_final_and_the_report_says_the_limit_was_not_checked() {
+        let answer = text_answer("under", DEPOT);
+        let launch = launch_record(&limit_facts(524_288), "k", &answer)
+            .unwrap()
+            .unwrap();
+        assert_eq!(launch.get("local_source").and_then(J::str), Some("ptx"));
+        let report = report_with_limit_check(answer.get("report"), Some(&launch));
+        let skipped = report
+            .get("checks")
+            .and_then(|c| c.get("local_memory_limit"))
+            .and_then(|c| c.get("skipped"))
+            .and_then(J::str);
+        assert_eq!(
+            skipped,
+            Some("the local memory limit was not checked: no assembler figure exists")
+        );
+        assert!(
+            report.get("seconds").is_some(),
+            "the toolkit's members stay"
+        );
+    }
+
+    #[test]
+    fn an_assembler_figure_leaves_the_report_as_the_toolkit_wrote_it() {
+        let launch = wire::obj(vec![("local_source", wire::s("ptxas"))]);
+        let report = wire::obj(vec![("seconds", wire::n(1))]);
+        assert_eq!(
+            wire::render(&report_with_limit_check(Some(&report), Some(&launch))),
+            wire::render(&report)
+        );
+    }
+
+    #[test]
+    fn a_figure_read_from_the_text_past_the_limit_is_still_refused_by_name() {
+        let answer = text_answer("over", DEPOT);
+        let refused = launch_record(&limit_facts(999), "k", &answer).unwrap_err();
+        assert!(refused.message.contains(
+            "1,000 bytes of local memory per thread (ptx), past the device limit of 999"
+        ));
+    }
+
+    /// Needs a device assembler: runs where `ptxas` states frames (the tool-side test of the replay crate builds a cubin).
+    #[test]
+    fn an_assembler_figure_past_the_limit_is_refused_by_name() {
+        let figures = wire::parse("figures", "{\"k\":{\"stack_B\":2000}}").unwrap();
+        let answer = wire::obj(vec![("figures", figures)]);
+        let refused = launch_record(&limit_facts(1_000), "k", &answer).unwrap_err();
+        assert!(refused.message.contains(
+            "2,000 bytes of local memory per thread (ptxas), past the device limit of 1,000"
+        ));
     }
 }

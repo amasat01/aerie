@@ -214,6 +214,7 @@ impl Description {
                     check_kept(kept_name, member)?;
                     kept.push((name.clone(), member.clone()));
                 }
+                "schema_version" => return Err(zero_seven_sidecar(value, member)),
                 other => {
                     return Err(Refusal::bad_request(format!(
                         "{} is not a member of a unit description",
@@ -379,6 +380,49 @@ fn sorted_names(name: &str, value: &J) -> Result<Vec<String>, Refusal> {
     Ok(names.into_iter().map(str::to_string).collect())
 }
 
+/// The refusal of a document that states `schema_version`, which only a sidecar of the 0.7 line does: the unit is named by
+/// its `kernel` where the document states one.
+fn zero_seven_sidecar(document: &J, version: &J) -> Refusal {
+    let whose = document.get("kernel").and_then(J::str).map_or_else(
+        || "a unit description".to_string(),
+        |name| format!("unit {}", quote(name)),
+    );
+    Refusal::bad_request(format!(
+        "{whose} states schema_version {}: a 0.7 sidecar; this release reads unit descriptions of schema v2; build again",
+        emit(version)
+    ))
+}
+
+/// The members a team plane states: its element type and size, and as the plane needs them its layout, keys, target slot,
+/// once mark and fill.
+const TEAM_PLANE_MEMBERS: [&str; 7] = [
+    "dtype",
+    "size",
+    "layout",
+    "keys",
+    "per_target",
+    "once",
+    "fill",
+];
+
+/// A team plane states only [`TEAM_PLANE_MEMBERS`]; any other member is refused by name with the members it may state.
+fn check_team_plane(plane: &J) -> Result<(), Refusal> {
+    let J::Obj(members) = plane else {
+        return Ok(());
+    };
+    match members
+        .iter()
+        .find(|(m, _)| !TEAM_PLANE_MEMBERS.contains(&&**m))
+    {
+        None => Ok(()),
+        Some((m, _)) => Err(Refusal::bad_request(format!(
+            "{} is not a member of a team plane (a team plane states {})",
+            quote(m),
+            TEAM_PLANE_MEMBERS.join(", ")
+        ))),
+    }
+}
+
 /// The target records the member `targets` states, sorted by id.
 fn target_entries(value: &J) -> Result<Vec<(String, TargetEntry)>, Refusal> {
     let J::Obj(entries) = value else {
@@ -406,6 +450,14 @@ fn check_kept(name: &str, value: &J) -> Result<(), Refusal> {
         "launch" if value.get("box").is_some() => Err(Refusal::bad_request(
             "a unit description's launch states no box: a target's box is targets.<id>.box",
         )),
+        "team_planes" => {
+            if let J::Obj(planes) = value {
+                planes
+                    .iter()
+                    .try_for_each(|(_, plane)| check_team_plane(plane))?;
+            }
+            Ok(())
+        }
         "stages" => {
             for stage in value.arr() {
                 let own = stage.get("description").ok_or_else(|| {

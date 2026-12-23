@@ -7,3 +7,4 @@ ci/VERSION
 /target
 /binding/build
 /dist
+/docs/_build

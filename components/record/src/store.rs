@@ -517,7 +517,7 @@ fn clear_left(folder: &Path, store: Option<&Layout>) {
 /// The record of the whole build the place `folder` holds, after checking every file against its digest.
 ///
 /// # Errors
-/// An `io` refusal: `<folder>: holds no published.json`, `<folder>: published.json is not a build record; build again`, `<folder>:
+/// An `io` refusal: `<folder>: holds no published.json`, `<folder>: published.json is not a build record (<reason>); build again`, `<folder>:
 /// <file> does not match its digest; build again`.
 fn read_place(folder: &Path) -> Result<String, Refusal> {
     let at = folder.display();
@@ -528,8 +528,12 @@ fn read_place(folder: &Path) -> Result<String, Refusal> {
         }
         Err(e) => return Err(Refusal::io(&format!("{at}: {RECORD}"), &e)),
     };
-    let record = BuildRecord::from_json(&text)
-        .map_err(|_| io(format!("{at}: {RECORD} is not a build record; build again")))?;
+    let record = BuildRecord::from_json(&text).map_err(|why| {
+        io(format!(
+            "{at}: {RECORD} is not a build record ({}); build again",
+            why.message
+        ))
+    })?;
     for (name, digest) in &record.files {
         let read = std::fs::read(folder.join(name)).map(|bytes| codec::sha256::hex(&bytes));
         if read.ok().as_ref() != Some(digest) {

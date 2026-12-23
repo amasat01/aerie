@@ -1,0 +1,71 @@
+# Copyright 2026 Alessandro Masat
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build the documentation with every warning an error and, on push to main, deploy it to GitHub Pages.
+# The pages are prose only, so the build needs no compiler and none of the sibling repositories.
+# `workflow_dispatch` redeploys the current main tree.
+
+name: Docs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["docs/**", "tools/docs_version.py", ".github/workflows/docs.yml"]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.built.outputs.version }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r docs/requirements.txt
+      - name: Build, every warning an error
+        run: make -C docs strict
+      - id: built
+        run: echo "version=$(sed -n "s/.*VERSION: *'\([^']*\)'.*/\1/p" docs/_build/html/_static/documentation_options.js | head -1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/_build/html
+          retention-days: 7
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
+
+  # After the deploy: the live pages must show the version that was built (never a development string) and serve a
+  # sitemap with lastmod. Pages can take a few minutes to publish, so it retries.
+  current:
+    needs: [build, deploy]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: The live version is the one that was built
+        env:
+          RETRIES: "20"
+        run: bash tools/docs_current_check.sh aerie "${{ needs.build.outputs.version }}"

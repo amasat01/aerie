@@ -48,11 +48,36 @@ fn a_description_states_the_added_members_after_the_kept_ones() {
 }
 
 #[test]
+fn a_zero_seven_sidecar_is_refused_naming_the_unit_and_its_schema_version() {
+    let text = common::description("k", "lib", &["host"], None).to_json();
+    let planted = edited(&text, r#""kernel":"#, r#""schema_version":3,"kernel":"#);
+    assert_eq!(
+        refusal(&planted),
+        "unit 'k' states schema_version 3: a 0.7 sidecar; this release reads unit descriptions of schema v2; build again"
+    );
+}
+
+#[test]
+fn a_team_plane_member_nobody_defined_is_refused_by_name() {
+    let text = common::description("k", "lib", &["host"], None).to_json();
+    for word in ["width", "count"] {
+        let sentence = format!(
+            "'{word}' is not a member of a team plane (a team plane states dtype, size, layout, keys, per_target, once, fill)"
+        );
+        let planted = edited(
+            &text,
+            r#""kernel":"#,
+            &format!(r#""team_planes":{{"p":{{"dtype":"f32","{word}":4}}}},"kernel":"#),
+        );
+        assert_eq!(refusal(&planted), sentence);
+    }
+}
+
+#[test]
 fn a_member_the_description_does_not_state_is_refused_by_name() {
     let text = common::description("k", "lib", &["host"], None).to_json();
     for gone in [
         "format",
-        "schema_version",
         "exec_targets",
         "host_entry",
         "index_bytes",

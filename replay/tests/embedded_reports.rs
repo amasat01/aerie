@@ -14,7 +14,7 @@ mod pins;
 mod typed;
 use aerie_embedded_c_lib::CBackend;
 use aerie_lowering::tool;
-use aether_contract::json::Contract;
+use aether_contract::json::{Contract, Json};
 use codec::json::{self, J};
 
 /// The file of the report pins, in `tests/data`.
@@ -71,6 +71,123 @@ fn found(machine: &str, root: &std::path::Path) -> Vec<(String, String)> {
         }
     }
     found
+}
+
+/// The answer of the build of the unit `name` whose text is `text`, or the reason the library refuses it.
+fn build_of(
+    machine: &str,
+    name: &str,
+    text: &str,
+    root: &std::path::Path,
+) -> Result<String, String> {
+    let request = format!(r#"{{"name": {name:?}, "text": {text:?}, "machine": {machine:?}}}"#);
+    tool::build(&CBackend, &request, root).map_err(|why| why.to_string())
+}
+
+/// The name and the text of the first two units the library writes for the fixture's calls, as the C writer answered them.
+fn written_pair(machine: &str) -> [(String, Json); 2] {
+    let state = Contract::parse(machine).unwrap().0;
+    let mut written = typed::calls()
+        .into_iter()
+        .filter_map(|call| typed::run_embedded(&call, &state).ok())
+        .flat_map(|answer| {
+            answer.units.into_iter().flat_map(|held| {
+                let name = held.meta.name.clone();
+                held.texts
+                    .into_iter()
+                    .map(move |one| (name.clone(), Contract::parse(&one.text).unwrap().0))
+            })
+        });
+    [written.next().unwrap(), written.next().unwrap()]
+}
+
+/// `text` with its member `key` replaced by `value`.
+fn with_member(text: &Json, key: &str, value: &Json) -> Json {
+    let Json::Obj(members) = text else {
+        panic!("a unit text is an object");
+    };
+    Json::Obj(
+        members
+            .iter()
+            .map(|(k, v)| (k.clone(), if k == key { value.clone() } else { v.clone() }))
+            .collect(),
+    )
+}
+
+/// The C source of `text` with `line` added at its end.
+fn source_with(text: &Json, line: &str) -> Json {
+    let source = text.get("c").and_then(Json::str).unwrap().to_string();
+    with_member(text, "c", &Json::Str(source + line))
+}
+
+/// A machine answer of the library and a store folder of the test's own, or none when the machine has no C compiler.
+fn bench(test: &str) -> Option<(String, std::path::PathBuf)> {
+    let root = std::env::temp_dir().join(format!("aerie_embedded_{test}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    machine_of(&root).map(|machine| (machine, root))
+}
+
+#[test]
+fn a_text_with_a_banned_form_and_the_report_of_another_text_is_refused() {
+    let Some((machine, root)) = bench("forged") else {
+        return common::skipped(None, "the machine has no C compiler");
+    };
+    let [(name, text), (_, other)] = written_pair(&machine);
+    let forged = source_with(&text, "extern volatile int forged_flag;\n");
+    for report in [other.get("report").unwrap().clone(), Json::Obj(vec![])] {
+        let built = build_of(
+            &machine,
+            &name,
+            &with_member(&forged, "report", &report).to_text(),
+            &root,
+        );
+        let why = built.expect_err("a text whose report audited another text is built");
+        assert!(
+            why.contains(&format!("{name}: the")) && why.contains("its audit read"),
+            "{why}"
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_text_changed_by_one_byte_after_its_audit_is_refused() {
+    let Some((machine, root)) = bench("stale") else {
+        return common::skipped(None, "the machine has no C compiler");
+    };
+    let [(name, text), _] = written_pair(&machine);
+    let stale = source_with(&text, " ").to_text();
+    let why = build_of(&machine, &name, &stale, &root).expect_err("a changed text is built");
+    assert!(why.contains("the c text its audit read"), "{why}");
+    let header = text.get("h").and_then(Json::str).unwrap().to_string() + " ";
+    let stale = with_member(&text, "h", &Json::Str(header)).to_text();
+    let why = build_of(&machine, &name, &stale, &root).expect_err("a changed header is built");
+    assert!(why.contains("the h text its audit read"), "{why}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_report_whose_audit_states_no_digest_is_refused() {
+    let Some((machine, root)) = bench("undigested") else {
+        return common::skipped(None, "the machine has no C compiler");
+    };
+    let [(name, text), _] = written_pair(&machine);
+    let Some(Json::Obj(report)) = text.get("report") else {
+        panic!("{name}: the writer's report is an object");
+    };
+    let bare = Json::Obj(vec![("hits".into(), Json::Arr(vec![]))]);
+    let report = with_member(&Json::Obj(report.clone()), "audit", &bare);
+    let undigested = with_member(&text, "report", &report).to_text();
+    let why =
+        build_of(&machine, &name, &undigested, &root).expect_err("an undigested report is built");
+    assert!(why.contains("states no digest"), "{why}");
+    let built = build_of(&machine, &name, &text.to_text(), &root);
+    assert!(
+        built.is_ok(),
+        "{name}: the writer's own pair is refused: {built:?}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

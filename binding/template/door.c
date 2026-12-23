@@ -1327,7 +1327,8 @@ static PyObject* tuple_of_int64(const int64_t* values, int32_t count)
     return tuple;
 }
 
-/* array_layout(array): what the array's DLPack tensor states, without taking it: `data` (the
+/* array_layout(array, stream=None): what the array's DLPack tensor states, without taking it,
+ * the array asked to export itself with `stream` when one is given: `data` (the
  * address of the first element: the tensor's pointer plus its byte offset), `shape`,
  * `strides` in elements (None when the array is compact in C order), `dtype` as (code, bits,
  * lanes), `device` as (type, id) and `read_only` (False for a tensor from before DLPack 1.0,
@@ -1336,10 +1337,11 @@ static PyObject* m_array_layout(PyObject* self, PyObject* args)
 {
     (void)self;
     PyObject* array;
-    if (!PyArg_ParseTuple(args, "O", &array))
+    PyObject* stream = Py_None;
+    if (!PyArg_ParseTuple(args, "O|O", &array, &stream))
         return NULL;
     Offer offer;
-    if (offer_open(array, Py_None, &offer) < 0)
+    if (offer_open(array, stream, &offer) < 0)
         return NULL;
     const struct DLManagedTensorVersioned* tensor = offer.tensor;
     const DLTensor* t                             = &tensor->dl_tensor;
@@ -3016,8 +3018,10 @@ static PyObject* m_stream_sync(PyObject* self, PyObject* args)
     Py_RETURN_NONE;
 }
 
-/* stream_blocked(): whether a stream capture on the context's device keeps the calling thread's
- * stream from taking work at this moment. Asking queues nothing; a host context answers False. */
+/* stream_blocked(): what a stream capture on the context's device means for the calling thread's
+ * stream at this moment, as one of the EG_STREAM_FREE, EG_STREAM_BLOCKED, EG_STREAM_CAPTURED and
+ * EG_STREAM_BESIDE_CAPTURE constants. Asking queues nothing; a host context answers
+ * EG_STREAM_FREE. */
 static PyObject* m_stream_blocked(PyObject* self, PyObject* args)
 {
     Door* d         = (Door*)self;
@@ -3026,7 +3030,7 @@ static PyObject* m_stream_blocked(PyObject* self, PyObject* args)
         return NULL;
     if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_blocked(d->ctx, &blocked))) < 0)
         return NULL;
-    return PyBool_FromLong(blocked);
+    return PyLong_FromLong(blocked);
 }
 
 static PyObject* m_sync(PyObject* self, PyObject* args)

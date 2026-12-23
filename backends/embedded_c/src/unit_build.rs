@@ -1,6 +1,6 @@
 //! The build of one C unit: the unit's text is the document the writer made (source, header, report, the report holding the audit the
-//! writer ran on its own text), the machine's C compiler checks the source under strict flags, and the three files are published in
-//! the store.
+//! writer ran on its own text and the digests of the text it read), a text its report did not audit is refused, the machine's C
+//! compiler checks the source under strict flags, and the three files are published in the store.
 use crate::CBackend;
 use aerie_lowering::backend::Backend;
 use aerie_lowering::facts::Failed;
@@ -44,7 +44,8 @@ pub(crate) fn stated_machine(machine: &Json) -> Result<(String, String), Failed>
 /// store), `artifact` (the source's name), `source` (the header's), `format`, `key`, `hit`, `seconds`, `report` and `figures`.
 ///
 /// # Errors
-/// Refuses a text that is not the writer's document, a source the compiler refuses, and what the tool side refuses.
+/// Refuses a text that is not the writer's document, a text its report's audit did not read, a source the compiler refuses, and
+/// what the tool side refuses.
 pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<String, Refusal> {
     let facts = parse(
         "the facts answer",
@@ -63,6 +64,7 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
         text(&unit, "c").ok_or_else(|| refuse("build: the unit text has no c"))?,
         text(&unit, "h").ok_or_else(|| refuse("build: the unit text has no h"))?,
     );
+    audited(&unit, source, header, name)?;
     let profile = Profile::of(machine)?;
     profile.check(&unit, name)?;
     let key = text(machine, "key").unwrap_or("");
@@ -159,6 +161,25 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
         ("report", checked.get("report").cloned().unwrap_or(J::Null)),
         ("link_recipe", J::Null),
     ])))
+}
+
+/// Refuses a text the report's audit did not read: the writer audits its own source and header and its report states the SHA-256
+/// of each as written (`audit.sha256.c`, `audit.sha256.h`), so a report that states none, or the digest of another text, is not the
+/// audit of this one and cannot stand for it.
+fn audited(unit: &Json, source: &str, header: &str, name: &str) -> Result<(), Refusal> {
+    let stated = unit
+        .get("report")
+        .and_then(|r| r.get("audit"))
+        .and_then(|a| a.get("sha256"));
+    for (file, text) in [("c", source), ("h", header)] {
+        let Some(digest) = stated.and_then(|s| s.get(file)).and_then(Json::str) else {
+            return Err(refuse(format!("{name}: the report states no digest of the {file} text its audit read; build the text the C writer wrote, with the report it wrote for it")));
+        };
+        if digest != sha256::hex(text.as_bytes()) {
+            return Err(refuse(format!("{name}: the {file} text is not the {file} text its audit read (the report states another digest); build the text the C writer wrote, unchanged, with the report it wrote for it")));
+        }
+    }
+    Ok(())
 }
 
 /// The argv of the check compile under each dialect, the card's with its `{std}` place filled: a card that states no such place
@@ -510,6 +531,44 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "int a;");
         assert_ne!(header_dir(&root, "u", "int b;").unwrap(), first);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_text_stands_only_with_the_report_that_states_the_digests_of_its_two_files() {
+        let unit = |audit: &str| {
+            parse(
+                "a unit",
+                &format!(r#"{{"c": "int a;", "h": "int b;", "report": {{"audit": {audit}}}}}"#),
+            )
+            .unwrap()
+        };
+        let (c, h) = (sha256::hex(b"int a;"), sha256::hex(b"int b;"));
+        let honest = unit(&format!(
+            r#"{{"hits": [], "sha256": {{"c": "{c}", "h": "{h}"}}}}"#
+        ));
+        assert!(audited(&honest, "int a;", "int b;", "u").is_ok());
+        let refused = |unit: &Json, source: &str| {
+            audited(unit, source, "int b;", "u")
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused(&honest, "int a; ").contains("u: the c text is not the c text"));
+        let swapped = unit(&format!(r#"{{"sha256": {{"c": "{h}", "h": "{c}"}}}}"#));
+        assert!(refused(&swapped, "int a;").contains("u: the c text is not"));
+        for bare in [
+            r#"{"hits": []}"#,
+            "null",
+            r#"{"sha256": {}}"#,
+            &format!(r#"{{"sha256": {{"c": "{c}"}}}}"#),
+            r#"{"sha256": {"c": 1, "h": 2}}"#,
+        ] {
+            assert!(
+                refused(&unit(bare), "int a;").contains("states no digest"),
+                "{bare}"
+            );
+        }
+        let none = parse("a unit", r#"{"c": "int a;", "h": "int b;"}"#).unwrap();
+        assert!(refused(&none, "int a;").contains("u: the report states no digest of the c text"));
     }
 
     #[test]
