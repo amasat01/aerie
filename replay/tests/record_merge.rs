@@ -5,6 +5,7 @@
 //! the order the answers are handed over in.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod merge_input;
+mod pins;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
 use aerie_lowering::lower::unit_meta::TargetRecord;
@@ -180,7 +181,7 @@ fn a_merge_of_answers_that_cannot_be_one_is_refused_by_name() {
 
 /// The digests of the unit texts the fixture's calls lowered to before the records were keyed by target id, one line per text:
 /// the call, the unit's place in the answer, the text's place in the unit, and the SHA-256 of the text.
-const TEXT_DIGESTS: &str = include_str!("data/unit_text_digests.txt");
+const TEXT_DIGESTS: &str = "unit_text_digests.txt";
 
 #[test]
 fn the_texts_of_every_call_of_the_fixture_are_the_ones_the_earlier_records_wrote() {
@@ -189,13 +190,9 @@ fn the_texts_of_every_call_of_the_fixture_are_the_ones_the_earlier_records_wrote
         let answer = typed::lowered(&call, false);
         for (unit, held) in answer.units.iter().enumerate() {
             for (text, one) in held.texts.iter().enumerate() {
-                let digest = codec::sha256::hex(one.text.as_bytes());
-                found.push(format!("{}.{unit}.{text} {digest}", call.name));
+                found.push((format!("{}.{unit}.{text}", call.name), one.text.clone()));
             }
         }
     }
-    let mut wanted: Vec<&str> = TEXT_DIGESTS.lines().collect();
-    wanted.sort_unstable();
-    found.sort_unstable();
-    assert_eq!(found, wanted);
+    pins::pinned(TEXT_DIGESTS, &pins::lines(found));
 }

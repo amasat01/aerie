@@ -878,7 +878,7 @@ fn a_derived_entry_names_the_entry_of_its_primal_for_the_same_targets() {
     // the primal has an entry per target and the derivative states one digest for both: no entry can name both primals
     let refusal = set_text(&input(&[&pair(true, false)])).expect_err("one digest, two primals");
     for word in [
-        "square_lanes_derived",
+        "square_samples_derived",
         "cuda",
         "host",
         "its primal has an entry for each",

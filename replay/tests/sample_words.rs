@@ -57,10 +57,6 @@ const QUOTED: [&str; 5] = [
     "order::Lane",
 ];
 
-/// The one file that names a plane and a kernel `lane` while they hold samples: the recorded calls, whose pinned unit texts spell
-/// those names, so that renaming them moves the pins.
-const NAMING_SAMPLES_LANE: [&str; 1] = ["replay/tests/data/typed_calls.jsonl"];
-
 /// The names the sample words replaced, as the source states them.
 const OLD_NAMES: [&str; 8] = [
     "GEMM_PER_LANE",
@@ -382,9 +378,6 @@ fn a_bare_lane_in_code_stands_only_in_a_file_of_the_list_of_slot_files() {
 fn no_quoted_lane_or_order_tag_lane_is_left() {
     let mut found = vec![];
     for (path, text) in tree() {
-        if NAMING_SAMPLES_LANE.contains(&path.as_str()) {
-            continue;
-        }
         for (n, line) in text.lines().enumerate() {
             for word in QUOTED {
                 if line.contains(word) {

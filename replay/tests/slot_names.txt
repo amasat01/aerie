@@ -18,8 +18,4 @@ own_box_lanes_max	slot	the most thread box lanes this library's writer holds
 rows_spans_the_axis_col_of_4_lanes_with_the_work_arrays_of_its_two_reduces_and_two_phases	group	the test of an axes group of four lanes
 team_lanes	slot	the lanes of a team stage's block
 the_launch_of_a_description_states_its_sample_space_and_no_lane_space	third	the test that the retired request member is no part of a description
-square_lanes	third	a recorded kernel whose name the pinned unit texts spell (typed_calls.jsonl)
-square_lanes_derived	third	the test name of the recorded kernel square_lanes' derived unit
-lane_key_stride	third	a recorded stride label the pinned unit texts spell (typed_calls.jsonl)
-lane_b_stride	third	a recorded stride label the pinned unit texts spell (typed_calls.jsonl)
 the_text_of_every_unit_the_device_writes_as_a_warp_per_lane_is_the_pinned_text	third	the pinned-text test of the warp form, its name kept so that the pin file stays byte-equal

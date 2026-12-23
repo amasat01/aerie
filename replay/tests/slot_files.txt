@@ -24,4 +24,3 @@ replay/tests/build_asks.rs	the lanes of a fused entry
 replay/tests/device_form.rs	the lanes of a team stage's block
 replay/tests/facts.rs	the lanes one thread serves in a thread box row of a device card
 replay/tests/meta_c.rs	the lanes of a team stage's block
-replay/tests/data/regen_typed_calls.py	the recorded kernels' plane and kernel names, spelled by the pinned unit texts of typed_calls.jsonl

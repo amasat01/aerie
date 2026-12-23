@@ -98,22 +98,22 @@ BATCH, N_IN, SLOT_ROW, G, K = 256, 8, 9, 5, 2
 FEAT_ROW = N_IN * BATCH
 
 
-def _feat(feat, slot, lane):
-    return feat.at(slot * FEAT_ROW + lane)
+def _feat(feat, slot, sample):
+    return feat.at(slot * FEAT_ROW + sample)
 
 
-def _edge(feat, th, lane, b):
-    i = m.index(_feat(feat, 0, lane), G)
+def _edge(feat, th, sample, b):
+    i = m.index(_feat(feat, 0, sample), G)
     acc = 0.0
     for r in range(K + 1):
-        acc = acc + _feat(feat, 1 + r, lane) * th.at(b + 2 + i + r)
+        acc = acc + _feat(feat, 1 + r, sample) * th.at(b + 2 + i + r)
     return acc
 
 
 @kernel
-def forward_edges(lane: Index, feat: Table[Scalar], th: Table[Scalar], y: Mutable[Scalar]):
+def forward_edges(sample: Index, feat: Table[Scalar], th: Table[Scalar], y: Mutable[Scalar]):
     j, s = m.split_index(BATCH)
-    acc = 0.0 * m.real(lane)
+    acc = 0.0 * m.real(sample)
     for e in range(N_IN):
         at = e * BATCH + s
         b = (j * N_IN + e) * SLOT_ROW
@@ -146,7 +146,7 @@ LONG = 4100
 
 
 @kernel
-def ordered_sum(lane: Grid["key", "row":ROWS], j: Vector[LONG], r: Scalar) -> Vector[LONG]:
+def ordered_sum(sample: Grid["key", "row":ROWS], j: Vector[LONG], r: Scalar) -> Vector[LONG]:
     return hawk.sum(j * r, over="row", contract="ordered")
 
 
@@ -171,14 +171,14 @@ def scaled_vector(a: Vector[3], b: Scalar, y: Mutable[Vector[3]]):
 
 
 @kernel
-def square_lanes(lane: Grid["a", "b":4, "c":6], x: Scalar) -> Scalar:
+def square_samples(sample: Grid["a", "b":4, "c":6], x: Scalar) -> Scalar:
     return x * x
 
 
 def square_over_c() -> Kernel:
-    """`square_lanes` with `x` given along `c` only, as the twin that reads its compact plane."""
-    kept = _broadcast.kept_axes((6,), (), square_lanes.sample_space, 3)
-    return _broadcast.twin(square_lanes, {"x": kept})
+    """`square_samples` with `x` given along `c` only, as the twin that reads its compact plane."""
+    kept = _broadcast.kept_axes((6,), (), square_samples.sample_space, 3)
+    return _broadcast.twin(square_samples, {"x": kept})
 
 
 @kernel
@@ -199,12 +199,12 @@ BLOCK = 8
 
 
 @kernel
-def gram(lane: Grid["key", "row":BLOCK], j: Vector[BLOCK]) -> Matrix[BLOCK, BLOCK]:
+def gram(sample: Grid["key", "row":BLOCK], j: Vector[BLOCK]) -> Matrix[BLOCK, BLOCK]:
     return hawk.sum(m.outer(j, j), over="row")
 
 
 @kernel
-def grad(lane: Grid["key", "row":BLOCK], j: Vector[BLOCK], r: Scalar) -> Vector[BLOCK]:
+def grad(sample: Grid["key", "row":BLOCK], j: Vector[BLOCK], r: Scalar) -> Vector[BLOCK]:
     return hawk.sum(j * r, over="row")
 
 
