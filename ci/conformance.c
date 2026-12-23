@@ -794,7 +794,7 @@ static void check_concurrent_refusals(ob_backend* lib, const char* own)
    serves a device-free target (host, embedded C) runs it. A thread reads the four parts of its own
    answer: the entry part must be its own unit name and the text must name it. */
 static const char RENDER_DUMP[]
-    = "raptor.ir.dump/2\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), "
+    = "raptor.ir.dump/3\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), "
       "('name', 'a'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', "
       "()))\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'b'), "
       "('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', "
@@ -802,8 +802,8 @@ static const char RENDER_DUMP[]
       "None))\nn|Assign|f64|()|None|(#2,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'), "
       "('axes', ()))\nroot|#0\nroot|#1\nroot|#2\nroot|#3\n";
 static const char RENDER_CONTRACT[]
-    = "{\"v\":2,\"name\":\"%s\",\"scalar\":\"Float64\",\"kind\":{\"guard\":"
-      "\"Default\",\"lanes\":false,\"sink\":\"Plain\"},\"form\":\"Plain\",\"sinks\":[3],\"walk\":{"
+    = "{\"v\":3,\"name\":\"%s\",\"scalar\":\"Float64\",\"kind\":{\"guard\":"
+      "\"Default\",\"samples\":false,\"sink\":\"Plain\"},\"form\":\"Plain\",\"sinks\":[3],\"walk\":{"
       "\"access\":\"SampleLocal\",\"slots\":[{\"role\":\"PlaneIn\",\"name\":\"a\",\"dtype\":"
       "\"F64\",\"shape\":[],\"index\":0,\"zeroed\":false},{\"role\":\"PlaneIn\",\"name\":\"b\","
       "\"dtype\":\"F64\",\"shape\":[],\"index\":1,\"zeroed\":false},{\"role\":\"Mutable\",\"name\":"

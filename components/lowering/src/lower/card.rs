@@ -11,19 +11,15 @@ use aether_contract::refuse::{fault, Refusal};
 use aether_contract::types::{Build, Scalar};
 use raptor_wings::team::WarpEntry;
 
-/// The rows and lanes of the warp form a card states for a scalar type.
+/// The lanes the warp form slices a vector across, and the least widths it serves, as a card states them for a scalar type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarpForm {
-    /// Whether the card has a row of its own for the type, which the warp form does not serve.
-    pub card_row: bool,
     /// The lanes of a warp.
     pub warp_size: i64,
     /// The narrowest vector the form slices.
     pub slice_min: i64,
     /// The narrowest vector a team serves.
     pub team_min: i64,
-    /// The bytes of the tile a block stages its vector outputs through.
-    pub tile_bytes: i64,
 }
 
 /// What a backend answers about the cards of the target it serves, for one request: the numbers the plan asks. A question a kind
@@ -85,7 +81,7 @@ pub struct BuildNumbers {
     /// Whether the target runs the loops of a kernel interchanged across lanes (the lane loop inside each trip); a target that
     /// runs one sample at a time states false, and its wide values are never placed in scratch planes for the sake of the lanes.
     pub interchanges_loops: bool,
-    /// Whether the target runs the lanes of a launch one after another in lane order: an accumulate of the ordered contract is
+    /// Whether the target runs the lanes of a launch one after another in sample order: an accumulate of the ordered contract is
     /// then its plain accumulate and is not cut into the stages of the ordered scatter.
     pub serial_lanes: bool,
     /// The widest matrix one thread holds.
@@ -142,10 +138,6 @@ const WIDE_PATTERNS: [&str; 5] = ["read", "slot_read", "rotate", "write", "accum
 /// The scalar widths a wide table has an entry for.
 const WIDE_WIDTHS: [i64; 2] = [4, 8];
 
-/// The most lanes a card may state for a thread box: a number of the text writer, which unrolls a box's lanes one by one, and of the
-/// card's schema, not a property of any device. Not a machine number: the card states the lanes a device's box takes, below it.
-pub const BOX_LANES_MAX: i64 = 16;
-
 impl BuildNumbers {
     /// The wide-value thresholds for a scalar of `real_bytes` bytes.
     pub fn wide_limits(&self, real_bytes: i64) -> Option<&WideLimits> {
@@ -191,18 +183,36 @@ pub fn number(keys: &mut Keys, key: &'static str) -> Result<i64, Refusal> {
         .ok_or_else(|| fault(format!("facts: {key} is not an integer")))
 }
 
-/// The thread box entries of the card: each a whole number of lanes from 2 up to the most a box holds.
-pub fn box_lanes(json: &Json, file: &str) -> Result<Vec<(String, i64)>, Refusal> {
+/// The lanes `value` states for a thread box, a whole number from 2 up to `box_lanes_max`, the most the card's writer holds in one
+/// box (a writer that holds none states 0, and every entry is refused). `what` names the entry in the refusal.
+///
+/// # Errors
+/// A sentence naming the entry and both numbers when the value is a whole number outside the range, and one naming the entry
+/// when it is no whole number.
+pub fn box_lane_count(value: &Json, box_lanes_max: i64, what: &str) -> Result<i64, Refusal> {
+    match value.int() {
+        Some(n) if (2..=box_lanes_max).contains(&n) => Ok(n),
+        Some(n) => Err(fault(format!(
+            "{what} states {n} lanes, but its writer holds a box of at most {box_lanes_max} (and at least 2)"
+        ))),
+        None => Err(fault(format!("{what} is not a whole number of lanes"))),
+    }
+}
+
+/// The thread box entries of the card: each a whole number of lanes from 2 up to `box_lanes_max`, the most the card's writer holds.
+pub fn box_lanes(
+    json: &Json,
+    file: &str,
+    box_lanes_max: i64,
+) -> Result<Vec<(String, i64)>, Refusal> {
     let Json::Obj(entries) = json else {
         return Err(fault(format!("facts: {file}: thread_box is not an object")));
     };
     entries
         .iter()
-        .map(|(name, lanes)| match lanes.int() {
-            Some(n) if (2..=BOX_LANES_MAX).contains(&n) => Ok((name.clone(), n)),
-            _ => Err(fault(format!(
-                "facts: {file}: thread_box {name} is not a lane count from 2 to {BOX_LANES_MAX}"
-            ))),
+        .map(|(name, lanes)| {
+            let what = format!("facts: {file}: thread_box {name}");
+            Ok((name.clone(), box_lane_count(lanes, box_lanes_max, &what)?))
         })
         .collect()
 }
@@ -292,16 +302,16 @@ impl ContractionRoute {
     }
 }
 
-/// The `steps_reverse` table of a card: the regime (`lanes` or `per_resident`) and the rows, each a state `width`, a step count `k`
+/// The `steps_reverse` table of a card: the regime (`samples` or `per_resident`) and the rows, each a state `width`, a step count `k`
 /// and the narrowest and widest regime `lo` and `hi` the row serves (`lo` at most `hi`, both positive).
 pub fn steps_reverse(json: &Json, file: &str) -> Result<StepsTable, Refusal> {
     let mut keys = Keys::of(json, "steps_reverse")?;
     let regime = match text(&mut keys, "regime")?.as_str() {
-        "lanes" => StepsRegime::Lanes,
+        "samples" => StepsRegime::Samples,
         "per_resident" => StepsRegime::PerResident,
         other => {
             return Err(fault(format!(
-                "facts: {file}: steps_reverse regime {other} is not lanes or per_resident"
+                "facts: {file}: steps_reverse regime {other} is not samples or per_resident"
             )))
         }
     };

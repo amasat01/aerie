@@ -446,7 +446,7 @@ def check_gemm(door, done, raises):
         "tb": (o.EG_GEMM_TRANS_B, (3, 5), (4, 5), (3, 4)),
         "tc": (o.EG_GEMM_TRANS_C, (3, 5), (5, 4), (4, 3)),
         "all": (7, (5, 3), (4, 5), (4, 3)),
-        "lane": (0, (3, 5), (5, 4), (3, 4)),  # columns are n_samples / lane_fanin: 12 / 3
+        "lane": (0, (3, 5), (5, 4), (3, 4)),  # columns are n_samples / sample_fanin: 12 / 3
         "wide": (0, (3, 5), (5, 4), (3, 4)),
     }
     for bits, base, dtype in ((64, 0x30, np.float64), (32, 0x40, np.float32)):
@@ -1295,7 +1295,7 @@ def check_graph_members_and_plan_reads(door, done, raises):
     assert node["plane_names"] == ("cell",) and node["plane_ndim"] == (1,)
     assert node["plane_dtype"] == (0 | 64 << 8 | 1 << 16,)  # DLPack: kDLInt, 64 bits, 1 lane
     assert node["plane_shape"] == ((1,),)
-    assert node["side"] == o.EG_GSIDE_HOST and node["lanes"] == 1, node
+    assert node["side"] == o.EG_GSIDE_HOST and node["n_samples"] == 1, node
     done.append(
         "graph_describe: a launch node names its planes, their dtype and shape, its side and lanes"
     )

@@ -1,58 +1,35 @@
 //! The warp form of a kernel built for the device: one warp serves a lane, and every wide value is held sliced across the warp's
-//! lanes. The slicing is the wing's; this step decides whether a kernel takes the form, how many lanes one block serves (the
-//! rows of the tile its vector outputs go through) and what the answer's stage block says of the launch. The numbers come from
-//! the device card.
+//! lanes. The slicing is the wing's; this step decides whether a kernel takes the form. How many lanes one block serves, and so
+//! the launch, is the library's writer's to decide and answer with the text, and the stage block of the unit states what it
+//! answered. The numbers this step reads come from the device card.
 use super::card::WarpForm;
-use super::request::{Body, KernelRequest, Member, OwnForm, WideForm};
+use super::request::{Body, KernelRequest, Member, WideForm};
 use super::stage_block::{StageSpace, TeamRecord};
 use super::stages::{stage_facts_of, Note};
-use super::{canonical, leaf_slots, real_bytes, wing, Cards, Pending};
+use super::{canonical, leaf_slots, wing, Cards, Pending};
+use aether_contract::answer::TeamAnswer;
 use aether_contract::refuse::{bad, nib, Refusal};
-use aether_contract::types::{Form, Scalar, TeamShape, Unit};
+use aether_contract::types::{Form, Unit};
 use raptor_ir::record::Ctx;
 use raptor_wings::lanes::slice::{slice_sinks, SliceSpec};
 use raptor_wings::stages::{stages, Stages};
 use rcore::integers::IndexWidth;
 
-/// The rows a block of the warp form serves, from the largest the tile allows; the device enters through its tile bytes.
-/// Not a machine number: the ladder the form's text is written for, halving from eight lanes a block.
-const TILE_ROWS: [i64; 3] = [8, 4, 2];
-
-/// A unit written as a warp per lane.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Warp {
-    /// The lanes one block serves, one warp each.
-    pub rows: i64,
-    /// The warps of one block when it serves a single lane.
-    pub warps: i64,
-    /// The lanes of a warp.
-    pub size: i64,
+/// The writers' unit as a warp per lane: the form alone. The lanes a block serves and the team of its block are the writer's to
+/// decide, and it answers them with the text.
+pub(super) fn shape(unit: &mut Unit) {
+    unit.form = Form::WarpStage;
 }
 
-impl Warp {
-    /// The threads of one block.
-    pub fn threads(&self) -> i64 {
-        self.size * self.rows
-    }
-
-    /// The launch this form fixes, as the record of its target states it.
-    pub fn own_form(&self) -> OwnForm {
-        OwnForm {
-            block: self.threads() * self.warps,
-            lanes: self.rows,
-            warps: self.warps,
-        }
-    }
-
-    /// The writers' unit as a warp per lane: its form, the lanes a block serves and the team of its block.
-    pub fn shape(&self, unit: &mut Unit) {
-        unit.form = Form::WarpStage;
-        unit.rows = self.rows;
-        unit.team = Some(TeamShape {
-            threads: self.threads(),
-            warps: self.warps,
-        });
-    }
+/// The team the writer answered for a unit written as a warp per lane, as the stage block of the unit states it.
+pub(super) fn state_team(note: &mut Note, team: TeamAnswer) {
+    note.stage.team = Some(TeamRecord {
+        threads: team.threads,
+        lanes: team.lanes,
+        warps: team.warps,
+        keys: None,
+        scatter: None,
+    });
 }
 
 /// Whether the request asks for the warp form, or leaves it to the automatic choice. Only this library's own writer decides: the form
@@ -105,9 +82,6 @@ fn one_unit(
             return Ok(unit);
         }
     }
-    if form.card_row {
-        return Err(nib("staged rows over a card row or a forced wide setting"));
-    }
     let spec = SliceSpec {
         warp: form.warp_size,
         slice_min: form.slice_min,
@@ -127,32 +101,20 @@ fn one_unit(
     // the warp form fixes the block, so a bound the request states could not hold: refused here, where the form is decided
     if let Some((threads, blocks)) = request.settings.launch_bounds {
         return Err(bad(format!(
-            "launch_bounds ({threads}, {blocks}): '{}' is written as a warp per lane, whose block the lowering fixes; drop \
+            "launch_bounds ({threads}, {blocks}): '{}' is written as a warp per lane, whose block the warp form fixes; drop \
              launch_bounds or state wide_form='thread'",
             unit.member.name
         )));
     }
     let kept = kept_slots(ctx, &unit, &main, request.kernel_index_width()?)?;
-    let bodies = 1 + i64::from(single.is_some());
-    let plain = !request.kind.active_set && request.kind.lanes.is_none();
-    let rows = if plain {
-        tile_rows(ctx, &main, request.precision, bodies, form)
-    } else {
-        1
-    };
     unit.member.sinks = main;
     unit.member.declared.extend(kept);
     if let (Some(step), Some(sinks)) = (unit.one_step.as_mut(), single) {
         step.sinks = sinks;
     }
-    let warp = Warp {
-        rows,
-        warps: if rows == 1 { request.settings.warps } else { 1 },
-        size: form.warp_size,
-    };
-    unit.note = Some(note(ctx, &unit.member, &warp)?);
+    unit.note = Some(note(ctx, &unit.member)?);
     unit.boxable = false;
-    unit.warp = Some(warp);
+    unit.warp = true;
     Ok(unit)
 }
 
@@ -190,39 +152,14 @@ fn kept_slots(
     Ok(kept)
 }
 
-/// The lanes a block serves: the most of 8, 4 and 2 whose output tiles fit the card's bytes (a kernel with two bodies declares
-/// them twice), else 1 (a warp per block, storing straight to the planes). Only vector outputs are staged.
-fn tile_rows(ctx: *mut Ctx, sinks: &[u32], scalar: Scalar, bodies: i64, card: WarpForm) -> i64 {
-    // SAFETY: `ctx` is the live context the caller holds; it is only read here.
-    let context = unsafe { &*ctx };
-    let widths: Vec<&Vec<i64>> = sinks
-        .iter()
-        .filter(|&&sink| {
-            context
-                .table
-                .is_a(context.nodes[sink as usize].class, "WarpStore")
-        })
-        .map(|&sink| &context.nodes[sink as usize].shape)
-        .filter(|shape| shape.first().is_some_and(|&w| w >= card.slice_min))
-        .collect();
-    if widths.is_empty() || widths.iter().any(|shape| shape.len() != 1) {
-        return 1;
-    }
-    let real = real_bytes(scalar);
-    let total: i64 = widths.iter().map(|shape| shape[0]).sum();
-    TILE_ROWS
-        .into_iter()
-        .find(|rows| bodies * total * (rows + 1) * real <= card.tile_bytes)
-        .unwrap_or(1)
-}
-
 /// The refusal of a warp form over a body that stores a reduction over samples: a construct this build does not write.
 fn stores_cells() -> Refusal {
     nib("a warp form that stores a reduction over samples")
 }
 
-/// What the answer's stage block says of the launch: one stage on a team of the block's threads.
-fn note(ctx: *mut Ctx, member: &Member, warp: &Warp) -> Result<Note, Refusal> {
+/// What the answer's stage block says of the unit: one stage over the samples. The team it runs on is the writer's answer, put in
+/// when the unit is written (`state_team`).
+fn note(ctx: *mut Ctx, member: &Member) -> Result<Note, Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let context = unsafe { &*ctx };
     let cells = raptor_wings::stages::stored_cells(context, &member.sinks).map_err(wing)?;
@@ -234,14 +171,8 @@ fn note(ctx: *mut Ctx, member: &Member, warp: &Warp) -> Result<Note, Refusal> {
             kernel: member.name.clone(),
             cells_in: vec![],
             cells_out: vec![],
-            space: StageSpace::Lanes,
-            team: Some(TeamRecord {
-                threads: warp.threads(),
-                lanes: warp.rows,
-                warps: warp.warps,
-                keys: None,
-                scatter: None,
-            }),
+            space: StageSpace::Samples,
+            team: None,
         },
         cells: vec![],
         planes: vec![],

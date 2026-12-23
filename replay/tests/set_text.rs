@@ -11,10 +11,10 @@
 mod common;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
+use aerie_lowering::lower::set_text;
 use aerie_lowering::lower::unit_meta::{
     Derived, DerivedRole, TargetPlan, TargetRecord, UnitMeta, Wire,
 };
-use aerie_lowering::lower::{set_text, SET_HEADERS};
 use aerie_replay::Target;
 use aether_contract::json::Json;
 use aether_contract::types::Exports;
@@ -60,6 +60,9 @@ fn with_block(answer: &KernelAnswer) -> usize {
     let texts = answer.units.iter().flat_map(|u| &u.texts);
     texts.filter(|t| t.text.contains(LAYOUT_SIZES)).count()
 }
+
+/// The include line the exports block of a set text needs: the library's layout header, spelled as the units' prelude spells it.
+const LAYOUT_HEADER: &str = "#include \"plugin/gref_layout.h\"\n";
 
 #[test]
 fn a_request_without_the_block_has_it_in_no_text_and_by_default_in_every_text_of_its_kernel() {
@@ -113,7 +116,7 @@ fn the_text_of_one_answer_is_its_block_and_its_library_record_after_the_headers(
         let text = set_text(&input(&[&single])).expect("the set text");
         assert_eq!(
             text,
-            format!("{SET_HEADERS}{block}{}", single.meta_source),
+            format!("{LAYOUT_HEADER}{block}{}", single.meta_source),
             "{kernel}"
         );
         // the units of the set-asked answer have the same records, so the same text
@@ -908,7 +911,7 @@ fn the_set_text_of_one_library_alone_ends_with_the_meta_that_library_wrote_for_t
             let request = typed::request_for(&call, target, true);
             let alone = typed::run(&call, &request).unwrap();
             let text = set_text(&input(&[&alone])).unwrap();
-            assert!(text.starts_with(SET_HEADERS), "{}", call.name);
+            assert!(text.starts_with(LAYOUT_HEADER), "{}", call.name);
             assert!(
                 text.ends_with(&alone.meta_source),
                 "{} {target:?}: one library's file registers what that library wrote",

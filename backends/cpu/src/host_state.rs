@@ -22,7 +22,7 @@ pub struct Stated {
     pub isa: Option<String>,
     /// The vector instruction set.
     pub vector_isa: Option<String>,
-    /// The first and second level data cache sizes with where they came from.
+    /// The first and second level data cache sizes.
     pub caches: Option<Caches>,
     /// The host profile asked for, in place of the compiler's default.
     pub host_profile: Option<String>,
@@ -67,10 +67,10 @@ pub fn read_stated(record: &Json) -> Result<Stated, Failed> {
         stated_text(record, "cache_source")?,
     ) {
         (None, None, None) => None,
-        (Some(l1d_bytes), Some(l2_bytes), Some(source)) => Some(Caches {
+        // the source is the stated record's own word: the writers decide from the sizes and are told nothing of where they came from
+        (Some(l1d_bytes), Some(l2_bytes), Some(_)) => Some(Caches {
             l1d_bytes,
             l2_bytes,
-            source,
         }),
         _ => {
             return Err(Failed::Bad(
@@ -136,10 +136,9 @@ fn probe_caches() -> Option<Caches> {
     ["hw.perflevel0.", "hw."].iter().find_map(|prefix| {
         let l1d_bytes = sysctl_number(&format!("{prefix}l1dcachesize"))?;
         let l2_bytes = sysctl_number(&format!("{prefix}l2cachesize"))?;
-        (l1d_bytes > 0 && l2_bytes > 0).then(|| Caches {
+        (l1d_bytes > 0 && l2_bytes > 0).then_some(Caches {
             l1d_bytes,
             l2_bytes,
-            source: format!("sysctl {prefix}l1dcachesize/l2cachesize"),
         })
     })
 }
@@ -193,10 +192,9 @@ fn probe_caches() -> Option<Caches> {
     let [Some(l1d_bytes), Some(l2_bytes)] = sizes else {
         return None;
     };
-    (l1d_bytes > 0 && l2_bytes > 0).then(|| Caches {
+    (l1d_bytes > 0 && l2_bytes > 0).then_some(Caches {
         l1d_bytes,
         l2_bytes,
-        source: root.into(),
     })
 }
 

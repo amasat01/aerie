@@ -1,6 +1,7 @@
-//! The build of one C unit: the unit's text is the document the writer made (source, header, report); the audit reads the source
-//! and the header, the machine's C compiler checks the source under strict flags, and the three files are published in the store.
-use crate::{audit, CBackend};
+//! The build of one C unit: the unit's text is the document the writer made (source, header, report, the report holding the audit the
+//! writer ran on its own text), the machine's C compiler checks the source under strict flags, and the three files are published in
+//! the store.
+use crate::CBackend;
 use aerie_lowering::backend::Backend;
 use aerie_lowering::facts::Failed;
 use aerie_lowering::tool::{facts_for, parse, refuse, text};
@@ -43,8 +44,7 @@ pub(crate) fn stated_machine(machine: &Json) -> Result<(String, String), Failed>
 /// store), `artifact` (the source's name), `source` (the header's), `format`, `key`, `hit`, `seconds`, `report` and `figures`.
 ///
 /// # Errors
-/// Refuses a text that is not the writer's document, a source the audit refuses, a source the compiler refuses, and what the
-/// tool side refuses.
+/// Refuses a text that is not the writer's document, a source the compiler refuses, and what the tool side refuses.
 pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<String, Refusal> {
     let facts = parse(
         "the facts answer",
@@ -65,10 +65,6 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
     );
     let profile = Profile::of(machine)?;
     profile.check(&unit, name)?;
-    let hits = audit::audit(source, header, name);
-    if !hits.is_empty() {
-        return Err(refuse(hits.join("\n")));
-    }
     let key = text(machine, "key").unwrap_or("");
     let headers = header_dir(root, name, header)?;
     let argv: Vec<String> = recipe
@@ -249,15 +245,8 @@ const REPORT_KEYS: [&str; 24] = [
     "checks",
 ];
 
-/// The rule deviations of the audit, as the old report recorded them: `(rule, category, reason)`.
-const DEVIATIONS: [(&str, &str, &str); 3] = [
-    ("misra-c2012-8.7", "advisory", "the entry function and its args struct are the unit's exported API, referenced from the consumer's translation unit, so a single-unit analysis cannot see the reference"),
-    ("misra-c2012-9.3", "required", "the emitted C contains no brace initialiser; the audit's audit.init rule refuses any `= {` in the source, so the checker's partial-initialiser report has nothing to apply to"),
-    ("misra-c2012-2.3", "advisory", "the HAWK_EMBEDDED_TYPES block is the same text in every header of a build, so a unit that reads no integer still declares hawk_int_t for the units beside it"),
-];
-
-/// The report the writer started, finished with the profile, the digest of the source, the deviations, the audit's clean verdict and
-/// the check compiles' rows, in the order of [`REPORT_KEYS`], as the text of the report file.
+/// The report the writer started (it states the deviations and the audit's verdict of its own text), finished with the profile, the
+/// digest of the source and the check compiles' rows, in the order of [`REPORT_KEYS`], as the text of the report file.
 fn finished_report(
     unit: &Json,
     profile: &Profile,
@@ -273,31 +262,6 @@ fn finished_report(
     put("hawk_version", Json::Str(crate::GENERATOR.into()));
     put("source_digest", Json::Str(sha256::hex(source.as_bytes())));
     put("profile", Json::Str(profile.repr()));
-    let mut deviations: Vec<Json> = DEVIATIONS
-        .iter()
-        .map(|(rule, category, reason)| {
-            Json::Obj(vec![
-                ("rule".into(), Json::Str((*rule).into())),
-                ("category".into(), Json::Str((*category).into())),
-                ("reason".into(), Json::Str((*reason).into())),
-            ])
-        })
-        .collect();
-    if let Some(Json::Arr(sites)) = started
-        .iter()
-        .find(|(k, _)| k == "fp_equality_sites")
-        .map(|(_, v)| v)
-        .filter(|v| matches!(v, Json::Arr(a) if !a.is_empty()))
-    {
-        deviations.push(Json::Obj(vec![
-            ("rule".into(), Json::Str("float-equality".into())),
-            ("category".into(), Json::Str("note".into())),
-            ("sites".into(), Json::Arr(sites.clone())),
-            ("reason".into(), Json::Str("the kernel compares reals for exact equality at these walk positions as its author wrote it; the C keeps the comparison and records each site for review".into())),
-        ]));
-    }
-    put("deviations", Json::Arr(deviations));
-    put("audit", Json::Obj(vec![("hits".into(), Json::Arr(vec![]))]));
     put(
         "checks",
         Json::Obj(vec![

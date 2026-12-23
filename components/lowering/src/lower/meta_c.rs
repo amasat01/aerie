@@ -10,7 +10,7 @@ use super::active::FAULT_PLANE;
 use super::unit_meta::{
     BranchCost, Derived, Dispatch, DispatchStrategy, FactValue, Gemm, Group, StepsTable,
     TargetRecord, ThreadBox, UnitMeta, BRANCH_FLAGS, BRANCH_HAS_STORES, BRANCH_UNPRICED,
-    FINISH_FLAGS, GEMM_FLAGS, GEMM_PER_LANE, LIBRARY_META_SYMBOL, SLOT_FLAGS, UNIT_CHECKED,
+    FINISH_FLAGS, GEMM_FLAGS, GEMM_PER_SAMPLE, LIBRARY_META_SYMBOL, SLOT_FLAGS, UNIT_CHECKED,
     UNIT_FLAGS,
 };
 use aether_contract::refuse::{fault, Refusal};
@@ -370,7 +370,7 @@ fn body(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
             ("keyed", index(p.keyed)),
             ("target_slot", index(p.target_slot)),
             ("reserved0", "0".into()),
-            ("per_lane", p.per_lane.to_string()),
+            ("size", p.size.to_string()),
             ("fill", p.fill.to_string()),
             ("name", lit(&p.name)),
             ("target_stage", index(p.target_stage)),
@@ -609,8 +609,8 @@ fn derived(out: &mut Out, derived: Option<&Derived>) -> String {
 
 /// An extent of a stored plane: the header's name for the run's lane count, else the number.
 fn extent(n: i64) -> String {
-    if n == GEMM_PER_LANE {
-        "EG_GEMM_PER_LANE".into()
+    if n == GEMM_PER_SAMPLE {
+        "EG_GEMM_PER_SAMPLE".into()
     } else {
         n.to_string()
     }
@@ -644,7 +644,7 @@ fn gemm(out: &mut Out, gemm: Option<&Gemm>) -> String {
         .collect();
     let members = [
         ("n_calls", calls.len().to_string()),
-        ("lane_fanin", g.lane_fanin.to_string()),
+        ("sample_fanin", g.sample_fanin.to_string()),
         (
             "calls",
             out.pointers("eg_unit_gemm_call", "gemm_calls", &calls),

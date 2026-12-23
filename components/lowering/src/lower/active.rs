@@ -1,4 +1,4 @@
-//! The active set of a kernel: when the kind reads an index map (a thinning guard or a set of lanes) the unit's walk also binds
+//! The active set of a kernel: when the kind reads an index map (a thinning guard or a set of samples) the unit's walk also binds
 //! the map plane and the count plane, and the unit carries the binding of each so the launch runs only the listed samples.
 use super::request::{DeclaredSlot, IndexSet, KernelRequest};
 use super::{canonical, leaf_slots, Cards, Pending};
@@ -25,14 +25,14 @@ const LEAF_ROLES: [Role; 7] = [
     Role::Mutable,
 ];
 
-/// Whether the kernel's kind reads an index map: an active set or a set of lanes.
+/// Whether the kernel's kind reads an index map: an active set or a set of samples.
 pub(super) fn reads_set(request: &KernelRequest) -> bool {
-    request.kind.active_set || request.kind.lanes.is_some()
+    request.kind.active_set || request.kind.samples.is_some()
 }
 
-/// The index set the kernel's kind reads: the caller's set of lanes, else the active set (a map of 32-bit words).
+/// The index set the kernel's kind reads: the caller's set of samples, else the active set (a map of 32-bit words).
 fn index_set(request: &KernelRequest) -> IndexSet {
-    request.kind.lanes.unwrap_or(IndexSet {
+    request.kind.samples.unwrap_or(IndexSet {
         bits: MapBits::B32,
         prefix: false,
     })
@@ -58,7 +58,7 @@ pub(super) fn index_planes(request: &KernelRequest) -> Vec<DeclaredSlot> {
 
 /// Whether the unit reads a map the caller builds (not a prefix, not the set the runtime fills): its map read is range-checked.
 pub(super) fn caller_map(request: &KernelRequest) -> bool {
-    request.kind.lanes.is_some_and(|lanes| !lanes.prefix)
+    request.kind.samples.is_some_and(|set| !set.prefix)
 }
 
 /// Whether the slot `name` of a unit of `request` is the fault cells the door makes: the name is reserved only under a caller's map,
@@ -102,7 +102,7 @@ fn accumulates(name: &str) -> Refusal {
 /// and a unit that already uses a reserved plane name are refused.
 fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result<Pending, Refusal> {
     let name = &request.name;
-    let what = if request.kind.lanes.is_some() {
+    let what = if request.kind.samples.is_some() {
         "an index set"
     } else {
         "an active set"
@@ -118,8 +118,8 @@ fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result
         .retain(|slot| slot.name != MAP_PLANE && slot.name != COUNT_PLANE);
     let (walk, _) = canonical(ctx, &unit.member, request.kernel_index_width()?)?;
     let leaves = leaf_slots(ctx, walk)?;
-    let lane_set = request.kind.lanes;
-    if lane_set.is_none() {
+    let sample_set = request.kind.samples;
+    if sample_set.is_none() {
         let default = ["terminated".to_string()];
         let masks: &[String] = match &request.kind.guard {
             Guard::Masks(masks) => masks,
@@ -196,7 +196,7 @@ fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result
         count_binding: binding_name("lookup", 0, COUNT_PLANE)?,
         group: request.group,
         map_bits: if prefix { MapBits::B32 } else { bits },
-        lane_set: lane_set.is_some() && (prefix || bits == MapBits::B32),
+        samples: sample_set.is_some() && (prefix || bits == MapBits::B32),
         fault,
     });
     Ok(unit)

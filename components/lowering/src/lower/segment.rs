@@ -184,7 +184,7 @@ fn branches(
             boxable: false,
             note: None,
             team: None,
-            warp: None,
+            warp: false,
             group: Some(ours.clone()),
             auto_set: None,
             exports_block: true,
@@ -207,7 +207,7 @@ fn branches(
             boxable: false,
             note: None,
             team: None,
-            warp: None,
+            warp: false,
             group: Some(Group {
                 classify: None,
                 branches: vec![],
@@ -408,7 +408,7 @@ mod tests {
     /// that writes the plane `k`, so that no sink-free selector is left. The sinks are the last roots.
     fn dump(class: &str, moving: bool) -> String {
         let mut lines = vec![
-            "raptor.ir.dump/2".to_string(),
+            "raptor.ir.dump/3".to_string(),
             "n|Leaf|i32|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'k'), ('quantity', None), ('wire_index', 0), ('sorted', False))".into(),
             "n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False))".into(),
             "n|Op|f64|()|None|(#1, #1)|(('kind', 'add'), ('literal', None))".into(),

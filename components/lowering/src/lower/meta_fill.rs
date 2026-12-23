@@ -151,8 +151,8 @@ pub(super) fn slots(
             let shape = s.shape.clone();
             // the door types GATHER on a rank-2 per-sample plane and on a rank-0 LOOKUP
             let compact_matrix = s.role == Role::PlaneIn && s.shape.len() == 2;
-            // a table is a broadcast table when it states axes and every one of them is a lane axis of the request (its label is
-            // one of the lane space's): the caller then sizes it by its payload and it varies along those lane axes only. A table
+            // a table is a broadcast table when it states axes and every one of them is a sample axis of the request (its label is
+            // one of the sample space's): the caller then sizes it by its payload and it varies along those sample axes only. A table
             // with an axis of its own, or with none stated (one run-time axis of its own), is read at computed indices and stays
             // the caller's. The door types a gathered LOOKUP of rank 0 (a table of scalars) only, so a table with components
             // stays the caller's own table; a shared or parameter plane is never gathered.
@@ -218,7 +218,7 @@ fn is_written(role: Role, name: &str, finish_mask: Option<&str>) -> bool {
     }
 }
 
-/// The request's broadcast pattern, checked against the unit: each plane states one flag for each lane axis. A kernel cut into
+/// The request's broadcast pattern, checked against the unit: each plane states one flag for each sample axis. A kernel cut into
 /// stages has units that read only some of its planes, so a plane a unit does not bind (nor the primal of a tangent plane it binds)
 /// is no fault of that unit; the plane must still be one the kernel's request declares as a plane.
 fn patterns<'a>(
@@ -233,7 +233,7 @@ fn patterns<'a>(
         });
         if !(bound || declared) || flags.len() != axes {
             return Err(bad(format!(
-                "request key broadcast: the plane {plane:?} is not a plane of the kernel, or its flags are not one per lane axis ({axes})"
+                "request key broadcast: the plane {plane:?} is not a plane of the kernel, or its flags are not one per sample axis ({axes})"
             )));
         }
     }
@@ -247,7 +247,7 @@ fn primal_of<'a>(request: &'a KernelRequest, name: &'a str) -> &'a str {
         .unwrap_or(name)
 }
 
-/// The lane axes a gathered plane varies along: the pattern of its own name, else of its primal plane (a tangent plane takes its
+/// The sample axes a gathered plane varies along: the pattern of its own name, else of its primal plane (a tangent plane takes its
 /// primal's); none when the request states none.
 fn pattern_of(patterns: &[(String, Vec<bool>)], name: &str, primal: &str) -> Option<Vec<bool>> {
     patterns
@@ -271,7 +271,7 @@ fn payload_of_table(request: &KernelRequest, name: &str) -> Option<Vec<i64>> {
     stated(name).or_else(|| stated(primal))
 }
 
-/// The keep mask of a gathered slot, one flag per lane axis, and none for a slot that is not gathered. A compact matrix (a rank-2
+/// The keep mask of a gathered slot, one flag per sample axis, and none for a slot that is not gathered. A compact matrix (a rank-2
 /// per-sample plane) is gathered when the request states a broadcast pattern for it, and also when the walk reads it only through a gather
 /// with no pattern stated: that is the caller's full per-lane matrix, which varies along every axis. A table (a LOOKUP that is
 /// neither shared nor a parameter plane) of scalars is gathered only by a stated pattern and a stated empty payload: with either
@@ -350,11 +350,11 @@ pub(super) fn plane_axes(typed: &Walk, slots: &[m::Slot]) -> Vec<m::PlaneAxes> {
     found
 }
 
-/// The device threads of one block: the tile the warp step fixed (its lanes, one warp each, or the warps of a single lane), else
-/// the request's launch bounds, else 0 for the runtime's choice. No recording states it: the old build's sidecars hold no block.
+/// The device threads of one block: the block the writer answered for a unit it wrote as a warp per lane, else the request's
+/// launch bounds, else 0 for the runtime's choice. No recording states it: the old build's sidecars hold no block.
 fn block_threads(parts: &Parts) -> i64 {
-    match &parts.pending.warp {
-        Some(warp) => warp.threads() * warp.warps,
+    match parts.texts.iter().find_map(|text| text.facts.team) {
+        Some(team) => team.block,
         None => parts
             .request
             .settings
@@ -363,13 +363,13 @@ fn block_threads(parts: &Parts) -> i64 {
     }
 }
 
-/// Marks the launch with the slots of the kernel's index set. A set of lanes the caller builds is the launch's `index_*` pair; the
+/// Marks the launch with the slots of the kernel's index set. A set of samples the caller builds is the launch's `index_*` pair; the
 /// set the runtime fills for a run-until-done runner is its `active_*` pair. A count alone marks a prefix set.
 pub(super) fn mark_set(launch: &mut m::Launch, request: &KernelRequest, slots: &[m::Slot]) {
     let map =
-        slot_at(slots, MAP_PLANE).filter(|_| request.kind.lanes.is_none_or(|lanes| !lanes.prefix));
+        slot_at(slots, MAP_PLANE).filter(|_| request.kind.samples.is_none_or(|set| !set.prefix));
     let count = slot_at(slots, COUNT_PLANE);
-    if request.kind.lanes.is_some() {
+    if request.kind.samples.is_some() {
         (launch.index_map_slot, launch.index_count_slot) = (map, count);
     } else {
         (launch.active_map_slot, launch.active_count_slot) = (map, count);
@@ -522,13 +522,13 @@ fn gemm_member(plan: &GemmPlan, slots: &[m::Slot]) -> Option<m::Gemm> {
     };
     let number = |extent: Extent| match extent {
         Extent::Fixed(n) => n,
-        Extent::PerLane => m::GEMM_PER_LANE,
+        Extent::PerSample => m::GEMM_PER_SAMPLE,
     };
     let [(a_rows, a_cols), (b_rows, b_cols), (c_rows, c_cols)] =
         call.shapes.map(|(rows, cols)| (number(rows), number(cols)));
     let bit = |on: bool, flag: u32| if on { flag } else { 0 };
     Some(m::Gemm {
-        lane_fanin: plan.lane_fanin,
+        sample_fanin: plan.sample_fanin,
         calls: vec![m::GemmCall {
             flags: bit(call.trans_a, m::GEMM_TRANS_A)
                 | bit(call.trans_b, m::GEMM_TRANS_B)
@@ -1013,7 +1013,7 @@ fn team_plane(
         (Some(_), _, _) => m::PlaneUnit::Key,
         (_, Some(_), _) => m::PlaneUnit::Target,
         (_, _, true) => m::PlaneUnit::Once,
-        _ => m::PlaneUnit::Lane,
+        _ => m::PlaneUnit::Sample,
     };
     let target = plane.per_target.as_deref().and_then(|name| view.find(name));
     Ok(m::TeamPlane {
@@ -1026,7 +1026,7 @@ fn team_plane(
         keyed: plane.keys.as_ref().map(|k| intern(keyed, k)),
         target_slot: target.map(|(at, _)| at),
         target_stage: target.and_then(|(_, stage)| stage),
-        per_lane: plane.per_lane,
+        size: plane.size,
         fill: plane.fill.unwrap_or(0),
         fill_promised: plane.fill.is_some(),
         // Every scratch plane the placement makes is tiled by warp: the host text keeps its tile on the stack and never
@@ -1043,7 +1043,7 @@ fn team_plane(
 /// What a stage ranges over as a record, and the keyed plane whose keys it ranges over when it ranges over keys.
 fn stage_space(space: &StageSpace) -> (m::StageSpace, Option<&KeyedRecord>) {
     match space {
-        StageSpace::Lanes => (m::StageSpace::Lanes, None),
+        StageSpace::Samples => (m::StageSpace::Samples, None),
         StageSpace::Run => (m::StageSpace::Run, None),
         StageSpace::Keys(plane) => (m::StageSpace::Keys, Some(plane)),
     }
@@ -1351,13 +1351,13 @@ mod tests {
             kernel: kernel.into(),
             cells_in: vec![],
             cells_out: vec![],
-            space: StageSpace::Lanes,
+            space: StageSpace::Samples,
             team: Some(team(keys)),
         };
         let scratch = crate::lower::stage_block::PlaneRecord {
             name: "tmb0_gp".into(),
             dtype: "real".into(),
-            per_lane: 64,
+            size: 64,
             layout: None,
             keys: Some(keyed.clone()),
             per_target: None,
@@ -1453,7 +1453,7 @@ mod tests {
         assert_eq!(cells[0].comp_slots, None);
     }
 
-    /// A request that declares the planes `x` and `y` and states a broadcast row for each plane of `rows`, over one lane axis.
+    /// A request that declares the planes `x` and `y` and states a broadcast row for each plane of `rows`, over one sample axis.
     fn request_with_broadcast(rows: &[&str]) -> KernelRequest {
         let row = |plane: &&str| format!(r#"{{"plane": "{plane}", "axes": [true]}}"#);
         let rows: Vec<String> = rows.iter().map(row).collect();
@@ -1636,17 +1636,17 @@ mod tests {
     /// so A is it, stored (8, lanes / 6) and read transposed; B is `w`, stored (8, 6); C is `y`, (lanes / 6, 6)), over six lanes
     /// per slot.
     #[test]
-    fn a_contraction_with_a_plane_counted_by_the_launch_states_one_per_lane_extent_and_the_fan_in()
-    {
+    fn a_contraction_with_a_plane_counted_by_the_launch_states_one_per_sample_extent_and_the_fan_in(
+    ) {
         let slots = [slot("w"), slot("feat"), slot("y")];
         let gemm = gemm_member(&plan_of("contract_staged"), &slots).expect("a member");
-        assert_eq!(gemm.lane_fanin, 6);
+        assert_eq!(gemm.sample_fanin, 6);
         let [call] = &gemm.calls[..] else {
             panic!("one call")
         };
         assert_eq!((call.a_slot, call.b_slot, call.c_slot), (1, 0, 2));
         assert_eq!(call.flags, m::GEMM_TRANS_A);
-        let lane = m::GEMM_PER_LANE;
+        let sample = m::GEMM_PER_SAMPLE;
         assert_eq!(
             [
                 call.a_rows,
@@ -1656,7 +1656,7 @@ mod tests {
                 call.c_rows,
                 call.c_cols
             ],
-            [8, lane, 8, 6, lane, 6]
+            [8, sample, 8, 6, sample, 6]
         );
     }
 
@@ -1665,7 +1665,7 @@ mod tests {
     fn a_contraction_over_planes_of_declared_sizes_states_numbers_only() {
         let slots = [slot("w"), slot("f"), slot("y")];
         let gemm = gemm_member(&plan_of("contract"), &slots).expect("a member");
-        assert_eq!(gemm.lane_fanin, 0);
+        assert_eq!(gemm.sample_fanin, 0);
         let call = &gemm.calls[0];
         assert_eq!(
             [

@@ -195,7 +195,7 @@ pub(super) fn realisations(parts: &Parts) -> Result<Vec<m::ScratchRealisation>, 
     Ok(realise(&found, parts.card))
 }
 
-/// The indices, in the launch's lane axes, of the axes an `axes` group spans, and the lanes of one group (`None`: an extent known
+/// The indices, in the launch's sample axes, of the axes an `axes` group spans, and the lanes of one group (`None`: an extent known
 /// only at run time). The launch must state each spanned axis with the extent the group states.
 fn spanned(ctx: &Ctx, group: u32, parts: &Parts) -> Result<(Vec<usize>, Option<i64>), Refusal> {
     let named = labels(&fact(ctx, group, "axes")?, "the axes of a group")?;
@@ -218,12 +218,12 @@ fn spanned(ctx: &Ctx, group: u32, parts: &Parts) -> Result<(Vec<usize>, Option<i
             .position(|axis| axis.label.as_deref() == Some(label))
             .ok_or_else(|| {
                 bad(format!(
-                    "{kernel:?}: the group spans the lane axis '{label}', which the launch does not state"
+                    "{kernel:?}: the group spans the sample axis '{label}', which the launch does not state"
                 ))
             })?;
         if launch[index].extent != stated {
             return Err(bad(format!(
-                "{kernel:?}: the group states the lane axis '{label}' with extent {stated:?}, the launch with {:?}",
+                "{kernel:?}: the group states the sample axis '{label}' with extent {stated:?}, the launch with {:?}",
                 launch[index].extent
             )));
         }
@@ -574,7 +574,7 @@ mod tests {
         }
     }
 
-    /// A request for the kernel `name` whose one sink is `group`, over the lane axes `lanes` (label, extent), on `target`.
+    /// A request for the kernel `name` whose one sink is `group`, over the sample axes `lanes` (label, extent), on `target`.
     fn request_for(
         name: &str,
         group: u32,
@@ -960,11 +960,11 @@ mod tests {
         for (lanes, said) in [
             (
                 vec![("row", None)],
-                "the group spans the lane axis 'col', which the launch does not state",
+                "the group spans the sample axis 'col', which the launch does not state",
             ),
             (
                 vec![("row", None), ("col", Some(5))],
-                "the group states the lane axis 'col' with extent Some(4), the launch with Some(5)",
+                "the group states the sample axis 'col' with extent Some(4), the launch with Some(5)",
             ),
         ] {
             let (ctx, group) = loaded(ROWS);
@@ -1060,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    fn the_per_lane_outputs_of_a_group_lower_with_the_group_reduce_they_read_on_the_host() {
+    fn the_per_sample_outputs_of_a_group_lower_with_the_group_reduce_they_read_on_the_host() {
         // both documents commit an ordinary output (an `Assign`) of a value that holds a group reduce, which the host reads as the
         // reduce's one value
         for (name, dump) in [("lane_out", LANE_OUT), ("lane_vector_out", LANE_VECTOR_OUT)] {

@@ -364,6 +364,7 @@ fn shared_build(numbers: &BuildNumbers, launched: bool) -> Build {
             row_scalars: vec![],
             slice_min: Some(128),
             forced: false,
+            tile_bytes: Some(40960),
         }),
     }
 }
@@ -373,7 +374,7 @@ impl FixtureCards {
     pub fn host() -> FixtureCards {
         let mut deciding = shared_numbers();
         let steps = StepsTable {
-            regime: StepsRegime::Lanes,
+            regime: StepsRegime::Samples,
             widths: vec![4, 4, 2],
             ks: vec![8, 4, 8],
             lo: vec![1.0, 1.0, 1.0],
@@ -477,11 +478,9 @@ impl TargetCards for FixtureCards {
     }
     fn warp_form(&self, _scalar: Scalar) -> Option<WarpForm> {
         self.launched.then_some(WarpForm {
-            card_row: false,
             warp_size: 32,
             slice_min: 128,
             team_min: 128,
-            tile_bytes: 40960,
         })
     }
     fn image(&self) -> Option<&ImageCommand> {

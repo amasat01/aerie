@@ -219,7 +219,6 @@ fn caches_json(caches: &Option<Caches>) -> Option<(String, Json)> {
     let record = Json::Obj(vec![
         ("l1d_bytes".into(), number(caches.l1d_bytes)),
         ("l2_bytes".into(), number(caches.l2_bytes)),
-        ("source".into(), Json::Str(caches.source.clone())),
     ]);
     Some(("caches".into(), record))
 }

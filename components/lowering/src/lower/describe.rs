@@ -838,7 +838,7 @@ fn split_block(
     let scratch = object(body.team_planes.iter().map(|p| {
         let mut row = vec![
             ("dtype".into(), text(p.dtype.word())),
-            ("per_lane".into(), number(p.per_lane)),
+            ("size".into(), number(p.size)),
         ];
         if p.layout == PlaneLayout::PlaneMajor {
             row.push(("layout".into(), text("plane_major")));
@@ -856,7 +856,7 @@ fn split_block(
                     .map_or(J::Null, |s| text(&s.name)),
             )),
             PlaneUnit::Once => row.push(("once".into(), J::Bool(true))),
-            PlaneUnit::Lane => {}
+            PlaneUnit::Sample => {}
         }
         if p.fill_promised {
             row.push(("fill".into(), number(p.fill)));
@@ -1263,7 +1263,7 @@ fn param(slot: &Slot) -> J {
     )
 }
 
-/// The launch shape of the unit: its lane axes and group, and the index set and block it states.
+/// The launch shape of the unit: its sample axes and group, and the index set and block it states.
 fn launch(meta: &UnitMeta) -> J {
     let l = &meta.launch;
     let axes = l

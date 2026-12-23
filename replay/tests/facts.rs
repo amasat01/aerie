@@ -160,7 +160,6 @@ fn caches_are_the_probes() {
     let caches = Caches {
         l1d_bytes: 65536,
         l2_bytes: 4194304,
-        source: "probe".into(),
     };
     let probe = Probe {
         isa: "arm64".into(),
@@ -168,7 +167,7 @@ fn caches_are_the_probes() {
         caches: Some(caches),
     };
     let text = host_answer(shipped(), &identity("clang version 1"), &probe, &roots()).unwrap();
-    let want = r#""caches":{"l1d_bytes":65536,"l2_bytes":4194304,"source":"probe"}"#;
+    let want = r#""caches":{"l1d_bytes":65536,"l2_bytes":4194304}"#;
     assert!(text.contains(want), "{text}");
 }
 
@@ -282,7 +281,7 @@ fn a_stated_machine_replaces_the_probed_one() {
     );
     let caches = r#"{"headers":"roots","gcc":false,"l1d_bytes":32768,"l2_bytes":1048576,"cache_source":"stated"}"#;
     let text = stated("host", "clang", caches).unwrap();
-    assert!(text.contains(r#""caches":{"l1d_bytes":32768,"l2_bytes":1048576,"source":"stated"}"#));
+    assert!(text.contains(r#""caches":{"l1d_bytes":32768,"l2_bytes":1048576}"#));
     let device = stated(
         "cuda",
         &line("12.6"),
@@ -489,7 +488,7 @@ fn device_card_stating(old: &str, new: &str) -> Result<DeviceCard, String> {
     assert!(text.contains(old), "the shipped card holds {old}");
     let documents =
         aerie_replay::with_document(shipped(), "cuda_build.json", text.replacen(old, new, 1));
-    device_build_of(&CardSet::new(documents)).map_err(|why| why.reason)
+    device_build_of(&CardSet::new(documents), 16).map_err(|why| why.reason)
 }
 
 /// Oracle: the shipped device build card states no wide row, and its default `slice_min` of 128 is four warps of 32.
@@ -623,12 +622,11 @@ fn the_exact_profiles_compile_with_contraction_off_and_the_default_with_it_fast(
     );
 }
 
-/// Oracle: the machine the library runs on states a level 1 data cache, a level 2 cache at least as large, and where it read them.
+/// Oracle: the machine the library runs on states a level 1 data cache and a level 2 cache at least as large.
 #[test]
 fn the_probe_of_this_machine_states_its_caches() {
     let caches = aerie_cpu_lib::host_state::probe()
         .caches
         .expect("this machine states its cache sizes");
     assert!(caches.l1d_bytes > 0 && caches.l2_bytes >= caches.l1d_bytes);
-    assert_ne!(caches.source, "");
 }

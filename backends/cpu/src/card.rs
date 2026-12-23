@@ -26,9 +26,9 @@ impl HostCards {
     ///
     /// # Errors
     /// Refuses a card that does not match its schema.
-    pub fn of_docs(docs: &CardSet) -> Result<HostCards, Refusal> {
+    pub fn of_docs(docs: &CardSet, box_lanes_max: i64) -> Result<HostCards, Refusal> {
         Ok(HostCards {
-            numbers: host_build_of(docs)?,
+            numbers: host_build_of(docs, box_lanes_max)?,
         })
     }
 }
@@ -103,9 +103,10 @@ fn build_of(numbers: &BuildNumbers) -> Build {
 }
 
 /// The host build card in effect in `docs`, the caller's own `build.json` or the shipped one.
-pub fn host_build_of(docs: &CardSet) -> Result<BuildNumbers, Refusal> {
+pub fn host_build_of(docs: &CardSet, box_lanes_max: i64) -> Result<BuildNumbers, Refusal> {
     let file = "build.json";
-    host_build(&docs.text(file).map_err(fault)?).map_err(|why| defect(docs, file, why))
+    host_build(&docs.text(file).map_err(fault)?, box_lanes_max)
+        .map_err(|why| defect(docs, file, why))
 }
 
 /// The bytes of a group's scratch and work arrays that may stay local to the unit's text, together; beyond it the entries are held
@@ -126,7 +127,7 @@ fn group_local_scratch_bytes(top: &mut Keys) -> Result<i64, Refusal> {
 
 /// Reads the text of the host build card (`build.json`); every defect is a fault, which `host_build_of` turns into the caller's
 /// refusal when the text is the caller's.
-pub fn host_build(text: &str) -> Result<BuildNumbers, Refusal> {
+pub fn host_build(text: &str, box_lanes_max: i64) -> Result<BuildNumbers, Refusal> {
     let card = card_json(text, "build.json")?;
     let section = |keys: &mut Keys, key: &'static str| -> Result<Json, Refusal> {
         keys.req(key)
@@ -160,7 +161,11 @@ pub fn host_build(text: &str) -> Result<BuildNumbers, Refusal> {
         team_threads,
         team_threads_large,
         group_local_scratch_bytes: Some(group_local_scratch_bytes(&mut top)?),
-        box_lanes: box_lanes(&section(&mut top, "thread_box")?, "build.json")?,
+        box_lanes: box_lanes(
+            &section(&mut top, "thread_box")?,
+            "build.json",
+            box_lanes_max,
+        )?,
         steps_reverse: Some(steps_reverse(top.req("steps_reverse")?, "build.json")?),
         wide: wide_thresholds(&section(&mut top, "host_wide")?)?,
         settings: setting_names(
@@ -193,7 +198,7 @@ mod tests {
             crate::testing::text("build.json").replace("\"lean_width\": 4", "\"lean_width\": 64");
         let documents = [("build.json", text.as_str())];
         let changed = CardSet::new(&documents);
-        let host = |docs: &CardSet| host_build(&docs.text("build.json").unwrap()).unwrap();
+        let host = |docs: &CardSet| host_build(&docs.text("build.json").unwrap(), 16).unwrap();
         assert_eq!(host(&kept).lean_width, 4);
         assert_eq!(host(&changed).lean_width, 64);
     }
@@ -201,28 +206,24 @@ mod tests {
     /// Oracle: the host's own card has no warp rows (they are the device card's, read at an architecture).
     #[test]
     fn the_host_card_states_no_warp_rows() {
-        let host = host_build(crate::testing::text("build.json")).unwrap();
+        let host = host_build(crate::testing::text("build.json"), 16).unwrap();
         assert_eq!(host.warp_entries, [] as [raptor_wings::team::WarpEntry; 0]);
     }
 
-    /// Oracle: the shipped host card states the `lanes` regime and the rows (4, 8), (4, 4), (2, 8); a regime the unit record has no
+    /// Oracle: the shipped host card states the `samples` regime and the rows (4, 8), (4, 4), (2, 8); a regime the unit record has no
     /// name for, a row whose widest regime is below its narrowest and a missing rows list are refused by name.
     #[test]
     fn the_steps_table_of_the_card_is_read_strictly() {
         let text = crate::testing::text("build.json");
-        let card = host_build(text).unwrap();
+        let card = host_build(text, 16).unwrap();
         let steps = card.steps_reverse.as_ref().unwrap();
-        assert_eq!(steps.regime, StepsRegime::Lanes);
+        assert_eq!(steps.regime, StepsRegime::Samples);
         assert_eq!(
             (steps.widths.clone(), steps.ks.clone()),
             (vec![4, 4, 2], vec![8, 4, 8])
         );
         for (old, new, named) in [
-            (
-                "\"regime\": \"lanes\"",
-                "\"regime\": \"samples\"",
-                "samples",
-            ),
+            ("\"regime\": \"samples\"", "\"regime\": \"lanes\"", "lanes"),
             (
                 "\"lo\": 1, \"hi\": 1024",
                 "\"lo\": 2000, \"hi\": 1024",
@@ -230,7 +231,7 @@ mod tests {
             ),
             ("\"rows\": [", "\"rowz\": [", "rows"),
         ] {
-            let why = host_build(&text.replacen(old, new, 1)).unwrap_err();
+            let why = host_build(&text.replacen(old, new, 1), 16).unwrap_err();
             assert!(why.reason.contains(named), "{}", why.reason);
         }
     }

@@ -607,7 +607,7 @@ fn a_block_sums_factor_planes_over_a_callers_map_start_at_zero_and_without_one_p
         .expect("grad_host is a line of the fixture");
     for over_map in [false, true] {
         let mut request = typed::request_for(&call, Target::Host, true);
-        request.kind.lanes = over_map.then_some(IndexSet {
+        request.kind.samples = over_map.then_some(IndexSet {
             bits: MapBits::B32,
             prefix: false,
         });

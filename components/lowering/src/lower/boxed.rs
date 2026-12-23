@@ -1,29 +1,25 @@
 //! The thread box of a kernel: whether its plain entry is written with each thread serving several lanes along a non-fastest
 //! axis, and the box's shape. The IR facts (which axis, whether the kernel's control and commits are lane-local) come from the
-//! wing analysis; the lanes per thread come from the build card; the request states what rules a box out.
+//! wing analysis; the lanes per thread come from the build card. A box the text of the library's writer cannot hold (a compensated
+//! sum, a terminated flag) is dropped by that writer before it renders, and its answer says so.
 use super::request::KernelRequest;
 use aether_contract::refuse::{fault, Refusal};
-use aether_contract::types::{Role, SinkPolicy, ThreadBox, Walk};
+use aether_contract::types::ThreadBox;
 use raptor_ir::record::Ctx;
 use raptor_wings::boxing::choose_box;
 
-/// The thread box for the kernel whose sinks are `sinks` in `ctx`, or none. A compensated kind, a scalar type the card has no
-/// entry for and a walk that reads a terminated flag are written without a box.
+/// The thread box for the kernel whose sinks are `sinks` in `ctx`, or none: a scalar type the card has no entry for is written
+/// without a box.
 pub(super) fn thread_box(
     ctx: *mut Ctx,
     request: &KernelRequest,
     sinks: &[u32],
-    walk: &Walk,
     box_lanes: &[(String, i64)],
 ) -> Result<Option<ThreadBox>, Refusal> {
     let scalar = format!("{:?}", request.precision).to_lowercase();
     let Some(&(_, card_lanes)) = box_lanes.iter().find(|(name, _)| *name == scalar) else {
         return Ok(None);
     };
-    let compensated = !matches!(request.kind.sink, SinkPolicy::Plain);
-    if compensated || walk.slots.iter().any(|slot| slot.role == Role::Terminated) {
-        return Ok(None);
-    }
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let context = unsafe { ctx.as_ref() }.ok_or_else(|| fault("a null context"))?;
     let chosen = choose_box(context, sinks, request.group, card_lanes).map_err(super::wing)?;

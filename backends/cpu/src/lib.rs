@@ -104,9 +104,11 @@ impl Backend for Cpu {
     fn cards(
         &self,
         docs: &CardSet,
-        _request: &KernelRequest,
+        request: &KernelRequest,
     ) -> Result<Box<dyn TargetCards>, Refusal> {
-        card::HostCards::of_docs(docs).map(|cards| Box::new(cards) as Box<dyn TargetCards>)
+        let box_lanes_max = request.build_writers()?.own_box_lanes_max;
+        card::HostCards::of_docs(docs, box_lanes_max)
+            .map(|cards| Box::new(cards) as Box<dyn TargetCards>)
     }
     fn opt_levels(&self, cards: &CardSet) -> Result<Vec<String>, Failed> {
         host_facts::opt_levels(cards)

@@ -14,7 +14,7 @@ use super::unit_meta::{Contraction, DispatchCosts, PeerRecord, StepsPair, UnitMe
 use crate::facts;
 use aerie_record::description::Description;
 use aether_contract::answer::RowPlane;
-use aether_contract::answer::{CompanionFact, Facts, StepFacts};
+use aether_contract::answer::{CompanionFact, Facts, StepFacts, TeamAnswer};
 use aether_contract::json::{Contract, Json};
 use aether_contract::refuse::{bad, unknown, Refusal};
 use aether_contract::types::{
@@ -44,7 +44,7 @@ pub struct DeclaredSlot {
     pub zeroed: bool,
     /// The plane this slot counts the appends into, when it is the one-element count of an appended plane.
     pub counts: Option<String>,
-    /// The plane this slot ranks, when it is the plane of winner lanes of a minimum or maximum taken in lane order.
+    /// The plane this slot ranks, when it is the plane of winner lanes of a minimum or maximum taken in sample order.
     pub winner_of: Option<String>,
     /// The plane this slot holds the correction of, when it is the companion plane of a compensated accumulate or of a sum over
     /// samples.
@@ -102,8 +102,8 @@ pub struct RequestKind {
     /// caller. A set a caller asks for is built from the caller's mask and follows it; the runtime's has no mask to follow. The
     /// lowering sets it on the sweep's request alone: a request cannot state it.
     pub runtime_set: bool,
-    /// The index set of lanes the kind declares, when it does.
-    pub lanes: Option<IndexSet>,
+    /// The index set of samples the kind declares, when it does.
+    pub samples: Option<IndexSet>,
     /// How the sinks are summed.
     pub sink: SinkPolicy,
 }
@@ -254,7 +254,7 @@ pub struct KernelRequest {
     pub sample_space: Vec<SampleAxis>,
     /// The parameter planes the caller declares shared: one value for every lane.
     pub shared: Vec<String>,
-    /// The kernel's broadcast pattern: for a matrix plane or a table the kernel reads at lane indices, whether it varies along each lane
+    /// The kernel's broadcast pattern: for a matrix plane or a table the kernel reads at sample indices, whether it varies along each lane
     /// axis.
     pub broadcast: Vec<(String, Vec<bool>)>,
     /// The payload of each broadcast table: the extents of the table's own leading dimensions (none for a table of scalars), stated by
@@ -409,6 +409,7 @@ impl KernelRequest {
             own_warp_form: property(own, &self.target, "writes_warp_form")?,
             own_sample_per_thread: property(own, &self.target, "sample_per_thread")?,
             own_emulated: property(own, &self.target, "writes_emulated")?,
+            own_box_lanes_max: i64::from(count(own, &self.target, "box_lanes_max")?),
             emulated: held_emulated(own, &self.target)?,
         })
     }
@@ -443,6 +444,8 @@ pub struct BuildWriters {
     pub own_sample_per_thread: bool,
     /// This library's writer writes the emulated precision.
     pub own_emulated: bool,
+    /// The most lanes of a thread box this library's writer holds in one box; 0 for a writer that holds none.
+    pub own_box_lanes_max: i64,
     /// The facts of the emulated precision this library's writer states.
     pub emulated: Emulated,
 }
@@ -497,6 +500,21 @@ fn written_facts(facts: &Facts) -> Json {
     }
     if let Some(slot) = facts.fault_slot {
         o.push(("fault_slot".into(), Json::Num(slot.to_string())));
+    }
+    if let Some(team) = &facts.team {
+        o.push((
+            "team".into(),
+            Json::Obj(
+                [
+                    ("block", team.block),
+                    ("threads", team.threads),
+                    ("lanes", team.lanes),
+                    ("warps", team.warps),
+                ]
+                .map(|(key, n)| (key.into(), Json::Num(n.to_string())))
+                .into(),
+            ),
+        ));
     }
     if let Some(step) = &facts.step {
         o.push((
@@ -574,6 +592,20 @@ fn read_written_facts(json: &Json, symbol: String) -> Result<Facts, Refusal> {
         .opt("fault_slot")
         .map(|j| int_of(j, "fault_slot"))
         .transpose()?;
+    let team = k
+        .opt("team")
+        .map(|j| {
+            let mut t = Keys::of(j, "team")?;
+            let found = TeamAnswer {
+                block: int_of(t.req("block")?, "block")?,
+                threads: int_of(t.req("threads")?, "threads")?,
+                lanes: int_of(t.req("lanes")?, "lanes")?,
+                warps: int_of(t.req("warps")?, "warps")?,
+            };
+            t.done()?;
+            Ok(found)
+        })
+        .transpose()?;
     k.done()?;
     Ok(Facts {
         symbol,
@@ -586,6 +618,7 @@ fn read_written_facts(json: &Json, symbol: String) -> Result<Facts, Refusal> {
         persist_gate,
         range_gate,
         fault_slot,
+        team,
     })
 }
 
@@ -1188,7 +1221,7 @@ impl Member {
 }
 
 /// Reads the members of a request that belong to one kernel's own lowering (its kind, single step, group, planes, settings, steps,
-/// lane axes, sink axes, shared planes and broadcast pattern) into `into`, each left as it is when the request does not state it.
+/// sample axes, sink axes, shared planes and broadcast pattern) into `into`, each left as it is when the request does not state it.
 /// The kernel and each of its derived kernels are read by this one function.
 pub(super) fn read_part(keys: &mut Keys, into: &mut KernelRequest) -> Result<(), Refusal> {
     if let Some(kind) = keys.opt("kind") {
@@ -1322,7 +1355,7 @@ impl Body {
 impl IndexSet {
     /// Reads an index set.
     fn read(json: &Json) -> Result<IndexSet, Refusal> {
-        let mut keys = Keys::of(json, "lanes")?;
+        let mut keys = Keys::of(json, "samples")?;
         let bits = match int_of(keys.req("bits")?, "bits")? {
             32 => MapBits::B32,
             64 => MapBits::B64,
@@ -1365,7 +1398,7 @@ impl RequestKind {
             guard,
             active_set: flag_of(keys.req("active_set")?, "active_set")?,
             runtime_set: false,
-            lanes: keys.opt("lanes").map(IndexSet::read).transpose()?,
+            samples: keys.opt("samples").map(IndexSet::read).transpose()?,
             sink: sink_of(keys.req("sink")?)?,
         };
         keys.done()?;
@@ -1397,8 +1430,8 @@ impl RequestKind {
             ("guard".into(), guard),
             ("active_set".into(), Json::Bool(self.active_set)),
             (
-                "lanes".into(),
-                self.lanes.map_or(Json::Null, |set| set.write()),
+                "samples".into(),
+                self.samples.map_or(Json::Null, |set| set.write()),
             ),
             ("sink".into(), sink),
         ])
@@ -1973,7 +2006,7 @@ mod tests {
                 guard: Guard::Masks(vec!["m".into()]),
                 active_set: false,
                 runtime_set: false,
-                lanes: None,
+                samples: None,
                 sink: SinkPolicy::Plain,
             },
             body: Body::Plain(Member {
@@ -2380,7 +2413,7 @@ mod tests {
         let contraction = |route: ContractionRoute| Contraction {
             route: route.word().into(),
             products: Gemm {
-                lane_fanin: 0,
+                sample_fanin: 0,
                 calls: vec![GemmCall {
                     a_rows: 8,
                     a_cols: 5,

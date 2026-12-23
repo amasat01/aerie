@@ -336,7 +336,7 @@ fn the_text_written_for_a_raised_kernel_raises_again_to_its_digest() {
 /// Oracle: the refusal names the kernel, and the call writes no text.
 #[test]
 fn a_barrier_outside_a_group_is_refused_by_name_with_no_text() {
-    let ir = "raptor.ir.dump/2\nn|Barrier|bool|()|None|()|()\nroot|#0\n";
+    let ir = "raptor.ir.dump/3\nn|Barrier|bool|()|None|()|()\nroot|#0\n";
     let why = author(ir, "stray").unwrap_err();
     assert!(why.starts_with("kernel stray"), "{why}");
 }

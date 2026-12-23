@@ -15,9 +15,6 @@ use raptor_ir::record::Ctx;
 use raptor_wings::chain::{bind, cuts, pieces, Member as ChainMember, Piece};
 use std::collections::{BTreeSet, HashSet};
 
-/// The lanes the cut rule weighs a cut at: the extent is not known when the kernel is built.
-const CHAIN_SAMPLES: i64 = 1 << 16;
-
 /// The name of the unit of piece `index`: the chain's own name, then the name and the piece's place from the second on.
 fn piece_name(name: &str, index: usize) -> String {
     match index {
@@ -39,13 +36,7 @@ fn cut_pieces(
         return Err(nib("the cuts of a chain of an emulated kernel"));
     }
     let cut = match cutting {
-        true => cuts(
-            ctx,
-            members,
-            row,
-            (real_bytes(request.precision) == 4, CHAIN_SAMPLES),
-        )
-        .map_err(wing)?,
+        true => cuts(ctx, members, row, real_bytes(request.precision) == 4).map_err(wing)?,
         false => vec![],
     };
     if cut.is_empty() {
@@ -156,7 +147,7 @@ pub(super) fn expand(
                 kernel: member.name.clone(),
                 cells_in: vec![],
                 cells_out: vec![],
-                space: StageSpace::Lanes,
+                space: StageSpace::Samples,
                 team: None,
             },
             cells: vec![],
@@ -166,7 +157,7 @@ pub(super) fn expand(
                 .map(|plane| PlaneRecord {
                     name: plane.name,
                     dtype: plane.dtype.to_string(),
-                    per_lane: plane.per_lane,
+                    size: plane.size,
                     layout: Some("plane_major".into()),
                     keys: None,
                     per_target: None,

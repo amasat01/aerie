@@ -85,7 +85,7 @@ fn request_for(target: Target, sink: u32) -> KernelRequest {
     request_over(target, "Float64", &format!("[{sink}]"), "[]", "[]")
 }
 
-/// The request of a kernel of the sinks and declared slots (JSON arrays) over the lane axes `sample_space`, built at `scalar`, for
+/// The request of a kernel of the sinks and declared slots (JSON arrays) over the sample axes `sample_space`, built at `scalar`, for
 /// one target, with the facts that target's library states.
 fn request_over(
     target: Target,
@@ -564,7 +564,7 @@ fn a_plane_the_request_states_a_broadcast_pattern_for_is_a_gathered_slot_with_th
 
 #[test]
 fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_lane_axis() {
-    // each kernel of the working-set oracle that reads a matrix plane `A`, asked with no pattern and with one flag per lane axis
+    // each kernel of the working-set oracle that reads a matrix plane `A`, asked with no pattern and with one flag per sample axis
     for name in ["mv_small", "solve3", "mm_rolled", "inv_det"] {
         let (ctx, sink) = kernel_named(name);
         let mut plain = request_for(Target::Host, sink);
@@ -592,7 +592,7 @@ fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_la
     }
 }
 
-/// Oracle: the requests hawk sends for three kernels over a grid of two lane axes (a: 3, b: 4), captured with their dumps in
+/// Oracle: the requests hawk sends for three kernels over a grid of two sample axes (a: 3, b: 4), captured with their dumps in
 /// `tests/data/broadcast_table_cases.json`: `bcast_two` reads a table of scalars the caller gives along `a` only (pattern
 /// [true, false], payload []), `vec_two` a table of three components given the same way (payload [3]), and `shared_two` a table
 /// with no pattern, one table for every lane.
@@ -696,7 +696,7 @@ fn the_device_library_names_the_form_of_its_artifact_and_refuses_the_others() {
 
 /// The kernel `hawk.scatter(acc)[key] += x` with the default contract, as a front end sends it for the device: the add is
 /// compensated, its correction plane `acc_c` is declared, and a zero commit at the same key binds the plane (sinks 3 and 5).
-const SCATTER_DUMP: &str = "raptor.ir.dump/2
+const SCATTER_DUMP: &str = "raptor.ir.dump/3
 n|Leaf|int32|()|'index'|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'key'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
 n|Op|i32|()|None|(#0,)|(('kind', 'cast'), ('literal', 'i32'))
 n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
@@ -709,7 +709,7 @@ root|#5
 
 /// The kernel `y = hawk.sum(x, over="col", contract="compensated")` over 64 columns a key: the sum over samples is compensated
 /// and `y_c` is its declared correction plane (sinks 8 and 10).
-const COLUMN_SUM_DUMP: &str = "raptor.ir.dump/2
+const COLUMN_SUM_DUMP: &str = "raptor.ir.dump/3
 n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
 n|SampleIndex|i32|()|None|()|()
 n|RoleConst|i32|()|None|()|(('literal', 64), ('label', 'sample_key_stride'))

@@ -96,7 +96,7 @@ pub(super) fn stage_facts(
 ) -> Result<StageFacts, Refusal> {
     // over an active set or a stated index set the launch runs some samples only: the inputs are compacted, and a row of a block
     // sum no listed sample writes is read all the same
-    let over_set = request.kind.active_set || request.kind.lanes.is_some();
+    let over_set = request.kind.active_set || request.kind.samples.is_some();
     Ok(StageFacts {
         routed: request.settings.route_to_ordered
             || (request.precision == Scalar::Emulated
@@ -147,7 +147,7 @@ fn one_unit(
 ) -> Result<Vec<Pending>, Refusal> {
     let card = &cards.deciding;
     // A warp per lane is one launch with no stages and no placed value: the slicing already decided where its values live.
-    if unit.warp.is_some() {
+    if unit.warp {
         return Ok(vec![unit]);
     }
     let facts = stage_facts_of(request, card, &unit.member.declared)?;
@@ -175,7 +175,7 @@ fn one_unit(
             }
             if !cut.keyed.is_empty() && request.group != 1 {
                 return Err(bad(format!(
-                    "{} reduces over some lane axes and declares a group",
+                    "{} reduces over some sample axes and declares a group",
                     unit.member.name
                 )));
             }
@@ -209,7 +209,7 @@ fn whole_note(ctx: *mut Ctx, unit: &Pending) -> Result<Note, Refusal> {
             kernel: unit.member.name.clone(),
             cells_in: vec![],
             cells_out: vec![],
-            space: StageSpace::Lanes,
+            space: StageSpace::Samples,
             team: None,
         },
         cells: cell_records(
@@ -243,7 +243,7 @@ fn planes_under(context: &Ctx, sinks: &[u32]) -> Result<Vec<PlaneRecord>, Refusa
         .map(|p| PlaneRecord {
             name: p.name,
             dtype: p.dtype,
-            per_lane: p.per_lane,
+            size: p.size,
             layout: None,
             keys: None,
             per_target: None,
@@ -389,7 +389,7 @@ fn drop_planes(walk: &mut Walk, names: &BTreeSet<String>) {
 
 /// The unit of a cut kernel that lists its stages and has no entry of its own: its slots are what the caller binds over the whole
 /// kernel, less the planes of `unlisted`, and its digest is that of the kernel's walk. Its launch is the caller's view too: the
-/// kernel's lane space and the declared axes of its sink planes.
+/// kernel's sample space and the declared axes of its sink planes.
 pub(super) fn source_unit(
     ctx: *mut Ctx,
     request: &KernelRequest,
@@ -500,7 +500,7 @@ fn own_scratch(slot: &DeclaredSlot) -> Result<PlaneRecord, Refusal> {
     Ok(PlaneRecord {
         name: slot.name.clone(),
         dtype: dtype.word().to_string(),
-        per_lane: 1,
+        size: 1,
         layout: None,
         keys: None,
         per_target: slot.like.clone(),
@@ -568,7 +568,7 @@ fn staged(
         };
         let mut sinks = stage.sinks.clone();
         let mut planes = team_planes(stage.team.as_ref(), request.precision == Scalar::Emulated);
-        if wide && stage.team.is_none() && stage.space == Space::Lanes {
+        if wide && stage.team.is_none() && stage.space == Space::Samples {
             if let Some(placed) = place_sinks(ctx, request, &cards.deciding, &sinks, &taken)? {
                 // SAFETY: `ctx` is the live context the caller holds; it is only read here.
                 planes = planes_under(unsafe { &*ctx }, &placed)?;
@@ -626,7 +626,7 @@ fn staged(
                 keyed: if first { keyed.clone() } else { vec![] },
                 source: None,
             }),
-            warp: None,
+            warp: false,
             group: None,
             auto_set: None,
             exports_block: true,
@@ -707,7 +707,7 @@ fn team_planes(team: Option<&TeamSpec>, emulated: bool) -> Vec<PlaneRecord> {
         .map(|plane| PlaneRecord {
             name: plane.name.clone(),
             dtype: dtype(plane).to_string(),
-            per_lane: plane.per_lane,
+            size: plane.size,
             layout: None,
             keys: keys.clone().filter(|_| plane.unit == Unit::Key),
             per_target: (plane.unit == Unit::Target)
@@ -724,7 +724,7 @@ fn team_planes(team: Option<&TeamSpec>, emulated: bool) -> Vec<PlaneRecord> {
 /// per key reads keyed planes that all keep those axes, so any one of them names the keys.
 fn space_record(stage: &Stage, keyed: &[Keyed], kernel: &str) -> Result<StageSpace, Refusal> {
     Ok(match &stage.space {
-        Space::Lanes => StageSpace::Lanes,
+        Space::Samples => StageSpace::Samples,
         Space::Run => StageSpace::Run,
         Space::Keys(kept) => {
             let plane = keyed.iter().find(|k| &k.kept == kept);
@@ -848,7 +848,7 @@ pub(super) fn team_form(
     let planes = spec
         .planes
         .iter()
-        .map(|p| (p.name.clone(), p.per_lane))
+        .map(|p| (p.name.clone(), p.size))
         .collect();
     let grid = match spec.grid {
         TeamGrid::Lanes => Grid::Lanes,
@@ -1015,7 +1015,7 @@ mod tests {
     #[test]
     fn the_source_of_a_kernel_under_a_prefix_set_lists_the_count_and_marks_it_as_the_index_count() {
         let source = source_under(
-            r#"{"guard": "Default", "active_set": false, "sink": "Plain", "lanes": {"bits": 32, "prefix": true}}"#,
+            r#"{"guard": "Default", "active_set": false, "sink": "Plain", "samples": {"bits": 32, "prefix": true}}"#,
         );
         let launch = &source.launch;
         assert_eq!(launch.index_count_slot, slot_of(&source, "active_count"));
@@ -1032,7 +1032,7 @@ mod tests {
     fn the_source_of_a_kernel_under_a_mapped_set_lists_the_map_and_the_count_and_marks_both_as_the_index_set(
     ) {
         let source = source_under(
-            r#"{"guard": "Default", "active_set": false, "sink": "Plain", "lanes": {"bits": 32, "prefix": false}}"#,
+            r#"{"guard": "Default", "active_set": false, "sink": "Plain", "samples": {"bits": 32, "prefix": false}}"#,
         );
         let launch = &source.launch;
         assert!(launch.index_map_slot.is_some());

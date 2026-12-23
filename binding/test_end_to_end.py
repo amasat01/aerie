@@ -144,7 +144,7 @@ def run_over_caller_map(o, c, lib, machine, make_nodes, folder, done):
     count = 8
     root = tempfile.mkdtemp(prefix="aerie_map_")
     cx, nodes, sinks = make_nodes()
-    kind = {"guard": "Default", "active_set": False, "lanes": {"bits": 64, "prefix": False}}
+    kind = {"guard": "Default", "active_set": False, "samples": {"bits": 64, "prefix": False}}
     request = {
         **REQUEST,
         "kind": {**kind, "sink": "Plain"},
@@ -250,7 +250,7 @@ def run_over_caller_map_on_card(o, c, cuda, answered, make_nodes, folder, done):
             "kind": {
                 "guard": "Default",
                 "active_set": False,
-                "lanes": {"bits": bits, "prefix": False},
+                "samples": {"bits": bits, "prefix": False},
                 "sink": "Plain",
             },
         }

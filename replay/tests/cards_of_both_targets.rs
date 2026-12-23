@@ -24,9 +24,9 @@ fn shipped(library: &str, name: &str) -> String {
 
 #[test]
 fn the_device_card_loads_and_the_two_targets_read_their_own_numbers() {
-    let device = device_build(&shipped("cuda", "cuda_build.json")).unwrap();
+    let device = device_build(&shipped("cuda", "cuda_build.json"), 16).unwrap();
     assert_eq!((device.fold.k_max, device.slice_min), (8, 128));
     assert!(device.build().fold_limits.is_some() && !device.build().blend);
     let docs = CardSet::new(aerie_cpu_lib::DOCUMENTS);
-    assert!(HostCards::of_docs(&docs).unwrap().numbers().blend);
+    assert!(HostCards::of_docs(&docs, 16).unwrap().numbers().blend);
 }

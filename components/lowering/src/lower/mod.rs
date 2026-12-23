@@ -38,7 +38,7 @@ mod warp;
 
 pub use merge::merge;
 
-use aether_contract::answer::read_render_facts;
+use aether_contract::answer::{read_render_facts, Facts};
 use aether_contract::json::{Contract, Json};
 use aether_contract::refuse::{bad, fault, nib, not_written, Refusal};
 use aether_contract::types::{
@@ -58,8 +58,8 @@ use raptor_wings::working_set::working_set_bytes;
 use rcore::integers::IndexWidth;
 use request::{dtype_named, ACCESSES, ROLES};
 use request::{
-    Body, DeclaredSlot, KernelAnswer, KernelRequest, Member, PlaneFacts, RelationKind, Settings,
-    TargetText,
+    Body, DeclaredSlot, KernelAnswer, KernelRequest, Member, OwnForm, PlaneFacts, RelationKind,
+    Settings, TargetText,
 };
 use request::{Steps, UnitAnswer, UnitSet, WideForm};
 
@@ -82,8 +82,8 @@ pub(super) struct Pending {
     pub note: Option<stages::Note>,
     /// The team the unit runs on, when it is a team stage or a stage that copies operands into team scratch.
     pub team: Option<TeamSpec>,
-    /// The warp per lane the unit is written as, when it is.
-    pub warp: Option<warp::Warp>,
+    /// Whether the unit is written as a warp per lane: the writer decides its launch and answers it with the text.
+    pub warp: bool,
     /// The dispatch group a branch unit of a segmented split belongs to.
     pub group: Option<segment::Group>,
     /// The units of the segmented form of the unit's automatic group, when the request asked for them: the fused unit's record names
@@ -475,8 +475,8 @@ fn working_set(ctx: *mut Ctx, request: &KernelRequest, cards: &Cards) -> Result<
 
 /// The C++ text of a set of units built into one library file: the headers the exports block needs, the block once, and the library
 /// record over the entries of all the units in the order given (`entries::of_set`: one per distinct plan of a unit, so a file that
-/// several targets load holds what each of them states). The text of the units of one answer is `SET_HEADERS`, that answer's own
-/// exports block (the one its first unit carries when asked with the block) and its `meta_source`. Two entries of one name and digest
+/// several targets load holds what each of them states). The text of the units of one answer is the exports block the writers
+/// answer (the header it needs, then the block; the one the first unit carries when asked with the block) and its `meta_source`. Two entries of one name and digest
 /// are refused, as is an empty list; nothing is read from the environment: the sizes are the five stated or the ones the headers give.
 pub fn set_text(input: &str) -> Result<String, Refusal> {
     let set = UnitSet::from_json(input)?;
@@ -486,11 +486,8 @@ pub fn set_text(input: &str) -> Result<String, Refusal> {
     let block = crate::writer_core::exports_block(set.exports)?;
     let units = entries::of_set(&set)?;
     let meta = meta_c::source(&units.iter().collect::<Vec<_>>())?;
-    Ok(format!("{SET_HEADERS}{block}{meta}"))
+    Ok(format!("{block}{meta}"))
 }
-
-/// The headers the exports block of a set text needs, which a unit text has from its own prelude.
-pub const SET_HEADERS: &str = "#include \"plugin/gref_layout.h\"\n";
 
 /// The units of the kernels derived from the request's kernel, each lowered as a kernel of its own over the shared IR with the
 /// request's settings, its self-check exports omitted, and its stated facts resolved against the units lowered before it.
@@ -611,13 +608,14 @@ fn written(
     ctx: *mut Ctx,
     request: &KernelRequest,
     cards: &Cards,
-    pending: Vec<Pending>,
+    mut pending: Vec<Pending>,
 ) -> Result<Vec<UnitAnswer>, Refusal> {
-    let blocks = stages::blocks(&pending);
+    // a warp unit's stage block states the team its writer answered, so the blocks are made once every unit is written
     let mut units = pending
-        .into_iter()
+        .iter_mut()
         .map(|unit| write(ctx, request, cards, unit))
         .collect::<Result<Vec<_>, _>>()?;
+    let blocks = stages::blocks(&pending);
     for block in &blocks {
         meta_fill::stages(&mut units, block, cards.deciding.scatter_max_chunks)?;
     }
@@ -636,7 +634,7 @@ impl Pending {
             boxable: true,
             note: None,
             team: None,
-            warp: None,
+            warp: false,
             group: None,
             auto_set: None,
             exports_block: true,
@@ -653,20 +651,38 @@ fn single_step(ctx: *mut Ctx, step: &Member, width: IndexWidth) -> Result<OneSte
     })
 }
 
-/// Writes one pending unit for every target of the request: its walk once, then per target its writer unit, its box and its text.
+/// Writes one pending unit for every target of the request: its walk once, then per target its writer unit, its box and its text. A
+/// unit written as a warp per lane takes the launch its writer answered: its stage block states the team, and the record of its
+/// target the block.
 fn write(
     ctx: *mut Ctx,
     request: &KernelRequest,
     cards: &Cards,
-    pending: Pending,
+    pending: &mut Pending,
 ) -> Result<UnitAnswer, Refusal> {
     let (walk, digest) = canonical(ctx, &pending.member, request.kernel_index_width()?)?;
+    let texts = vec![write_target(ctx, request, cards, pending, walk)?];
     // the form only this library's target writes, for the record of its target
-    let own_form = pending.warp.as_ref().map(warp::Warp::own_form);
-    let texts = vec![write_target(ctx, request, cards, &pending, walk)?];
+    let mut own_form = None;
+    if pending.warp {
+        let team = texts[0].facts.team.ok_or_else(|| {
+            fault(format!(
+                "the writer answered no team for the warp unit {}",
+                pending.member.name
+            ))
+        })?;
+        own_form = Some(OwnForm {
+            block: team.block,
+            lanes: team.lanes,
+            warps: team.warps,
+        });
+        if let Some(note) = pending.note.as_mut() {
+            warp::state_team(note, team);
+        }
+    }
     let defines = fast_entry_defines(
         request.settings.fast_entries,
-        texts.iter().map(|t| t.text.as_str()),
+        texts.iter().map(|t| &t.facts),
     );
     let (meta, contraction) = meta_fill::unit(&meta_fill::Parts {
         ctx,
@@ -674,7 +690,7 @@ fn write(
         card: &cards.deciding,
         image: cards.target.image(),
         artifact: cards.artifact.as_deref(),
-        pending: &pending,
+        pending: &*pending,
         walk,
         digest: &digest,
         typed: &typed_walk(ctx, walk)?,
@@ -695,19 +711,23 @@ fn write(
     })
 }
 
-/// The macro a device text gates its fast entry points behind.
-const FAST_ENTRIES_MACRO: &str = "HAWK_FAST_ENTRIES";
-
-/// The defines the settings put on the compile of a unit's texts: the fast-entry macro once for each text that gates code behind
-/// it, when the build asks for the fast entries.
-fn fast_entry_defines<'a>(asked: bool, texts: impl Iterator<Item = &'a str>) -> Vec<String> {
+/// The defines the settings put on the compile of a unit's texts: each macro a writer states a fast entry of a text is built under,
+/// once, when the build asks for the fast entries.
+fn fast_entry_defines<'a>(asked: bool, facts: impl Iterator<Item = &'a Facts>) -> Vec<String> {
+    let mut defines: Vec<String> = vec![];
     if !asked {
-        return vec![];
+        return defines;
     }
-    texts
-        .filter(|text| text.contains(FAST_ENTRIES_MACRO))
-        .map(|_| format!("{FAST_ENTRIES_MACRO}=1"))
-        .collect()
+    for gate in facts
+        .flat_map(|f| [&f.persist_gate, &f.range_gate])
+        .flatten()
+    {
+        let define = format!("{gate}=1");
+        if !defines.contains(&define) {
+            defines.push(define);
+        }
+    }
+    defines
 }
 
 /// The text of one pending unit for one target, from its walk: the writer unit, its thread box and the target's writer.
@@ -756,17 +776,12 @@ fn write_target(
     {
         unit.form = Form::Once;
     }
-    if let Some(warp) = &pending.warp {
-        warp.shape(&mut unit);
+    if pending.warp {
+        warp::shape(&mut unit);
     }
     if pending.boxable {
-        let walked = unit
-            .walk
-            .as_ref()
-            .ok_or_else(|| fault("a unit without a walk"))?;
         let box_lanes = cards.target.box_lanes();
-        unit.thread_box =
-            boxed::thread_box(ctx, request, &pending.member.sinks, walked, box_lanes)?;
+        unit.thread_box = boxed::thread_box(ctx, request, &pending.member.sinks, box_lanes)?;
     }
     survives_the_wire(&unit)?;
     let json = with_facts(&unit, request.own_facts()?)?;
@@ -852,7 +867,7 @@ fn run_stores_name_planes(request: &KernelRequest, units: &[UnitAnswer]) -> Resu
 
 /// The bytes of the address type the request's units are compiled with: 8 when the request states `index_width` 64, else the width
 /// `rcore::integers::address_bits_for` states for the largest element count the request names (a plane's extents with its axes,
-/// the lane space, or the steps of a launch). A request that states 32 while a count needs 64 is refused, naming that count.
+/// the sample space, or the steps of a launch). A request that states 32 while a count needs 64 is refused, naming that count.
 fn address_bytes(request: &KernelRequest) -> Result<i32, Refusal> {
     let product = |extents: &mut dyn Iterator<Item = i64>| {
         extents.fold(1u64, |count, e| {
@@ -874,7 +889,7 @@ fn address_bytes(request: &KernelRequest) -> Result<i32, Refusal> {
         None => 0,
     };
     let counts = planes.chain([
-        ("lane space".to_string(), lanes),
+        ("sample space".to_string(), lanes),
         ("steps".to_string(), steps),
     ]);
     let (largest_of, largest) = counts.max_by_key(|(_, count)| *count).unwrap_or_default();
@@ -1190,7 +1205,7 @@ fn unit_of(request: &KernelRequest, member: &Member, walk: Walk, cards: &Cards) 
         scalar: request.precision,
         kind: Kind {
             guard: request.kind.guard.clone(),
-            lanes: request.kind.lanes.is_some(),
+            samples: request.kind.samples.is_some(),
             sink: request.kind.sink.clone(),
         },
         form: Form::Plain,
@@ -1275,13 +1290,18 @@ mod tests {
 
     #[test]
     fn the_fast_entry_setting_defines_the_macro_for_exactly_the_texts_that_gate_on_it() {
-        let gated = "#ifndef HAWK_FAST_ENTRIES\n#define HAWK_FAST_ENTRIES 0\n#endif";
+        let gate = Some("HAWK_FAST_ENTRIES".to_string());
+        let gated = Facts {
+            persist_gate: gate.clone(),
+            range_gate: gate,
+            ..Facts::default()
+        };
         assert_eq!(
-            fast_entry_defines(true, [gated].into_iter()),
+            fast_entry_defines(true, [&gated].into_iter()),
             vec!["HAWK_FAST_ENTRIES=1".to_string()]
         );
-        assert!(fast_entry_defines(false, [gated].into_iter()).is_empty());
-        assert!(fast_entry_defines(true, ["int k;"].into_iter()).is_empty());
+        assert!(fast_entry_defines(false, [&gated].into_iter()).is_empty());
+        assert!(fast_entry_defines(true, [&Facts::default()].into_iter()).is_empty());
     }
 
     #[test]

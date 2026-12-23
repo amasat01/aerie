@@ -15,5 +15,8 @@ aether_contract = { path = "../../aether/rs/contract" }
 aether_writers = { path = "../../aether/rs/writers" }
 toolkit = { path = "../components/toolkit" }
 
+[dev-dependencies]
+aerie_embedded_c = { path = "../backends/embedded_c" }
+
 [lints]
 workspace = true

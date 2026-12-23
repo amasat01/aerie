@@ -193,7 +193,7 @@ fn the_entry_of_every_text_takes_the_planes_the_description_states_a_caller_bind
         .find(|c| c.name == "square_over_c_host")
         .unwrap();
     let answer = typed::lowered_after(&call, &|members| {
-        let kind = r#"{"guard":"Default","active_set":false,"lanes":{"bits":64,"prefix":false},"sink":"Plain"}"#;
+        let kind = r#"{"guard":"Default","active_set":false,"samples":{"bits":64,"prefix":false},"sink":"Plain"}"#;
         members.retain(|(name, _)| name != "kind");
         members.push(("kind".into(), aether_contract::json::Contract::parse(kind).unwrap().0));
     })

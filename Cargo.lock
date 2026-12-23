@@ -108,6 +108,7 @@ version = "0.0.1"
 dependencies = [
  "aerie_cpu",
  "aerie_cuda",
+ "aerie_embedded_c",
  "aerie_lowering",
  "aether_contract",
  "aether_writers",

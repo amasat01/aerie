@@ -270,7 +270,7 @@ closed! {
 closed! {
     /// What the unit of a stage ranges over.
     pub enum StageSpace {
-        /** The lanes of the launch. */ Lanes = 0 => "EG_STAGE_LANES",
+        /** The samples of the launch. */ Samples = 0 => "EG_STAGE_SAMPLES",
         /** The run, once, after the cells it reads are folded. */ Run = 1 => "EG_STAGE_RUN",
         /** The keys of a keyed plane, once each, after the plane is folded. */ Keys = 2 => "EG_STAGE_KEYS",
     }
@@ -280,14 +280,14 @@ closed! {
     pub enum TeamGrid {
         /** Lanes. */ Lanes = 0 => "EG_GRID_LANES",
         /** Keys of a keyed plane. */ Keys = 1 => "EG_GRID_KEYS",
-        /** Lane chunks of an ordered scatter. */ Chunks = 2 => "EG_GRID_CHUNKS",
+        /** Sample chunks of an ordered scatter. */ Chunks = 2 => "EG_GRID_CHUNKS",
         /** The cells of the scatter's target. */ Targets = 3 => "EG_GRID_TARGETS",
     }
 }
 closed! {
     /// What one slice of a team plane stands for.
     pub enum PlaneUnit {
-        /** One per lane. */ Lane = 0 => "EG_UNIT_LANE",
+        /** One per sample. */ Sample = 0 => "EG_UNIT_SAMPLE",
         /** One per key. */ Key = 1 => "EG_UNIT_KEY",
         /** Chunks times the cells of a target. */ Target = 2 => "EG_UNIT_TARGET",
         /** One for the whole launch. */ Once = 3 => "EG_UNIT_ONCE",
@@ -297,7 +297,7 @@ closed! {
     /// Which lanes make up one group.
     pub enum GroupMembership {
         /** Consecutive lanes, a fixed number of them. */ Count = 0 => "EG_GROUP_COUNT",
-        /** All lanes along named lane axes. */ Axes = 1 => "EG_GROUP_AXES",
+        /** All lanes along named sample axes. */ Axes = 1 => "EG_GROUP_AXES",
         /** The lanes whose key is equal. */ Key = 2 => "EG_GROUP_KEY",
     }
 }
@@ -318,8 +318,8 @@ closed! {
 closed! {
     /// The shape of a plane the runtime makes.
     pub enum PlaneLayout {
-        /** `(per_lane * units,)`. */ Flat = 0 => "EG_LAYOUT_FLAT",
-        /** `(per_lane, units)`. */ PlaneMajor = 1 => "EG_LAYOUT_PLANE_MAJOR",
+        /** `(size * units,)`. */ Flat = 0 => "EG_LAYOUT_FLAT",
+        /** `(size, units)`. */ PlaneMajor = 1 => "EG_LAYOUT_PLANE_MAJOR",
     }
 }
 closed! {
@@ -341,7 +341,7 @@ closed! {
 closed! {
     /// The batch a steps-reverse row is measured in.
     pub enum StepsRegime {
-        /** The sample count. */ Lanes = 0 => "EG_REGIME_LANES",
+        /** The sample count. */ Samples = 0 => "EG_REGIME_SAMPLES",
         /** The samples per resident thread. */ PerResident = 1 => "EG_REGIME_PER_RESIDENT",
     }
 }
@@ -368,11 +368,11 @@ pub const SLOT_FLAGS: [(u32, &str); 5] = [
 pub const SLOT_PRIOR: u32 = 1 << 0;
 /// The flag of a lookup slot that is a parameter read at index 0 only: its gradient is the sum over samples into that one cell.
 pub const SLOT_PARAM_PLANE: u32 = 1 << 1;
-/// The flag of a parameter plane with no lane axis.
+/// The flag of a parameter plane with no sample axis.
 pub const SLOT_SHARED: u32 = 1 << 3;
 /// The flag of a written plane the runtime zeroes before the run (an accumulate target): its handle counts the plane's own elements.
 pub const SLOT_ZEROED: u32 = 1 << 4;
-/// The slot flag of a matrix plane the unit reads only at lane indices.
+/// The slot flag of a matrix plane the unit reads only at sample indices.
 pub const SLOT_GATHER: u32 = 1 << 2;
 /// The flag bits of a unit record, with the header's macro names.
 pub const UNIT_FLAGS: [(u32, &str); 2] = [
@@ -426,7 +426,7 @@ record! {
         pub dtype: WireDtype,
         /// An adjoint plane sized like this lookup slot.
         pub like_slot: Option<usize>,
-        /// The lane axes a gathered matrix varies along (one flag per axis); the slot is gathered when present.
+        /// The sample axes a gathered matrix varies along (one flag per axis); the slot is gathered when present.
         pub gather: Option<Vec<bool>>,
         /// The extents of one sample's component; the rank is its length.
         pub shape: Vec<i64>,
@@ -460,7 +460,7 @@ record! {
     }
 }
 record! {
-    /// A plane of winner lanes: for each element of another plane, the lane whose value a minimum or maximum taken in lane order
+    /// A plane of winner lanes: for each element of another plane, the sample whose value a minimum or maximum taken in sample order
     /// kept, as an unsigned lane number, all ones for none. Stated in the answer's JSON only, like `Counted`.
     pub struct Ranked {
         /// The slot of the plane of lanes.
@@ -522,7 +522,7 @@ impl Wire for Cell {
     }
 }
 record! {
-    /// A plane keyed by kept lane axes, owned by the runtime between stages.
+    /// A plane keyed by kept sample axes, owned by the runtime between stages.
     pub struct Keyed {
         /// The entries of one key's payload.
         pub width: i64,
@@ -551,8 +551,8 @@ record! {
         pub keyed: Option<usize>,
         /// With unit target: the slot whose cells the slices stand for.
         pub target_slot: Option<usize>,
-        /// The elements of one slice.
-        pub per_lane: i64,
+        /// The elements of one slice (a slice per sample, key, target or launch, as `unit` states).
+        pub size: i64,
         /// The value at the start of every run, read only when `fill_promised`.
         pub fill: i64,
         /// The plane's name.
@@ -575,7 +575,7 @@ record! {
         pub special32: f64,
         /// Special functions at 64 bits.
         pub special64: f64,
-        /// Plane reads at the lane index.
+        /// Plane reads at the sample index.
         pub loads: f64,
         /// Reads at a computed index.
         pub gathers: f64,
@@ -800,7 +800,7 @@ record! {
         pub starts_slot: Option<usize>,
         /// The bytes of all scratch entries of one group, local and held by the runtime alike.
         pub scratch_bytes: i64,
-        /// An axes group: the indices of the launch's lane axes that span a group.
+        /// An axes group: the indices of the launch's sample axes that span a group.
         pub axes: Vec<usize>,
         /// The scratch entries: the authored planes in declaration order, then the work arrays in node order.
         pub scratch: Vec<GroupScratch>,
@@ -907,8 +907,8 @@ pub const GEMM_TRANS_B: u32 = 1 << 1;
 pub const GEMM_TRANS_C: u32 = 1 << 2;
 /// The flag of a product that adds into C.
 pub const GEMM_ACCUMULATE: u32 = 1 << 3;
-/// An extent that is the run's lane count over the record's `lane_fanin`.
-pub const GEMM_PER_LANE: i64 = -1;
+/// An extent that is the run's sample count over the record's `sample_fanin`.
+pub const GEMM_PER_SAMPLE: i64 = -1;
 record! {
     /// One matrix product of a gemm unit over three of its slots, as stored shapes.
     pub struct GemmCall {
@@ -938,8 +938,8 @@ record! {
     /// The matrix products a unit that is one dense contraction is, stated beside its kernel, which it still carries in full: a
     /// host plan runs the kernel's own loop and a device plan the products.
     pub struct Gemm {
-        /// The other operand's free extent: a `GEMM_PER_LANE` extent is the run's lane count over it; 0: none.
-        pub lane_fanin: i64,
+        /// The other operand's free extent: a `GEMM_PER_SAMPLE` extent is the run's sample count over it; 0: none.
+        pub sample_fanin: i64,
         /// The products, run in order.
         pub calls: Vec<GemmCall>,
     }

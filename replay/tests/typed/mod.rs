@@ -270,6 +270,47 @@ pub fn run_on(
     // a request for an id no library here serves is lowered by the host library, which must refuse it
     let target = served_by(&request.target);
     let own_facts = facts_stating(target, arch);
+    let ctx = loaded(call);
+    let text = request.to_json();
+    let done = match target {
+        Target::Host => aerie_lowering::lower::lower(&aerie_cpu_lib::Cpu, ctx, &text, &own_facts),
+        Target::Device => {
+            aerie_lowering::lower::lower(&aerie_cuda_lib::Cuda, ctx, &text, &own_facts)
+        }
+    };
+    // SAFETY: `ctx` is not used again.
+    unsafe { rx_ctx_free(ctx) };
+    done.map_err(|why| why.reason)
+}
+
+/// What the embedded-c library answers to the call, asked for the machine answer `machine` that library gave: the request of the
+/// call for the host with its target and machine replaced, the facts derived from the machine as the door derives them.
+pub fn run_embedded(call: &Call, machine: &Json) -> Result<KernelAnswer, String> {
+    let Json::Obj(mut members) = Contract::parse(&request_for(call, Target::Host, false).to_json())
+        .expect("the request text")
+        .0
+    else {
+        panic!("{}: the request is an object", call.name);
+    };
+    members.retain(|(name, _)| name != "target" && name != "machine");
+    members.push(("target".into(), Json::Str("embedded-c".into())));
+    members.push(("machine".into(), machine.clone()));
+    let facts = aerie_lowering::tool::facts_for(&aerie_embedded_c_lib::CBackend, machine)
+        .unwrap_or_else(|why| panic!("embedded-c facts: {why:?}"));
+    let ctx = loaded(call);
+    let done = aerie_lowering::lower::lower(
+        &aerie_embedded_c_lib::CBackend,
+        ctx,
+        &Json::Obj(members).to_text(),
+        &facts,
+    );
+    // SAFETY: `ctx` is not used again.
+    unsafe { rx_ctx_free(ctx) };
+    done.map_err(|why| why.reason)
+}
+
+/// A fresh context holding the nodes of the call's dump.
+fn loaded(call: &Call) -> *mut raptor_ir::Ctx {
     let ctx = rx_ctx_new();
     // SAFETY: `ctx` is the live context just made; the dump and the handle buffer outlive the calls.
     let loaded = unsafe {
@@ -285,16 +326,7 @@ pub fn run_on(
         )
     };
     assert_eq!(loaded, RX_OK, "{}: the dump loads", call.name);
-    let text = request.to_json();
-    let done = match target {
-        Target::Host => aerie_lowering::lower::lower(&aerie_cpu_lib::Cpu, ctx, &text, &own_facts),
-        Target::Device => {
-            aerie_lowering::lower::lower(&aerie_cuda_lib::Cuda, ctx, &text, &own_facts)
-        }
-    };
-    // SAFETY: `ctx` is not used again.
-    unsafe { rx_ctx_free(ctx) };
-    done.map_err(|why| why.reason)
+    ctx
 }
 
 /// The answer of the library of the call's target to the call. `exports_block` asks for the self-check block in the unit texts, as a text compiled alone does.

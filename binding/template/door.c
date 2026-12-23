@@ -2723,7 +2723,7 @@ static PyObject* node_dict(const PlaneList* known, const struct eg_graph_node* n
             "has_baseline", n->has_baseline ? Py_True : Py_False, "max_iters",
             (long long)n->max_iters, "cell_index", (long long)n->cell_index, "n_plans", n->n_plans,
             "launch", n->launch, "plane_names", names, "plane_dtype", dtype, "plane_ndim", ndim,
-            "plane_shape", shape, "side", n->side, "lanes", (long long)n->lanes);
+            "plane_shape", shape, "side", n->side, "n_samples", (long long)n->n_samples);
     Py_XDECREF(unit);
     Py_XDECREF(planes);
     Py_XDECREF(access);

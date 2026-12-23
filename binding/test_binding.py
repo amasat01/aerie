@@ -43,10 +43,10 @@ not_run = []
 
 # a typed host unit of the probe expression: well formed, so its refusals are the writers' own
 UNIT = {
-    "v": 2,
+    "v": 3,
     "name": "axpb",
     "scalar": "Float64",
-    "kind": {"guard": "Default", "lanes": False, "sink": "Plain"},
+    "kind": {"guard": "Default", "samples": False, "sink": "Plain"},
     "form": "Plain",
     "sinks": [3],
     "walk": {
@@ -228,7 +228,7 @@ done.append("new_loop: several lists, optional nodes, integers; its operands and
 param = c.make("Param", "f64", [], None, [], "(('name', 'v'), ('access', 'read'))")
 fn = c.new(
     "Function",
-    "(('name', 'ident'), ('scope', 'lane'), ('params', (#0, )), ('body', #1), ('natives', ()), "
+    "(('name', 'ident'), ('scope', 'sample'), ('params', (#0, )), ('body', #1), ('natives', ()), "
     "('jvp', None), ('vjp', ()), "
     "('returns', TensorType(shape=(), dtype='f64', tag=None)))",
     [param, param],
@@ -286,7 +286,7 @@ def update_of(**fields):
 
 
 assert c.compensates(update_of(op="add", summation="compensated"))
-assert not c.compensates(update_of(op="add", order="lane")) and not c.compensates(
+assert not c.compensates(update_of(op="add", order="sample")) and not c.compensates(
     update_of(op="store")
 )
 assert not c.compensates(update_of(op="add", summation="plain")) and not c.compensates(
@@ -1019,10 +1019,10 @@ assert c.fold_rolled(vec3, 2, "auto") is False
 raises(ValueError, lambda: c.fold_rolled(sum3, None, "auto"), "fold_rolled: auto with no threshold")
 done.append("fold_exceeds, fold_rolled: n > limit, the form words, a refusal with no threshold")
 
-# ---- the key run of a keyed sink: a constant key is one run over all the lanes ----
+# ---- the key run of a keyed sink: a constant key is one run over all the samples ----
 keyed = list(expanded[1:4])
-assert c.lanes_key_run_in_kernel(keyed, keyed[0], 32, 1024) == ("proven", 32, True)
-done.append("lanes_key_run_in_kernel: a constant key is proven over the whole run")
+assert c.key_run_in_kernel(keyed, keyed[0], 32, 1024) == ("proven", 32, True)
+done.append("key_run_in_kernel: a constant key is proven over the whole run")
 
 # ---- warp uniformity: a lane index differs across a warp, a constant does not ----
 lane = c.make("SampleIndex", "i32", [], None, [], "()")

@@ -108,7 +108,7 @@ fn the_scan_sees_a_number_constant_with_a_machine_word_and_not_a_text_or_a_plain
     assert!(machine_constant("const WARP_SUM: &str = \"warp_sum\";").is_none());
     assert!(machine_constant("const OTHER: i64 = 5;").is_none());
     assert!(machine_constant("const SLOT_PARAM_PLANE: u32 = 1 << 1;").is_none());
-    assert!(machine_constant("const GEMM_PER_LANE: i64 = -1;").is_none());
+    assert!(machine_constant("const GEMM_PER_SAMPLE: i64 = -1;").is_none());
     assert!(machine_constant("    let warp = 32;").is_none());
 }
 

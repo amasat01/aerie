@@ -3,9 +3,9 @@
 use crate::image::{command_of_request, form_of};
 use aerie_lowering::facts::{CardSet, FusionRow};
 use aerie_lowering::lower::card::{
-    box_lanes, card_json, defect, number, positive, setting_names, steps_reverse, team_threads,
-    text, wide_form_names, wide_thresholds, BuildNumbers, ContractionRoute, TargetCards, WarpForm,
-    WideLimits, BOX_LANES_MAX,
+    box_lane_count, box_lanes, card_json, defect, number, positive, setting_names, steps_reverse,
+    team_threads, text, wide_form_names, wide_thresholds, BuildNumbers, ContractionRoute,
+    TargetCards, WarpForm, WideLimits,
 };
 use aerie_lowering::lower::image::ImageCommand;
 use aerie_lowering::lower::request::{KernelRequest, Keys};
@@ -47,16 +47,17 @@ impl DeviceCard {
                 row_scalars: self.wide_rows.iter().map(|row| row.dtype.clone()).collect(),
                 slice_min: Some(self.slice_min),
                 forced: false,
+                tile_bytes: Some(self.tile_bytes),
             }),
         }
     }
 }
 
 /// The device build card of `docs`.
-pub fn device_build_of(docs: &CardSet) -> Result<DeviceCard, Refusal> {
+pub fn device_build_of(docs: &CardSet, box_lanes_max: i64) -> Result<DeviceCard, Refusal> {
     let file = "cuda_build.json";
-    let card =
-        device_build(&docs.text(file).map_err(fault)?).map_err(|why| defect(docs, file, why))?;
+    let card = device_build(&docs.text(file).map_err(fault)?, box_lanes_max)
+        .map_err(|why| defect(docs, file, why))?;
     Ok(card)
 }
 
@@ -277,7 +278,7 @@ fn box_contraction(json: &Json) -> Result<Vec<(String, String)>, Refusal> {
 }
 
 /// The `rows` of the device's thread box: `cc`, `device` and `dtype` and, each optional, `lanes`, `contraction` and `tile`.
-fn box_rows(json: &Json) -> Result<Vec<BoxRow>, Refusal> {
+fn box_rows(json: &Json, box_lanes_max: i64) -> Result<Vec<BoxRow>, Refusal> {
     let Json::Arr(items) = json else {
         return Err(fault(
             "facts: cuda_build.json: thread_box rows is not a list",
@@ -293,12 +294,18 @@ fn box_rows(json: &Json) -> Result<Vec<BoxRow>, Refusal> {
                 dtype: text(&mut keys, "dtype")?,
                 lanes: keys
                     .opt("lanes")
-                    .map(|n| match n.int() {
-                        Some(n) if (2..=BOX_LANES_MAX).contains(&n) => Ok(n),
-                        _ => Err(fault("facts: cuda_build.json: a thread box row's lanes is not a lane count from 2 to 16")),
+                    .map(|n| {
+                        box_lane_count(
+                            n,
+                            box_lanes_max,
+                            "facts: cuda_build.json: a thread box row's lanes",
+                        )
                     })
                     .transpose()?,
-                contraction: keys.opt("contraction").map(|c| route(c, "a row's")).transpose()?,
+                contraction: keys
+                    .opt("contraction")
+                    .map(|c| route(c, "a row's"))
+                    .transpose()?,
                 tile: keys.opt("tile").map(box_tile).transpose()?,
             };
             if !BOX_SCALARS.contains(&row.dtype.as_str()) {
@@ -618,7 +625,7 @@ fn wide_forms_of(top: &mut Keys, file: &str) -> Result<Vec<String>, Refusal> {
 }
 
 /// Reads the text of the device build card (`cuda_build.json`).
-pub fn device_build(text: &str) -> Result<DeviceCard, Refusal> {
+pub fn device_build(text: &str, box_lanes_max: i64) -> Result<DeviceCard, Refusal> {
     let file = "cuda_build.json";
     let card = card_json(text, file)?;
     let mut top = Keys::of(&card, "device build card")?;
@@ -673,9 +680,9 @@ pub fn device_build(text: &str) -> Result<DeviceCard, Refusal> {
             regs_column: number(&mut fold, "regs_column")?,
             residency_regs: number(&mut fold, "residency_regs")?,
         },
-        box_lanes: box_lanes(&lanes_of_box, "cuda_build.json")?,
+        box_lanes: box_lanes(&lanes_of_box, "cuda_build.json", box_lanes_max)?,
         box_contraction: box_contraction(boxes.req("contraction")?)?,
-        box_rows: box_rows(boxes.req("rows")?)?,
+        box_rows: box_rows(boxes.req("rows")?, box_lanes_max)?,
         slice_min: number(&mut wide, "slice_min")?,
         team_min: number(&mut wide, "team_min")?,
         tile_bytes: number(&mut wide, "tile_bytes")?,
@@ -752,7 +759,7 @@ impl DeviceCards {
     /// # Errors
     /// Refuses a card that does not match its schema, a setting the card does not allow, and facts that name no architecture.
     pub fn of_request(docs: &CardSet, request: &KernelRequest) -> Result<DeviceCards, Refusal> {
-        let card = device_build_of(docs)?;
+        let card = device_build_of(docs, request.build_writers()?.own_box_lanes_max)?;
         if let Some(bounds) = request.settings.launch_bounds {
             card.check_launch_bounds(bounds)?;
         }
@@ -802,31 +809,25 @@ impl TargetCards for DeviceCards {
         };
         Some(self.card.contraction_route(&self.arch, name))
     }
-    fn warp_form(&self, scalar: Scalar) -> Option<WarpForm> {
-        let name = match scalar {
-            Scalar::Float32 => "float32",
-            _ => "float64",
-        };
+    fn warp_form(&self, _scalar: Scalar) -> Option<WarpForm> {
         Some(WarpForm {
-            card_row: self.card.wide_rows.iter().any(|row| row.dtype == name),
             warp_size: self.card.warp_size,
             slice_min: self.card.slice_min,
             team_min: self.card.team_min,
-            tile_bytes: self.card.tile_bytes,
         })
     }
     fn image(&self) -> Option<&ImageCommand> {
         self.image.as_ref()
     }
     fn fusion_row(&self, request: &KernelRequest, docs: &CardSet) -> Result<FusionRow, Refusal> {
-        crate::fusion::device_row(&self.arch, request.precision, docs)
+        crate::fusion::device_row(&self.card, &self.arch, request.precision, docs)
     }
     fn dispatch_costs(
         &self,
         request: &KernelRequest,
         docs: &CardSet,
     ) -> Result<Option<DispatchCosts>, Refusal> {
-        let row = crate::fusion::device_row(&self.arch, request.precision, docs)?;
+        let row = crate::fusion::device_row(&self.card, &self.arch, request.precision, docs)?;
         Ok(Some(DispatchCosts {
             launch_us: row.launch_us,
             plane_us_per_byte: row.plane_us_per_byte,
@@ -840,11 +841,12 @@ mod tests {
     //! The wide class of a device architecture is the measured class nearest its hardware.
     use super::*;
     use crate::device_state::Stated;
+    use aerie_lowering::backend::Backend;
     use aerie_lowering::facts::answer_over;
 
     /// The shipped device card.
     fn shipped() -> DeviceCard {
-        device_build(crate::testing::text("cuda_build.json")).unwrap()
+        device_build(crate::testing::text("cuda_build.json"), 16).unwrap()
     }
 
     /// Oracle: the old rule of the warp form: a float32 row always, a float64 row only where the architecture's FP64 rate is at least
@@ -881,7 +883,7 @@ mod tests {
         ] {
             let broken = text.replacen(rows, bad, 1);
             assert_ne!(broken, text);
-            let Err(refused) = device_build(&broken) else {
+            let Err(refused) = device_build(&broken, 16) else {
                 panic!("{bad} was read");
             };
             assert!(refused.reason.contains(why), "{bad}: {}", refused.reason);
@@ -1023,7 +1025,7 @@ mod tests {
         assert!(text.contains(old), "the shipped card holds {old}");
         let stated = [("cuda_build.json".to_string(), text.replacen(old, new, 1))];
         let docs = CardSet::new(crate::testing::variant(&stated));
-        device_build(&docs.text("cuda_build.json").unwrap()).unwrap()
+        device_build(&docs.text("cuda_build.json").unwrap(), 16).unwrap()
     }
 
     /// Oracle: a launch needs threads a multiple of the warp size (32) and threads times blocks at most the resident threads of
@@ -1067,7 +1069,7 @@ mod tests {
     fn a_device_card_without_the_linalg_dimension_is_refused_by_name() {
         let text = crate::testing::text("cuda_build.json").to_string();
         assert!(text.contains("\"linalg_max_dim\": 32,"));
-        let why = device_build(&text.replacen("\"linalg_max_dim\": 32,", "", 1)).unwrap_err();
+        let why = device_build(&text.replacen("\"linalg_max_dim\": 32,", "", 1), 16).unwrap_err();
         assert!(why.reason.contains("linalg_max_dim"), "{}", why.reason);
     }
 
@@ -1099,7 +1101,8 @@ mod tests {
 
     #[test]
     fn a_device_facts_answer_naming_an_unknown_architecture_is_refused_by_name() {
-        let request = device_request(r#"{"device_arch": "cuda"}"#.into());
+        let writer = crate::Cuda.writer().facts().unwrap().to_text();
+        let request = device_request(format!(r#"{{"writer": {writer}, "device_arch": "cuda"}}"#));
         let Err(why) = DeviceCards::of_request(&CardSet::new(crate::DOCUMENTS), &request) else {
             panic!("an architecture that is not one was taken");
         };
