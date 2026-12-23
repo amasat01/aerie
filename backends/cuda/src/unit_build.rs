@@ -223,9 +223,9 @@ fn report_with_limit_check(report: Option<&J>, launch: Option<&J>) -> J {
             wire::s("the local memory limit was not checked: no assembler figure exists"),
         )]),
     )]);
-    let mut members: Vec<(&str, J)> = report
-        .map(|r| r.obj().iter().map(|(k, v)| (&**k, v.clone())).collect())
-        .unwrap_or_default();
+    let mut members: Vec<(&str, J)> = report.map_or_else(Vec::new, |r| {
+        r.obj().iter().map(|(k, v)| (&**k, v.clone())).collect()
+    });
     members.push(("checks", skipped));
     wire::obj(members)
 }

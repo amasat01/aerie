@@ -65,6 +65,7 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
         text(&unit, "h").ok_or_else(|| refuse("build: the unit text has no h"))?,
     );
     audited(&unit, source, header, name)?;
+    clean(source, header, name)?;
     let profile = Profile::of(machine)?;
     profile.check(&unit, name)?;
     let key = text(machine, "key").unwrap_or("");
@@ -180,6 +181,19 @@ fn audited(unit: &Json, source: &str, header: &str, name: &str) -> Result<(), Re
         }
     }
     Ok(())
+}
+
+/// Refuses a text in which the C writer's audit finds a form it bans. The build reads the audit again on the very text it
+/// publishes: the digest a report states is the report's own word, and a text changed together with its digest would carry it.
+fn clean(source: &str, header: &str, name: &str) -> Result<(), Refusal> {
+    let hits = writer_c::audit::audit(source, header, name);
+    if hits.is_empty() {
+        return Ok(());
+    }
+    Err(refuse(format!(
+        "{name}: the text holds a form the C writer's audit refuses, so it is not the text the C writer wrote; build that text:\n{}",
+        hits.join("\n")
+    )))
 }
 
 /// The argv of the check compile under each dialect, the card's with its `{std}` place filled: a card that states no such place

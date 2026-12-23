@@ -152,6 +152,31 @@ fn a_text_with_a_banned_form_and_the_report_of_another_text_is_refused() {
 }
 
 #[test]
+fn a_text_with_a_banned_form_and_its_own_digest_stated_is_refused_by_the_audit_of_the_build() {
+    let Some((machine, root)) = bench("restated") else {
+        return common::skipped(None, "the machine has no C compiler");
+    };
+    let [(name, text), _] = written_pair(&machine);
+    let forged = source_with(&text, "extern volatile int forged_flag;\n");
+    let digest = codec::sha256::hex(forged.get("c").and_then(Json::str).unwrap().as_bytes());
+    let report = text.get("report").unwrap();
+    let audit = report.get("audit").unwrap();
+    let stated = with_member(audit.get("sha256").unwrap(), "c", &Json::Str(digest));
+    let report = with_member(report, "audit", &with_member(audit, "sha256", &stated));
+    let restated = with_member(&forged, "report", &report).to_text();
+    let why = build_of(&machine, &name, &restated, &root).expect_err(
+        "a text with a banned form is built when its report states the text's own digest",
+    );
+    assert!(
+        why.contains(&format!(
+            "{name}: the text holds a form the C writer's audit refuses"
+        )),
+        "{why}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_text_changed_by_one_byte_after_its_audit_is_refused() {
     let Some((machine, root)) = bench("stale") else {
         return common::skipped(None, "the machine has no C compiler");

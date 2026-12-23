@@ -1327,7 +1327,7 @@ static PyObject* tuple_of_int64(const int64_t* values, int32_t count)
     return tuple;
 }
 
-/* array_layout(array, stream=None): what the array's DLPack tensor states, without taking it,
+/* array_layout(array[, stream]): what the array's DLPack tensor states, without taking it,
  * the array asked to export itself with `stream` when one is given: `data` (the
  * address of the first element: the tensor's pointer plus its byte offset), `shape`,
  * `strides` in elements (None when the array is compact in C order), `dtype` as (code, bits,
