@@ -26,8 +26,7 @@ fn main() {
     let manifest = aerie_manifest::manifest::read(&here).unwrap_or_else(|why| panic!("{why}"));
     let rows = manifest
         .get("targets")
-        .map(codec::json::J::arr)
-        .unwrap_or_default();
+        .map_or_else(Default::default, codec::json::J::arr);
     let [row] = rows else {
         panic!(
             "the embedded-c manifest states one target; it states {}",

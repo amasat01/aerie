@@ -608,7 +608,7 @@ fn no_cell_of_the_caller_surface_is_one_a_target_keeps_between_its_stages() {
                 .collect();
             if let Some(Json::Obj(targets)) = shown.get("targets") {
                 for (_, target) in targets {
-                    let own = target.get("plan").map(cells_of).unwrap_or_default();
+                    let own = target.get("plan").map_or_else(Default::default, cells_of);
                     internal.extend(own.into_iter().filter(|c| c.1).map(|c| c.0));
                 }
             }

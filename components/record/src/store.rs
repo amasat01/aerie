@@ -719,8 +719,7 @@ fn sibling(folder: &Path, what: &str) -> PathBuf {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let name = folder
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     folder.with_file_name(format!(".{name}.{}.{count}.{what}", std::process::id()))
 }
@@ -813,8 +812,7 @@ impl Draft {
         )?);
         let suffix = linked
             .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
+            .map_or_else(Default::default, |e| format!(".{}", e.to_string_lossy()));
         let library = format!("{name}{suffix}");
         let answer = value.get("answer").ok_or_else(|| bad("answer"))?;
         let mut units = answered_units(answer)?;

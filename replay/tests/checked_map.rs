@@ -89,8 +89,7 @@ fn a_caller_map_unit_declares_the_fault_cells_and_states_their_slot() {
         ] {
             let stated = description
                 .get(member)
-                .map(Json::to_text)
-                .unwrap_or_default();
+                .map_or_else(Default::default, Json::to_text);
             assert!(!stated.contains("active_fault"), "{member}: {stated}");
         }
     }

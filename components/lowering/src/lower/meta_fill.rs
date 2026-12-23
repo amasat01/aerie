@@ -1095,7 +1095,7 @@ fn state_keyed_outputs(units: &mut [UnitAnswer], listing: usize, block: &StageBl
         let written: Vec<String> = units
             .iter()
             .find(|u| u.meta.name == stage.kernel)
-            .map(|u| {
+            .map_or_else(Default::default, |u| {
                 let slots = &u.meta.body.slots;
                 let outputs = slots.iter().filter(|s| {
                     // a scratch plane the runtime owns is no output of the kernel
@@ -1104,8 +1104,7 @@ fn state_keyed_outputs(units: &mut [UnitAnswer], listing: usize, block: &StageBl
                         && !block.team_planes.iter().any(|p| p.name == s.name)
                 });
                 outputs.map(|s| s.name.clone()).collect()
-            })
-            .unwrap_or_default();
+            });
         let meta = &mut units[listing].meta;
         for name in written {
             let at = slot_at(&meta.body.slots, &name);

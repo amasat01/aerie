@@ -66,9 +66,10 @@ fn built_libraries() -> [PathBuf; 2] {
         for line in messages.lines() {
             let message = codec::json::parse(line).unwrap();
             let target = message.get("target");
-            let kinds = target
-                .map(|t| t.get("kind").map(codec::json::J::strs).unwrap_or_default())
-                .unwrap_or_default();
+            let kinds = target.map_or_else(Default::default, |t| {
+                t.get("kind")
+                    .map_or_else(Default::default, codec::json::J::strs)
+            });
             if message.get("reason").and_then(codec::json::J::str) == Some("compiler-artifact")
                 && target
                     .and_then(|t| t.get("name"))
@@ -78,8 +79,7 @@ fn built_libraries() -> [PathBuf; 2] {
             {
                 let files = message
                     .get("filenames")
-                    .map(codec::json::J::strs)
-                    .unwrap_or_default();
+                    .map_or_else(Default::default, codec::json::J::strs);
                 found.extend(files.into_iter().filter(|file| {
                     std::path::Path::new(file)
                         .extension()

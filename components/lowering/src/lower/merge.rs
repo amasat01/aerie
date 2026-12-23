@@ -145,17 +145,14 @@ fn without_scratch(value: &J, scratch: &[String]) -> J {
 /// Takes from the surface the cells only the stages of `own`'s text pass between themselves (`internal`): they are the text's, not
 /// the caller's.
 fn drop_cells_between_stages(surface: &mut [(String, J)], own: &J) {
-    let between: Vec<&str> = own
-        .get("cells")
-        .map(|cells| {
-            cells
-                .obj()
-                .iter()
-                .filter(|(_, cell)| cell.get("internal").is_some())
-                .map(|(name, _)| &**name)
-                .collect()
-        })
-        .unwrap_or_default();
+    let between: Vec<&str> = own.get("cells").map_or_else(Default::default, |cells| {
+        cells
+            .obj()
+            .iter()
+            .filter(|(_, cell)| cell.get("internal").is_some())
+            .map(|(name, _)| &**name)
+            .collect()
+    });
     for (name, member) in surface {
         if let (true, J::Obj(cells)) = (name == "cells", member) {
             cells

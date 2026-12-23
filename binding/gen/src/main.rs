@@ -1517,8 +1517,7 @@ fn door_text(path: &str) -> Result<String, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let folder = std::path::Path::new(path)
         .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_default();
+        .map_or_else(Default::default, std::path::Path::to_path_buf);
     let mut all = text.clone();
     for line in text.lines() {
         if let Some(name) = line
@@ -1694,7 +1693,9 @@ fn check(hsrc: &str, tdir: &str, genfile: &str, ext: &str, door: Option<(String,
             ok = false
         }
     };
-    let door_header = door.as_ref().map(|(h, _)| h.clone()).unwrap_or_default();
+    let door_header = door
+        .as_ref()
+        .map_or_else(Default::default, |(h, _)| h.clone());
     let (fresh, nwrap, nstmts) =
         match door_text(&door_header).and_then(|text| generate(hsrc, &text)) {
             Ok(x) => x,

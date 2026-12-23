@@ -144,18 +144,15 @@ fn door_planes_of(
             .unwrap()
             .0;
         let names = |member: &str| -> Vec<String> {
-            parsed
-                .get(member)
-                .map(|list| {
-                    list.arr()
-                        .iter()
-                        .map(|item| match item.arr() {
-                            [_, plane] => plane.str().unwrap_or_default().to_string(),
-                            _ => item.str().unwrap_or_default().to_string(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+            parsed.get(member).map_or_else(Default::default, |list| {
+                list.arr()
+                    .iter()
+                    .map(|item| match item.arr() {
+                        [_, plane] => plane.str().unwrap_or_default().to_string(),
+                        _ => item.str().unwrap_or_default().to_string(),
+                    })
+                    .collect()
+            })
         };
         let (stated, door) = (names("arg_spec"), names("door_made"));
         made.extend(door.clone());

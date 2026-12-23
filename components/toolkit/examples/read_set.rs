@@ -114,7 +114,10 @@ fn said(messages: &str, metadata: &str) -> Result<Said, String> {
     let mut packages: BTreeMap<&str, (String, PathBuf)> = BTreeMap::new();
     // the prefix cargo puts before each line it prints of a build script run, `[<name> <version>] `
     let mut prefixes: BTreeMap<String, String> = BTreeMap::new();
-    for package in metadata.get("packages").map(J::arr).unwrap_or_default() {
+    for package in metadata
+        .get("packages")
+        .map_or_else(Default::default, J::arr)
+    {
         let folder = text(package, "manifest_path").and_then(|path| Path::new(path).parent());
         if let (Some(id), Some(name), Some(folder)) =
             (text(package, "id"), text(package, "name"), folder)
@@ -160,7 +163,9 @@ fn said(messages: &str, metadata: &str) -> Result<Said, String> {
                     .push((name.clone(), folder.clone(), PathBuf::from(out)));
             }
             Some("compiler-artifact") => {
-                let files = message.get("filenames").map(J::strs).unwrap_or_default();
+                let files = message
+                    .get("filenames")
+                    .map_or_else(Default::default, J::strs);
                 said.files.extend(
                     files
                         .into_iter()
@@ -169,8 +174,7 @@ fn said(messages: &str, metadata: &str) -> Result<Said, String> {
                 let kinds = message
                     .get("target")
                     .and_then(|target| target.get("kind"))
-                    .map(J::strs)
-                    .unwrap_or_default();
+                    .map_or_else(Default::default, J::strs);
                 if kinds.iter().any(|kind| kind == "custom-build")
                     && matches!(message.get("fresh"), Some(J::Bool(false)))
                 {
