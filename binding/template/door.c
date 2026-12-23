@@ -113,6 +113,7 @@
     X(eg_stream_new)                                                                               \
     X(eg_stream_free)                                                                              \
     X(eg_stream_sync)                                                                              \
+    X(eg_stream_blocked)                                                                           \
     X(eg_event_new)                                                                                \
     X(eg_event_free)                                                                               \
     X(eg_event_record)                                                                             \
@@ -3015,6 +3016,19 @@ static PyObject* m_stream_sync(PyObject* self, PyObject* args)
     Py_RETURN_NONE;
 }
 
+/* stream_blocked(): whether a stream capture on the context's device keeps the calling thread's
+ * stream from taking work at this moment. Asking queues nothing; a host context answers False. */
+static PyObject* m_stream_blocked(PyObject* self, PyObject* args)
+{
+    Door* d         = (Door*)self;
+    int32_t blocked = 0;
+    if (!PyArg_ParseTuple(args, "") || !door_ready(d))
+        return NULL;
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_blocked(d->ctx, &blocked))) < 0)
+        return NULL;
+    return PyBool_FromLong(blocked);
+}
+
 static PyObject* m_sync(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
@@ -5013,6 +5027,7 @@ static PyObject* m_launch_recipe_free(PyObject* self, PyObject* args)
     A(stream_new)                                                                                  \
     A(stream_free)                                                                                 \
     A(stream_sync)                                                                                 \
+    A(stream_blocked)                                                                              \
     A(event_new)                                                                                   \
     A(event_free)                                                                                  \
     A(event_record)                                                                                \

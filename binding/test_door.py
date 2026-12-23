@@ -2457,6 +2457,8 @@ def check_device_streams(door, done, raises):
     door.stream_use(stream)
     door.stream_sync(stream)
     door.stream_use(0)  # the context's own stream again
+    # no capture can hold a host context's work back
+    assert door.stream_blocked() is False
     # a device context's stream is a word of its driver, never the host's -1
     assert door.stream == door.ctx_info()["stream"] != -1, door.stream
     door.stream_free(stream)
