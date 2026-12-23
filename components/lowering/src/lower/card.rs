@@ -78,24 +78,24 @@ pub struct BuildNumbers {
     pub tile_min: i64,
     /// The largest tile of an interchanged loop, in samples.
     pub tile_max: i64,
-    /// Whether the target runs the loops of a kernel interchanged across lanes (the lane loop inside each trip); a target that
-    /// runs one sample at a time states false, and its wide values are never placed in scratch planes for the sake of the lanes.
+    /// Whether the target runs the loops of a kernel interchanged across samples (the sample loop inside each trip); a target that
+    /// runs one sample at a time states false, and its wide values are never placed in scratch planes for the sake of the samples.
     pub interchanges_loops: bool,
-    /// Whether the target runs the lanes of a launch one after another in sample order: an accumulate of the ordered contract is
+    /// Whether the target runs the samples of a launch one after another in sample order: an accumulate of the ordered contract is
     /// then its plain accumulate and is not cut into the stages of the ordered scatter.
-    pub serial_lanes: bool,
+    pub serial_samples: bool,
     /// The widest matrix one thread holds.
     pub linalg_max_dim: i64,
     /// The largest extent a team of threads works on.
     pub linalg_team_max_dim: i64,
-    /// The factorisations a warp takes per lane at the architecture the build is for: empty for the host's own card; the device's
+    /// The factorisations a warp takes per sample at the architecture the build is for: empty for the host's own card; the device's
     /// rows with a double row kept only where the architecture's FP64 rate is at least `1 / linalg_fast_fp64` of its FP32 rate.
     pub warp_entries: Vec<WarpEntry>,
     /// The lanes of a warp, for a build that has a device target; none for the host's own card.
     pub warp_size: Option<i64>,
     /// The samples one row of a reduction over samples stands for.
     pub cells_row: i64,
-    /// The most chunks of an ordered scatter a launch splits the lanes into.
+    /// The most chunks of an ordered scatter a launch splits the samples into.
     pub scatter_max_chunks: i64,
     /// The team of each stage of an ordered scatter.
     pub scatter_threads: i64,

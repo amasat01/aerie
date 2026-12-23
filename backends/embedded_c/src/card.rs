@@ -150,7 +150,7 @@ pub fn host_build(text: &str, box_lanes_max: i64) -> Result<BuildNumbers, Refusa
         tile_max: number(&mut lanes, "tile_max")?,
         // a C unit writes one sample at a time: its loops run in the order the kernel states
         interchanges_loops: false,
-        serial_lanes: true,
+        serial_samples: true,
         linalg_max_dim: number(&mut top, "linalg_max_dim")?,
         linalg_team_max_dim: number(&mut top, "linalg_team_max_dim")?,
         warp_entries: vec![],

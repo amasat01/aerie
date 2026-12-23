@@ -149,7 +149,7 @@ pub fn host_build(text: &str, box_lanes_max: i64) -> Result<BuildNumbers, Refusa
         tile_min: number(&mut lanes, "tile_min")?,
         tile_max: number(&mut lanes, "tile_max")?,
         interchanges_loops: true,
-        serial_lanes: false,
+        serial_samples: false,
         linalg_max_dim: number(&mut top, "linalg_max_dim")?,
         linalg_team_max_dim: number(&mut top, "linalg_team_max_dim")?,
         warp_entries: vec![],

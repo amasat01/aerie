@@ -563,7 +563,7 @@ fn a_plane_the_request_states_a_broadcast_pattern_for_is_a_gathered_slot_with_th
 }
 
 #[test]
-fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_lane_axis() {
+fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_sample_axis() {
     // each kernel of the working-set oracle that reads a matrix plane `A`, asked with no pattern and with one flag per sample axis
     for name in ["mv_small", "solve3", "mm_rolled", "inv_det"] {
         let (ctx, sink) = kernel_named(name);
@@ -595,7 +595,7 @@ fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_la
 /// Oracle: the requests hawk sends for three kernels over a grid of two sample axes (a: 3, b: 4), captured with their dumps in
 /// `tests/data/broadcast_table_cases.json`: `bcast_two` reads a table of scalars the caller gives along `a` only (pattern
 /// [true, false], payload []), `vec_two` a table of three components given the same way (payload [3]), and `shared_two` a table
-/// with no pattern, one table for every lane.
+/// with no pattern, one table for every sample.
 #[test]
 fn a_table_of_scalars_with_a_stated_pattern_and_payload_is_a_gathered_lookup_and_no_other_table_is()
 {

@@ -836,7 +836,7 @@ assert bounded.field_ints("bounds") == (0, 3)
 done.append("field_pairs: kept axes with absent parts, the empty tuple, bare names refused")
 
 # ---- is_per_key: the kept axes of a value per key, the empty tuple for a value per run,
-# None for a value per lane ----
+# None for a value per sample ----
 keyed_sum = c.new(
     "ReduceSamples",
     "(('op', 'sum'), ('value', #0), ('key', #1), ('count', #1), ('kept', (('a', 3),)))",
@@ -849,7 +849,7 @@ assert c.is_per_key(c.make_op("div", [keyed_sum, whole_run_sum], "")) == (("a", 
 assert c.is_per_key(whole_run_sum) == ()
 assert c.is_per_key(c.make_op("mul", [keyed_sum, x], "")) is None
 assert c.is_per_key(one) is None
-done.append("is_per_key: the kept axes, none for a value per run, None for a value per lane")
+done.append("is_per_key: the kept axes, none for a value per run, None for a value per sample")
 
 # ---- the names the wings own ----
 special = c.wing_names("SPECIAL_KINDS")
@@ -1024,13 +1024,13 @@ keyed = list(expanded[1:4])
 assert c.key_run_in_kernel(keyed, keyed[0], 32, 1024) == ("proven", 32, True)
 done.append("key_run_in_kernel: a constant key is proven over the whole run")
 
-# ---- warp uniformity: a lane index differs across a warp, a constant does not ----
-lane = c.make("SampleIndex", "i32", [], None, [], "()")
+# ---- warp uniformity: a sample index differs across a warp, a constant does not ----
+sample = c.make("SampleIndex", "i32", [], None, [], "()")
 one_i = c.make("Const", "i32", [], None, [], "(('literal', 1),)")
-lane_sink = c.make("Assign", "i32", [], None, [lane], "(('name', 'o'),)")
-assert c.lanes_warp_uniform([lane_sink], 32, [lane, one_i]) == (False, True)
-assert c.lanes_warp_uniform([lane_sink], None, [lane, one_i]) == (False, True)
-done.append("lanes_warp_uniform: a lane index is not uniform, a constant is, with or without run")
+sample_sink = c.make("Assign", "i32", [], None, [sample], "(('name', 'o'),)")
+assert c.lanes_warp_uniform([sample_sink], 32, [sample, one_i]) == (False, True)
+assert c.lanes_warp_uniform([sample_sink], None, [sample, one_i]) == (False, True)
+done.append("lanes_warp_uniform: a sample index is not uniform, a constant is, with or without run")
 
 # ---- wide placement: a wide value stored whole to a mutable is placed in its plane ----
 wide_in = [c.make("Leaf", "f64", [100], None, [], LEAF % n) for n in ("wa", "wb")]
@@ -1120,7 +1120,7 @@ comp_sinks = [
     c.make("Assign", "f64", [], None, [x], comp_out),
     c.make("Assign", "f64", [], None, [x], comp_out.replace("'out'", "'out_comp'")),
 ]
-# the one output besides "out_comp" is "out"; an assignment commits to the lane's own column
+# the one output besides "out_comp" is "out"; an assignment commits to the sample's own column
 assert c.split_compensated_target("compensated", "out_comp", None, "", comp_sinks) == ("out", True)
 assert c.split_compensated_target("compensated", "out_comp", "out", "", comp_sinks) == ("out", True)
 assert c.split_compensated_target("plain", "out_comp", None, "", comp_sinks) is None

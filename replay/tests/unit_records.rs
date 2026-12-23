@@ -445,7 +445,7 @@ fn the_reverse_a_recorded_graph_takes_of_a_keyed_store_is_a_cut_unit_that_links_
         .unwrap_or_else(|| panic!("no step reverse in {:?}", names(&answer)))
         .meta
         .clone();
-    // the reverse's own winners: one stage claims the lanes, one gives the cotangents, and the unit that lists them has no entry
+    // the reverse's own winners: one stage claims the samples, one gives the cotangents, and the unit that lists them has no entry
     assert!(lister.stages.len() >= 2, "{:?}", names(&answer));
     let slot = |name: &str| lister.body.slots.iter().position(|s| s.name == name);
     let finished = lister
@@ -466,8 +466,8 @@ fn the_reverse_a_recorded_graph_takes_of_a_keyed_store_is_a_cut_unit_that_links_
 }
 
 #[test]
-fn a_plane_of_winner_lanes_is_stated_once_beside_the_plane_it_ranks_in_each_unit_that_lists_it() {
-    // the reverse of a keyed store ranks the lanes that stored into `y`; its two stages both list the ranking, and a plane the
+fn a_plane_of_winner_samples_is_stated_once_beside_the_plane_it_ranks_in_each_unit_that_lists_it() {
+    // the reverse of a keyed store ranks the samples that stored into `y`; its two stages both list the ranking, and a plane the
     // stages read and write under two roles is still one ranking
     let answer = answer("keyed_store_reversed_host");
     let ranked = |meta: &UnitMeta| {
@@ -490,7 +490,7 @@ fn a_plane_of_winner_lanes_is_stated_once_beside_the_plane_it_ranks_in_each_unit
 }
 
 /// Oracle: the fixture's request declares `bar_y_winner` a `Uint32` plane, the unsigned plane of the 32-bit index width its kernel
-/// has (it states none); all ones is 2^32 - 1, the lane number no lane has.
+/// has (it states none); all ones is 2^32 - 1, the sample number no sample has.
 #[test]
 fn a_winner_plane_is_stated_unsigned_in_the_slot_the_scratch_plane_and_the_description_with_an_all_ones_fill(
 ) {
@@ -627,14 +627,14 @@ fn a_block_sums_factor_planes_over_a_callers_map_start_at_zero_and_without_one_p
 }
 
 /// The line `name` of the fixture lowered for a kernel that states the index width `bits`: the request states `index_width`, and
-/// at 64 a line whose uint32 nodes and slots are all lane numbers (`lane_numbers`: its winner planes and the nodes that compute
+/// at 64 a line whose uint32 nodes and slots are all sample numbers (`sample_numbers`: its winner planes and the nodes that compute
 /// them) states them as the unsigned plane of 64 bits, as the front end types them for such a kernel.
-fn lowered_at_index_width(name: &str, lane_numbers: bool, bits: u32) -> KernelAnswer {
+fn lowered_at_index_width(name: &str, sample_numbers: bool, bits: u32) -> KernelAnswer {
     let call = typed::calls()
         .into_iter()
         .find(|call| call.name == name)
         .unwrap_or_else(|| panic!("{name} is not a line of the fixture"));
-    let call = if bits == 64 && lane_numbers {
+    let call = if bits == 64 && sample_numbers {
         typed::retyped(&call, "uint32", "uint64")
     } else {
         call
@@ -664,10 +664,10 @@ fn build_defines(answer: &KernelAnswer) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Oracle: the specification of the integer table and of the address width: a kernel of index width 64 holds lane numbers in uint64
+/// Oracle: the specification of the integer table and of the address width: a kernel of index width 64 holds sample numbers in uint64
 /// planes filled with all ones (64 one bits, which the wire's signed 64-bit fill reads as -1) and counts its finished samples in a
 /// uint64 cell; its units have 8-byte addresses, which the build states as `RAPTOR_ADDRESS_BITS=64` (the define the backend passes
-/// as `-D`), so no lane number past 2^32 wraps. At index width 32 the planes are uint32, the addresses 4 bytes, and no such define.
+/// as `-D`), so no sample number past 2^32 wraps. At index width 32 the planes are uint32, the addresses 4 bytes, and no such define.
 #[test]
 fn a_kernel_of_index_width_64_lowers_to_uint64_winner_and_finish_planes_in_units_of_8_byte_addresses_built_with_the_wide_define(
 ) {
@@ -676,9 +676,10 @@ fn a_kernel_of_index_width_64_lowers_to_uint64_winner_and_finish_planes_in_units
         (32, WireDtype::Uint32, i64::from(u32::MAX), 4),
     ] {
         let (mut winners, mut planes, mut counters) = (0, 0, 0);
-        // the walker's uint32 slot counts the branch mix, which is no lane number
-        for (name, lane_numbers) in [("keyed_store_reversed_host", true), ("walker_host", false)] {
-            let answer = lowered_at_index_width(name, lane_numbers, bits);
+        // the walker's uint32 slot counts the branch mix, which is no sample number
+        for (name, sample_numbers) in [("keyed_store_reversed_host", true), ("walker_host", false)]
+        {
+            let answer = lowered_at_index_width(name, sample_numbers, bits);
             for unit in &answer.units {
                 let meta = &unit.meta;
                 assert_eq!(meta.address_bytes, bytes, "{} at {bits}", meta.name);

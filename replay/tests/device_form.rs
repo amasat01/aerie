@@ -1,4 +1,4 @@
-//! The cut of a kernel is made once and is the shared description; a form only the device writes (a warp per lane) is applied by the
+//! The cut of a kernel is made once and is the shared description; a form only the device writes (a warp per sample) is applied by the
 //! device library to its own text, whatever other libraries share the build.
 #![allow(
     clippy::unwrap_used,
@@ -62,7 +62,7 @@ fn a_request_stating_writers_or_companions_is_refused_by_the_member() {
     }
 }
 
-/// The plain wide kernel the fixture lowers for the device, which the device writes as a warp per lane when it is alone.
+/// The plain wide kernel the fixture lowers for the device, which the device writes as a warp per sample when it is alone.
 const KERNEL: &str = "fill_mask_device";
 
 /// What the library of `target` answers to the kernel, as the library of a build beside a host (`beside`) or of its own.
@@ -507,7 +507,7 @@ fn covered_by(team_lanes: i64, team_warps: i64, samples: i64) -> i64 {
     (samples + per_block - 1) / per_block * per_block
 }
 
-/// A unit written as a warp per lane states, in the record of its target and in the stage of its meta, the one team its text was
+/// A unit written as a warp per sample states, in the record of its target and in the stage of its meta, the one team its text was
 /// written for, and the launch the door derives from the meta covers every sample the caller binds.
 #[test]
 fn the_team_a_warp_text_was_written_for_is_the_team_of_its_stage_and_of_its_target_and_covers_the_samples(
@@ -568,7 +568,7 @@ fn the_team_a_warp_text_was_written_for_is_the_team_of_its_stage_and_of_its_targ
     }
     assert!(
         warp_units > 0,
-        "a call of the fixture is written as a warp per lane"
+        "a call of the fixture is written as a warp per sample"
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

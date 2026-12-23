@@ -20,8 +20,8 @@ const SENTENCES: [(&str, &str, &str); 14] = [
     ),
     (
         "group.rs",
-        "state the key as a per-lane array",
-        "state the key as a per-lane plane",
+        "state the key as a per-sample array",
+        "state the key as a per-sample plane",
     ),
     (
         "group.rs",
@@ -70,8 +70,8 @@ const SENTENCES: [(&str, &str, &str); 14] = [
     ),
     (
         "stages.rs",
-        "the winner array of {ranked} holds lane numbers",
-        "the winner plane of {ranked} holds lane numbers",
+        "the winner array of {ranked} holds sample numbers",
+        "the winner plane of {ranked} holds sample numbers",
     ),
     (
         "stages.rs",

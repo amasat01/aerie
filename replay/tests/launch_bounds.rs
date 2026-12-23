@@ -1,4 +1,4 @@
-//! Launch bounds the request states meet the block the warp form fixes: a unit written as a warp per lane has its block fixed by the
+//! Launch bounds the request states meet the block the warp form fixes: a unit written as a warp per sample has its block fixed by the
 //! warp form, so a stated bound is refused by name there; a unit that keeps its wide values in the thread keeps the stated bound,
 //! which reaches the entry's prologue and the launch.
 #![allow(
@@ -24,13 +24,13 @@ fn lowered_with_bounds(wide_form: WideForm) -> Result<KernelAnswer, String> {
 }
 
 #[test]
-fn launch_bounds_on_a_unit_the_lowering_writes_as_a_warp_per_lane_are_refused_naming_the_unit() {
-    // the automatic choice turns the device-only kernel into a warp per lane, as the explicit team form does
+fn launch_bounds_on_a_unit_the_lowering_writes_as_a_warp_per_sample_are_refused_naming_the_unit() {
+    // the automatic choice turns the device-only kernel into a warp per sample, as the explicit team form does
     for form in [WideForm::Auto, WideForm::Team] {
         let why =
-            lowered_with_bounds(form).expect_err("a stated bound on a warp per lane is refused");
+            lowered_with_bounds(form).expect_err("a stated bound on a warp per sample is refused");
         assert!(
-            why.contains("launch_bounds (128, 4): 'fill_mask' is written as a warp per lane, whose block the warp form fixes")
+            why.contains("launch_bounds (128, 4): 'fill_mask' is written as a warp per sample, whose block the warp form fixes")
                 && why.contains("drop launch_bounds or state wide_form='thread'"),
             "{form:?}: {why}"
         );

@@ -164,7 +164,7 @@ pub(super) fn slots(
                             request
                                 .sample_space
                                 .iter()
-                                .any(|lane| lane.label.as_deref() == Some(axis.label.as_str()))
+                                .any(|sample| sample.label.as_deref() == Some(axis.label.as_str()))
                         })
                 })
                 && !shared.contains(&s.name)
@@ -273,20 +273,20 @@ fn payload_of_table(request: &KernelRequest, name: &str) -> Option<Vec<i64>> {
 
 /// The keep mask of a gathered slot, one flag per sample axis, and none for a slot that is not gathered. A compact matrix (a rank-2
 /// per-sample plane) is gathered when the request states a broadcast pattern for it, and also when the walk reads it only through a gather
-/// with no pattern stated: that is the caller's full per-lane matrix, which varies along every axis. A table (a LOOKUP that is
+/// with no pattern stated: that is the caller's full per-sample matrix, which varies along every axis. A table (a LOOKUP that is
 /// neither shared nor a parameter plane) of scalars is gathered only by a stated pattern and a stated empty payload: with either
-/// missing, or with components, it is read as one table for every lane. A gathered slot never states less.
+/// missing, or with components, it is read as one table for every sample. A gathered slot never states less.
 fn gather_mask(
     compact_matrix: bool,
     scalar_table: bool,
     patterns: &[(String, Vec<bool>)],
     (name, primal): (&str, &str),
     read_through_a_gather: bool,
-    lane_axes: usize,
+    sample_axes: usize,
 ) -> Option<Vec<bool>> {
     if compact_matrix {
         pattern_of(patterns, name, primal)
-            .or_else(|| read_through_a_gather.then(|| vec![true; lane_axes]))
+            .or_else(|| read_through_a_gather.then(|| vec![true; sample_axes]))
     } else if scalar_table {
         pattern_of(patterns, name, primal)
     } else {
@@ -295,7 +295,7 @@ fn gather_mask(
 }
 
 /// The lookup or wide input slot a gradient slot is sized like: the accumulated output the request states as the gradient of a
-/// plane the unit reads by index, whatever the lane count.
+/// plane the unit reads by index, whatever the sample count.
 fn like_slot(request: &KernelRequest, typed: &Walk, at: usize) -> Option<usize> {
     let slot = &typed.slots[at];
     let plane = request.derived_from(&slot.name, RelationKind::Gradient)?;
@@ -350,7 +350,7 @@ pub(super) fn plane_axes(typed: &Walk, slots: &[m::Slot]) -> Vec<m::PlaneAxes> {
     found
 }
 
-/// The device threads of one block: the block the writer answered for a unit it wrote as a warp per lane, else the request's
+/// The device threads of one block: the block the writer answered for a unit it wrote as a warp per sample, else the request's
 /// launch bounds, else 0 for the runtime's choice. No recording states it: the old build's sidecars hold no block.
 fn block_threads(parts: &Parts) -> i64 {
     match parts.texts.iter().find_map(|text| text.facts.team) {
@@ -378,7 +378,7 @@ pub(super) fn mark_set(launch: &mut m::Launch, request: &KernelRequest, slots: &
 
 /// The launch record: the group, the boxes and the slots of the index maps the unit runs over.
 fn launch(parts: &Parts, slots: &[m::Slot]) -> m::Launch {
-    // a later stage that runs on a team runs over its blocks, not over the caller's lanes: its space is one axis with
+    // a later stage that runs on a team runs over its blocks, not over the caller's samples: its space is one axis with
     // neither label nor extent
     let anonymous = [SampleAxis {
         label: None,
@@ -1089,7 +1089,7 @@ fn state_keyed_outputs(units: &mut [UnitAnswer], listing: usize, block: &StageBl
             .and_then(|t| t.keys.as_ref())
             .filter(|k| !k.keyed.axes.is_empty())
         else {
-            // a sum over every lane keeps no axis: one key, an output with no named axes
+            // a sum over every sample keeps no axis: one key, an output with no named axes
             continue;
         };
         let written: Vec<String> = units
@@ -1383,7 +1383,7 @@ mod tests {
         assert_eq!(units[0].meta.body.slots[axes.slot].name, "out");
         assert_eq!(axes.labels, [Some("a".into()), Some("b".into())]);
         assert_eq!(axes.extents, [2, -1]);
-        // a sum over every lane keeps no axis, and the door refuses named axes of none
+        // a sum over every sample keeps no axis, and the door refuses named axes of none
         let mut whole = block.clone();
         for stage in &mut whole.stages {
             if let Some(grid) = stage.team.as_mut().and_then(|t| t.keys.as_mut()) {
@@ -1632,8 +1632,8 @@ mod tests {
         gemm_plan(&found).expect("a product")
     }
 
-    /// Oracle: the product the old route planned for `contract_staged` (the plane counted by the launch is the lane-major operand,
-    /// so A is it, stored (8, lanes / 6) and read transposed; B is `w`, stored (8, 6); C is `y`, (lanes / 6, 6)), over six lanes
+    /// Oracle: the product the old route planned for `contract_staged` (the plane counted by the launch is the sample-major operand,
+    /// so A is it, stored (8, samples / 6) and read transposed; B is `w`, stored (8, 6); C is `y`, (samples / 6, 6)), over six samples
     /// per slot.
     #[test]
     fn a_contraction_with_a_plane_counted_by_the_launch_states_one_per_sample_extent_and_the_fan_in(

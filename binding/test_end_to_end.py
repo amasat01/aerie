@@ -74,8 +74,8 @@ def data_of(capsule):
     return ManagedTensor.from_address(get(capsule, b"dltensor_versioned")).data
 
 
-def lanes(capsule, count):
-    """Return the float64 memory of a plane's DLPack capsule as a ctypes array of `count` lanes.
+def samples(capsule, count):
+    """Return the float64 memory of a plane's DLPack capsule as a ctypes array of `count` samples.
 
     The array reads and writes the plane's own memory and is valid while the capsule is alive.
     """
@@ -95,13 +95,13 @@ def run_through_runtime(o, lib, library, unit):
     # the unit's slots in its meta order: y (written), a, b
     planes = [door.plane_new([count], 2, 64, flags=o.EG_PLANE_ZERO) for _ in range(3)]
     capsules = [door.plane_dlpack(plane, (1, 0)) for plane in planes]
-    y_lanes, a_lanes, b_lanes = (lanes(capsule, count) for capsule in capsules)
+    y_samples, a_samples, b_samples = (samples(capsule, count) for capsule in capsules)
     for i in range(count):
-        a_lanes[i], b_lanes[i] = a_values[i], b_values[i]
+        a_samples[i], b_samples[i] = a_values[i], b_values[i]
     plan = door.plan_new(loaded, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, count)
     door.bind(plan, [0, 1, 2], planes)
     assert door.launch(plan) >= 1
-    assert list(y_lanes) == [a + b for a, b in zip(a_values, b_values)], list(y_lanes)
+    assert list(y_samples) == [a + b for a, b in zip(a_values, b_values)], list(y_samples)
 
     # an array that exports DLPack states its layout without being taken as a plane
     class Exporter:
@@ -115,14 +115,14 @@ def run_through_runtime(o, lib, library, unit):
     assert layout["device"][0] == 1 and layout["read_only"] is False, layout
     # a kernel that finishes nothing, takes no steps and picks no branch has no counter to read
     assert door.plan_counters(plan) == {"finished": None, "steps": None, "mix": ()}
-    # the same range in two even parts runs every lane once: the values are those of the whole range
+    # the same range in two even parts runs every sample once: the values of the whole range
     for i in range(count):
-        y_lanes[i] = 0.0
+        y_samples[i] = 0.0
     serial, compensated = o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED
     halves = door.plan_new(loaded, serial, compensated, count, split_evenly=2)
     door.bind(halves, [0, 1, 2], planes)
     assert door.launch(halves) >= 1
-    assert list(y_lanes) == [a + b for a, b in zip(a_values, b_values)], list(y_lanes)
+    assert list(y_samples) == [a + b for a, b in zip(a_values, b_values)], list(y_samples)
     try:
         door.plan_new(
             loaded, serial, compensated, count, part_base=[0], part_count=[count], split_evenly=2
@@ -135,10 +135,10 @@ def run_through_runtime(o, lib, library, unit):
 
 
 def run_over_caller_map(o, c, lib, machine, make_nodes, folder, done):
-    """Build y = a + b over a set of lanes the caller lists and load it (a checked unit is not
+    """Build y = a + b over a set of samples the caller lists and load it (a checked unit is not
     refused), run it with every word in range, then with one word outside the samples.
 
-    The oracle is plain Python: a listed lane holds a + b, any other lane stays zero. The launch
+    The oracle is plain Python: a listed sample holds a + b, any other sample stays zero. The launch
     with a word outside answers FAULT, and the reason names the unit and the word.
     """
     count = 8
@@ -192,14 +192,14 @@ def run_over_caller_map(o, c, lib, machine, make_nodes, folder, done):
             elif name == "active_count":
                 ctypes.c_uint32.from_address(data_of(capsule)).value = len(words)
             elif name in values:
-                lanes(capsule, count)[:] = values[name]
+                samples(capsule, count)[:] = values[name]
         run = door.plan_new(loaded, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, count)
         door.bind(run, bound, planes)
         if then is not None:
             # the bind checks the words it sees: a word written after it is for the generated read
             (ctypes.c_int64 * len(words)).from_address(data_of(views["active_map"][1]))[:] = then
         door.launch(run)
-        return list(lanes(views["y"][1], count))
+        return list(samples(views["y"][1], count))
 
     inside = launched([7, 5, 3, 1])
     expected = [values["a"][i] + values["b"][i] if i in (7, 5, 3, 1) else 0.0 for i in range(count)]
@@ -218,13 +218,13 @@ def run_over_caller_map(o, c, lib, machine, make_nodes, folder, done):
 
 
 def run_over_caller_map_on_card(o, c, cuda, answered, make_nodes, folder, done):
-    """Build y = a + b for the card over a set of lanes the caller lists, in 32- and 64-bit map
+    """Build y = a + b for the card over a set of samples the caller lists, in 32- and 64-bit map
     words, and launch it on device 0 with every word in range, then with one word outside the
     samples written after the bind.
 
-    The oracle is NumPy: a listed lane holds a + b, any other lane stays zero. A word outside the
-    samples answers FAULT naming the map's slot and the word; its lane is skipped and the other
-    listed lanes are written.
+    The oracle is NumPy: a listed sample holds a + b, any other stays zero. A word outside the
+    samples answers FAULT naming the map's slot and the word; its sample is skipped and the other
+    listed samples are written.
     """
     count = 8
     root = tempfile.mkdtemp(prefix="aerie_map_card_")
@@ -324,7 +324,7 @@ def run_over_caller_map_on_card(o, c, cuda, answered, make_nodes, folder, done):
             assert np.array_equal(y, expected(words)), (y, expected(words))
         done.append(
             f"end to end: a {bits}-bit map word outside the samples on the card answers FAULT "
-            "naming the map's slot and the word; its lane is skipped, the others are written"
+            "naming the map's slot and the word; its sample is skipped, the others are written"
         )
     door.ctx_free()
 

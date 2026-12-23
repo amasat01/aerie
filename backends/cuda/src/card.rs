@@ -121,7 +121,7 @@ pub struct DeviceCard {
     pub linalg_team_max_dim: i64,
     /// The most FP32 lanes per FP64 lane a device may have for a double warp row to be taken.
     pub linalg_fast_fp64: i64,
-    /// The factorisations a warp takes per lane.
+    /// The factorisations a warp takes per sample.
     pub linalg_warp_entries: Vec<WarpEntry>,
     /// The threads of the block of a stage that only copies operands into team scratch.
     pub copy_threads: i64,
@@ -129,7 +129,7 @@ pub struct DeviceCard {
     pub team_threads: i64,
     /// The threads of a team for a larger matrix.
     pub team_threads_large: i64,
-    /// The most chunks of an ordered scatter a launch splits the lanes into.
+    /// The most chunks of an ordered scatter a launch splits the samples into.
     pub scatter_max_chunks: i64,
     /// The team of each stage of an ordered scatter.
     pub scatter_threads: i64,
@@ -499,7 +499,7 @@ impl DeviceCard {
             tile_min: self.tile_min,
             tile_max: self.tile_max,
             interchanges_loops: true,
-            serial_lanes: false,
+            serial_samples: false,
             linalg_max_dim: self.linalg_max_dim,
             linalg_team_max_dim: self.linalg_team_max_dim,
             warp_entries: self

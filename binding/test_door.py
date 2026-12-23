@@ -446,7 +446,7 @@ def check_gemm(door, done, raises):
         "tb": (o.EG_GEMM_TRANS_B, (3, 5), (4, 5), (3, 4)),
         "tc": (o.EG_GEMM_TRANS_C, (3, 5), (5, 4), (4, 3)),
         "all": (7, (5, 3), (4, 5), (4, 3)),
-        "lane": (0, (3, 5), (5, 4), (3, 4)),  # columns are n_samples / sample_fanin: 12 / 3
+        "sample": (0, (3, 5), (5, 4), (3, 4)),  # columns are n_samples / sample_fanin: 12 / 3
         "wide": (0, (3, 5), (5, 4), (3, 4)),
     }
     for bits, base, dtype in ((64, 0x30, np.float64), (32, 0x40, np.float32)):
@@ -1297,7 +1297,7 @@ def check_graph_members_and_plan_reads(door, done, raises):
     assert node["plane_shape"] == ((1,),)
     assert node["side"] == o.EG_GSIDE_HOST and node["n_samples"] == 1, node
     done.append(
-        "graph_describe: a launch node names its planes, their dtype and shape, its side and lanes"
+        "graph_describe: a launch node names its planes, their dtype and shape, its side, samples"
     )
 
     # a host graph holds a table for a runtime of the caller's, only of HOST_TEAM launches
@@ -1595,18 +1595,18 @@ def check_fork_and_cond(door, done, raises):
         door.graph_free(graph)
     done.append("record_cond_begin: a WHILE with max_iters stops after that many passes")
 
-    # cell_index and baseline: the test reads lanes[2], then count[0] against base[1]
-    lane_array = np.array([9, 9, 0, 9], dtype=np.int32)
-    lane_plane = door.plane_wrap(lane_array)
+    # cell_index and baseline: the test reads samples[2], then count[0] against base[1]
+    sample_array = np.array([9, 9, 0, 9], dtype=np.int32)
+    sample_plane = door.plane_wrap(sample_array)
     out, (src, dst) = cells(11, 0)
     door.record_begin()
-    door.record_cond_begin(o.EG_COND_IF, lane_plane, cell_index=2)
+    door.record_cond_begin(o.EG_COND_IF, sample_plane, cell_index=2)
     door.copy(src, dst)
     door.record_cond_end()
     graph = door.record_end()
     door.graph_launch(graph)
     assert out[1][0] == 0
-    lane_array[2] = 1
+    sample_array[2] = 1
     door.graph_launch(graph)
     assert out[1][0] == 11
     door.graph_free(graph)
@@ -1675,7 +1675,7 @@ def check_reverse_structure(door, done):
         "graph_reverse: a fork of two branches then a join sums both paths, as the closed form"
     )
 
-    # an IF on lane 2 of a flag array: y = w1 x, and when the flag is set y = w2 x2 (taken or not)
+    # an IF on sample 2 of a flag array: y = w1 x, and when the flag is set y = w2 x2 (taken or not)
     x2 = -1.5 + 0.3 * np.arange(n)
     flags = np.array([7, 7, 0, 7], dtype=np.int32)
     arrays = [x.copy(), x2, np.zeros(n), w1, w2, np.ones(n), np.zeros(n), np.zeros(n)]
@@ -1904,9 +1904,9 @@ def check_gather_mask(door, done, raises):
 
 
 def check_gather_table(door, done, raises):
-    """A broadcast table (a gathered LOOKUP) binds with one value per kept lane, sized by the door.
+    """A broadcast table (a gathered LOOKUP) binds one value per kept sample, sized by the door.
 
-    The unit's launch has two static lane axes (3 and 6) and its table varies along both: 18 values.
+    The unit's launch has two static sample axes (3 and 6); its table varies along both: 18 values.
     """
     samples = 18
     unit = door.unit_load(FIXTURE, "gathl", digest(0xEB))
@@ -1915,22 +1915,22 @@ def check_gather_table(door, done, raises):
     door.bind(plan, [0, 1], [y, door.plane_wrap(np.zeros(samples))], [], [])
     short = door.plane_wrap(np.zeros(6))
     for what, call in (
-        ("bind: a table short of the lanes it varies along", lambda: door.bind(plan, [1], [short])),
+        ("bind: a table short of the samples it varies on", lambda: door.bind(plan, [1], [short])),
         ("bind: a short table into a bound plan", lambda: door.bind(plan, [0, 1], [y, short])),
     ):
         e = raises(o.BadRequest, call, what)
-        assert "a table of 18 elements is expected (18 for the lane axes it varies along)" in (
+        assert "a table of 18 elements is expected (18 for the sample axes it varies along)" in (
             refusal_text(door, e)
         ), str(e)
     done.append(
-        "bind: a gathered table of the lane count binds, a shorter one is refused by the door"
+        "bind: a gathered table of the sample count binds, a shorter one is refused by the door"
     )
     e = raises(
         o.BadRequest,
         lambda: door.unit_load(FIXTURE, "gathls", digest(0xEC)),
         "unit_load: a gathered table that is also shared",
     )
-    assert "is GATHER (it varies along lane axes) and SHARED" in refusal_text(door, e), str(e)
+    assert "is GATHER (it varies along sample axes) and SHARED" in refusal_text(door, e), str(e)
     done.append("unit_load: a table both gathered and shared contradicts itself and is refused")
 
 
@@ -2530,7 +2530,7 @@ def check_device(door, done, raises):
         "tb": (o.EG_GEMM_TRANS_B, (3, 5), (4, 5), (3, 4)),
         "tc": (o.EG_GEMM_TRANS_C, (3, 5), (5, 4), (4, 3)),
         "all": (7, (5, 3), (4, 5), (4, 3)),
-        "lane": (0, (3, 5), (5, 4), (3, 4)),
+        "sample": (0, (3, 5), (5, 4), (3, 4)),
         "wide": (0, (3, 5), (5, 4), (3, 4)),
     }
     for bits, base, dtype in ((64, 0x30, np.float64), (32, 0x40, np.float32)):
@@ -2803,12 +2803,12 @@ def run(done, raises, not_run, backends):
     assert copy_to[0] == total[0]
     done.append("reduce and copy: a compensated sum equals fsum, a max, a copy; a shape refused")
     ties = np.array([[4.0, 2.0, 7.0, 2.0, 7.0]])
-    low, lane = np.zeros(1), np.full(1, -1, dtype=np.int32)
-    pties, plow, plane = (door.plane_wrap(a) for a in (ties, low, lane))
+    low, sample = np.zeros(1), np.full(1, -1, dtype=np.int32)
+    pties, plow, plane = (door.plane_wrap(a) for a in (ties, low, sample))
     door.reduce(pties, plow, o.EG_REDUCE_MIN, o.EG_REDUCE_COMPENSATED, index=plane)
-    assert (low[0], lane[0]) == (2.0, 1), (low, lane)
+    assert (low[0], sample[0]) == (2.0, 1), (low, sample)
     door.reduce(pties, plow, o.EG_REDUCE_MAX, o.EG_REDUCE_COMPENSATED, index=plane)
-    assert (low[0], lane[0]) == (7.0, 2), (low, lane)
+    assert (low[0], sample[0]) == (7.0, 2), (low, sample)
     raises(
         o.BadRequest,
         lambda: door.reduce(pties, plow, o.EG_REDUCE_SUM, o.EG_REDUCE_COMPENSATED, index=plane),
@@ -2819,7 +2819,7 @@ def run(done, raises, not_run, backends):
     door.reduce(pflags, pflag, o.EG_REDUCE_ANY, o.EG_REDUCE_COMPENSATED)
     assert flag_out[0]
     done.append(
-        "reduce with index and any: the lowest lane of a tie, a refusal by name, the or of a mask"
+        "reduce with index and any: the lowest sample of a tie, a refusal by name, the or of a mask"
     )
     e = raises(o.BadRequest, lambda: door.record_end(), "record_end: not recording")
     refusal_text(door, e)
@@ -2918,8 +2918,8 @@ def run(done, raises, not_run, backends):
     won = door.plane_wrap(winners)
     door.scan(source, scanned, o.EG_SCAN_MIN, index=won)
     best, expected = 0, []
-    for lane in range(len(values)):
-        best = lane if values[lane] < values[best] else best
+    for sample in range(len(values)):
+        best = sample if values[sample] < values[best] else best
         expected.append(best)
     assert (winners == expected).all() and (result == np.minimum.accumulate(values)).all()
     e = raises(
@@ -2936,11 +2936,11 @@ def run(done, raises, not_run, backends):
         "refused by name"
     )
     done.append(
-        "scan: the running minimum with index equals a loop over lanes, a sum with index is "
+        "scan: the running minimum with index equals a loop over samples, a sum with index is "
         "refused by name"
     )
 
-    # ---- compact: the ascending lanes a bool plane keeps, numpy as the oracle ----
+    # ---- compact: the ascending samples a bool plane keeps, numpy as the oracle ----
     wanted_mask = np.arange(3000) % 7 == 0
     compacted = np.full(3000, -1, dtype=np.int32)
     compact_total = np.zeros(1, dtype=np.uint32)

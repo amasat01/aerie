@@ -607,7 +607,7 @@ fn derived(out: &mut Out, derived: Option<&Derived>) -> String {
     format!("&{}", out.record("eg_unit_derived", "derived", &members))
 }
 
-/// An extent of a stored plane: the header's name for the run's lane count, else the number.
+/// An extent of a stored plane: the header's name for the run's sample count, else the number.
 fn extent(n: i64) -> String {
     if n == GEMM_PER_SAMPLE {
         "EG_GEMM_PER_SAMPLE".into()

@@ -2080,8 +2080,8 @@ static PyObject* m_reverse(PyObject* self, PyObject* args)
 
 /* ---- graph operations and recording -------------------------------------------------------- */
 
-/* reduce(source, out, op, policy, comp=None, flags=0, index=None): index receives the lane of a min
- * or max. */
+/* reduce(source, out, op, policy, comp=None, flags=0, index=None): index receives the sample of a
+ * min or max. */
 static PyObject* m_reduce(PyObject* self, PyObject* args, PyObject* kw)
 {
     static char* names[] = { "source", "out", "op", "policy", "comp", "flags", "index", NULL };
@@ -2112,7 +2112,7 @@ static PyObject* m_reduce(PyObject* self, PyObject* args, PyObject* kw)
 }
 
 /* scan(source, out, op, flags=0, index=None): the running sum, minimum or maximum of source into
- * out; index receives the running winner's lane of a min or max. */
+ * out; index receives the running winner's sample of a min or max. */
 static PyObject* m_scan(PyObject* self, PyObject* args, PyObject* kw)
 {
     static char* names[] = { "source", "out", "op", "flags", "index", NULL };
@@ -2139,7 +2139,7 @@ static PyObject* m_scan(PyObject* self, PyObject* args, PyObject* kw)
     Py_RETURN_NONE;
 }
 
-/* compact(keep, kept, count): the ascending lanes a bool plane keeps into kept, and their number
+/* compact(keep, kept, count): the ascending samples a bool plane keeps into kept, and their number
  * into count. */
 static PyObject* m_compact(PyObject* self, PyObject* args)
 {
@@ -2158,8 +2158,8 @@ static PyObject* m_compact(PyObject* self, PyObject* args)
     Py_RETURN_NONE;
 }
 
-/* order_by_key(keys, order, starts, bound): the stable permutation of the lanes by integer key into
- * order, and the first place of each key into starts. */
+/* order_by_key(keys, order, starts, bound): the stable permutation of the samples by integer key
+ * into order, and the first place of each key into starts. */
 static PyObject* m_order_by_key(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;

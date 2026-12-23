@@ -1,5 +1,5 @@
 //! The thread box of a kernel: whether its plain entry is written with each thread serving several lanes along a non-fastest
-//! axis, and the box's shape. The IR facts (which axis, whether the kernel's control and commits are lane-local) come from the
+//! axis, and the box's shape. The IR facts (which axis, whether the kernel's control and commits are sample-local) come from the
 //! wing analysis; the lanes per thread come from the build card. A box the text of the library's writer cannot hold (a compensated
 //! sum, a terminated flag) is dropped by that writer before it renders, and its answer says so.
 use super::request::KernelRequest;

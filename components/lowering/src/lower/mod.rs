@@ -82,7 +82,7 @@ pub(super) struct Pending {
     pub note: Option<stages::Note>,
     /// The team the unit runs on, when it is a team stage or a stage that copies operands into team scratch.
     pub team: Option<TeamSpec>,
-    /// Whether the unit is written as a warp per lane: the writer decides its launch and answers it with the text.
+    /// Whether the unit is written as a warp per sample: the writer decides its launch and answers it with the text.
     pub warp: bool,
     /// The dispatch group a branch unit of a segmented split belongs to.
     pub group: Option<segment::Group>,
@@ -652,7 +652,7 @@ fn single_step(ctx: *mut Ctx, step: &Member, width: IndexWidth) -> Result<OneSte
 }
 
 /// Writes one pending unit for every target of the request: its walk once, then per target its writer unit, its box and its text. A
-/// unit written as a warp per lane takes the launch its writer answered: its stage block states the team, and the record of its
+/// unit written as a warp per sample takes the launch its writer answered: its stage block states the team, and the record of its
 /// target the block.
 fn write(
     ctx: *mut Ctx,
@@ -883,13 +883,13 @@ fn address_bytes(request: &KernelRequest) -> Result<i32, Refusal> {
             product(&mut slot.shape.iter().copied().chain(axes)),
         )
     });
-    let lanes = product(&mut request.sample_space.iter().filter_map(|axis| axis.extent));
+    let samples = product(&mut request.sample_space.iter().filter_map(|axis| axis.extent));
     let steps = match request.steps {
         Some(Steps::Fixed(n) | Steps::Auto { max: n }) => n.unsigned_abs(),
         None => 0,
     };
     let counts = planes.chain([
-        ("sample space".to_string(), lanes),
+        ("sample space".to_string(), samples),
         ("steps".to_string(), steps),
     ]);
     let (largest_of, largest) = counts.max_by_key(|(_, count)| *count).unwrap_or_default();
@@ -1029,7 +1029,7 @@ fn axes_text(axes: &[request::SampleAxis]) -> String {
     text_val(&Val::Tuple(axes.iter().map(pair).collect()))
 }
 
-/// The pairs (plane of winner lanes, plane it ranks) of `declared`, each once: a plane that is declared under two roles (it is
+/// The pairs (plane of winner samples, plane it ranks) of `declared`, each once: a plane that is declared under two roles (it is
 /// read and written by the stages of one kernel) is still one ranking.
 pub(super) fn ranked_pairs(declared: &[DeclaredSlot]) -> Vec<(String, String)> {
     stated_pairs(declared, |slot| slot.winner_of.as_ref())

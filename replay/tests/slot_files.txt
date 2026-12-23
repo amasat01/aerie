@@ -1,0 +1,27 @@
+backends/cpu/src/card.rs	the card's lanes section: the run, block and tile numbers of vector lanes, and the thread box
+backends/cuda/src/card.rs	the card's lanes section, the lanes one thread serves in a thread box, and the lanes of a warp
+backends/embedded_c/src/card.rs	the card's lanes section: the run, block and tile numbers of vector lanes, and the thread box
+binding/template/door.c	the DLPack dtype lanes of a tensor
+binding/test_binding.py	a warp lane node of the dialect
+components/lowering/src/lower/boxed.rs	the lanes one thread serves in a thread box
+components/lowering/src/lower/card.rs	the card's lanes section keys and the thread box lanes
+components/lowering/src/lower/describe.rs	the lanes of a team stage, the team grid of lanes and the lanes of a fused entry
+components/lowering/src/lower/fused.rs	the member kernels of a fused entry, each a lane of it
+components/lowering/src/lower/group.rs	the lanes of a group: its size and its rank
+components/lowering/src/lower/meta_c.rs	the lanes of a team stage's block
+components/lowering/src/lower/meta_fill.rs	the lanes of a team stage's block and the team grid of lanes
+components/lowering/src/lower/mod.rs	the lanes of a fused entry, of a team stage's block and the team grid of lanes
+components/lowering/src/lower/request_members.rs	the lanes of a fused entry as the request states them
+components/lowering/src/lower/request.rs	the lanes of a fused entry and of a team stage's block, and the thread box lanes
+components/lowering/src/lower/segment.rs	the lanes of a fused entry, none for a segment
+components/lowering/src/lower/stage_block.rs	the lanes one block of a warp serves
+components/lowering/src/lower/stages.rs	the lanes of a fused entry, of a team stage's block and the team grid of lanes
+components/lowering/src/lower/unit_meta.rs	the team grid of lanes, the lanes of a group and of a team stage's block
+components/lowering/src/lower/warp.rs	the lanes of a warp and of a team stage's block, and the warp-slicing module
+components/lowering/src/testing.rs	the build's numbers for runs of vector lanes
+components/lowering/src/writer_core.rs	the lanes of a group: the length of its work array
+replay/tests/build_asks.rs	the lanes of a fused entry
+replay/tests/device_form.rs	the lanes of a team stage's block
+replay/tests/facts.rs	the lanes one thread serves in a thread box row of a device card
+replay/tests/meta_c.rs	the lanes of a team stage's block
+replay/tests/data/regen_typed_calls.py	the recorded kernels' plane and kernel names, spelled by the pinned unit texts of typed_calls.jsonl

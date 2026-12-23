@@ -11,7 +11,7 @@ use aerie_lowering::lower::request::KernelAnswer;
 use aerie_lowering::lower::unit_meta::{SlotRole, SLOT_SHARED, UNIT_CHECKED};
 use aether_contract::json::{Contract, Json};
 
-/// The fixture's lane kernel lowered over the set `samples` states (a request member text), or as it is when none is given.
+/// The fixture's sample kernel lowered over the set `samples` states (a request member text), or as it is when none is given.
 fn lowered_over(samples: Option<&str>) -> KernelAnswer {
     call_over("square_over_c_host", samples)
 }

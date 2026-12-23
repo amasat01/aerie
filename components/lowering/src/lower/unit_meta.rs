@@ -248,7 +248,7 @@ impl WireDtype {
         Self::ALL.iter().copied().find(|dtype| dtype.word() == word)
     }
 
-    /// The fill of a plane of this unsigned dtype that holds all ones (the largest lane number, claimed by no lane), as the
+    /// The fill of a plane of this unsigned dtype that holds all ones (the largest sample number, claimed by no sample), as the
     /// 64-bit signed fill of the wire holds it: the unsigned value itself at 32 bits, and at 64 bits the same bits, which read
     /// back as -1 in the signed field. None for a dtype that is no unsigned integer.
     pub(crate) fn all_ones(self) -> Option<i64> {
@@ -460,10 +460,10 @@ record! {
     }
 }
 record! {
-    /// A plane of winner lanes: for each element of another plane, the sample whose value a minimum or maximum taken in sample order
-    /// kept, as an unsigned lane number, all ones for none. Stated in the answer's JSON only, like `Counted`.
+    /// A plane of winner samples: for each element of another plane, the sample whose value a minimum or maximum taken in sample order
+    /// kept, as an unsigned sample number, all ones for none. Stated in the answer's JSON only, like `Counted`.
     pub struct Ranked {
-        /// The slot of the plane of lanes.
+        /// The slot of the plane of samples.
         pub slot: usize,
         /// The slot of the plane it ranks.
         pub of_slot: usize,
@@ -480,10 +480,10 @@ pub struct Cell {
     pub columns: i64,
     /// The row-plane slot of each column in this unit, absent when the unit binds none.
     pub slots: Option<Vec<usize>>,
-    /// The slot of each column's compensation of a sum, or of the lanes that won the rows of a minimum or maximum, absent when
+    /// The slot of each column's compensation of a sum, or of the samples that won the rows of a minimum or maximum, absent when
     /// the cell has none.
     pub comp_slots: Option<Vec<usize>>,
-    /// Whether the cell takes the lane of the winner of its rows, not their value (a minimum or maximum with `comp_slots`).
+    /// Whether the cell takes the sample of the winner of its rows, not their value (a minimum or maximum with `comp_slots`).
     pub position: bool,
     /// The cell's name.
     pub name: String,
@@ -537,7 +537,7 @@ record! {
     }
 }
 record! {
-    /// A scratch plane the runtime makes once per kernel and lane count.
+    /// A scratch plane the runtime makes once per kernel and sample count.
     pub struct TeamPlane {
         /// The element type.
         pub dtype: WireDtype,
@@ -640,7 +640,7 @@ record! {
         pub companions: Vec<Companion>,
         /// The counts of appended planes.
         pub counts: Vec<Counted>,
-        /// The planes of winner lanes.
+        /// The planes of winner samples.
         pub winners: Vec<Ranked>,
         /// The cells.
         pub cells: Vec<Cell>,
@@ -683,7 +683,7 @@ record! {
         pub block: i64,
         /// The active set's map slot.
         pub active_map_slot: Option<usize>,
-        /// The active set's live-lane count slot.
+        /// The active set's live-sample count slot.
         pub active_count_slot: Option<usize>,
         /// The caller's index-set map slot.
         pub index_map_slot: Option<usize>,
@@ -786,15 +786,15 @@ record! {
         pub membership: GroupMembership,
         /// The phases of the body, at least 1.
         pub phases: i64,
-        /// A key group: the slot of the per-lane key.
+        /// A key group: the slot of the per-sample key.
         pub key_slot: Option<usize>,
         /// A count group: the lanes of a group.
         pub count: Option<i64>,
         /// The size bound of a group in lanes; absent when the bound is known only at run time or is not stated.
         pub max_size: Option<i64>,
-        /// A key group: the bound of the keys, every key of a lane lies in `[0, key_bound)`; 0 for any other membership.
+        /// A key group: the bound of the keys, every key of a sample lies in `[0, key_bound)`; 0 for any other membership.
         pub key_bound: i64,
-        /// A key group: the slot of the plane the runtime makes for the order of the lanes by key.
+        /// A key group: the slot of the plane the runtime makes for the order of the samples by key.
         pub order_slot: Option<usize>,
         /// A key group: the slot of the plane the runtime makes for the first place of each key's run in that order.
         pub starts_slot: Option<usize>,
@@ -1150,7 +1150,7 @@ record! {
         pub team_threads: i64,
         /// The threads of a team for a larger matrix.
         pub team_threads_large: i64,
-        /// The most chunks of an ordered scatter a launch splits the lanes into.
+        /// The most chunks of an ordered scatter a launch splits the samples into.
         pub scatter_max_chunks: i64,
         /// The team of each stage of an ordered scatter.
         pub scatter_threads: i64,

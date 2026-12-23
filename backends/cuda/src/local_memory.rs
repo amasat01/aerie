@@ -88,7 +88,7 @@ fn grouped(n: u64) -> String {
 pub(crate) fn refusal(name: &str, (bytes, source): Held, limit: u64) -> String {
     format!(
         "kernel '{name}': {} bytes of local memory per thread ({source}), past the device limit of {}; the launch would fail. \
-         Hold fewer live factorisations or matrices per lane, build with linalg_form='team' so a team of threads works the matrix \
+         Hold fewer live factorisations or matrices per sample, build with linalg_form='team' so a team of threads works the matrix \
          in scratch, or use a smaller n",
         grouped(bytes),
         grouped(limit)

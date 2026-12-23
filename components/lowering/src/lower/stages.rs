@@ -101,7 +101,7 @@ pub(super) fn stage_facts(
         routed: request.settings.route_to_ordered
             || (request.precision == Scalar::Emulated
                 && request.build_writers()?.emulated.sums_ordered),
-        serial: card.serial_lanes,
+        serial: card.serial_samples,
         team: TeamLimits {
             form: request.settings.linalg_form,
             max_dim: card.linalg_max_dim,
@@ -146,7 +146,7 @@ fn one_unit(
     mut unit: Pending,
 ) -> Result<Vec<Pending>, Refusal> {
     let card = &cards.deciding;
-    // A warp per lane is one launch with no stages and no placed value: the slicing already decided where its values live.
+    // A warp per sample is one launch with no stages and no placed value: the slicing already decided where its values live.
     if unit.warp {
         return Ok(vec![unit]);
     }
@@ -156,7 +156,7 @@ fn one_unit(
     match found {
         Stages::Refused(why) => Err(nib(format!("{}: {why}", unit.member.name))),
         Stages::Unwritten => Err(nib(
-            "the block stages of a sum over the lanes of a key of this shape",
+            "the block stages of a sum over the samples of a key of this shape",
         )),
         Stages::Whole => {
             if placement_wanted(ctx, request, cards, (&unit.member, unit.lanes.is_some()))?
@@ -472,7 +472,7 @@ fn own_planes(member: &Member) -> Vec<&DeclaredSlot> {
 }
 
 /// The scratch plane the run makes for the own plane `slot`, of the slot's own element type: one value per element of the plane it
-/// takes its extents from, a winner plane holding all ones (the largest unsigned lane number) before any lane claims an element.
+/// takes its extents from, a winner plane holding all ones (the largest unsigned sample number) before any sample claims an element.
 fn own_scratch(slot: &DeclaredSlot) -> Result<PlaneRecord, Refusal> {
     let refused = || {
         nib(format!(
@@ -490,7 +490,7 @@ fn own_scratch(slot: &DeclaredSlot) -> Result<PlaneRecord, Refusal> {
     let fill = match &slot.winner_of {
         Some(ranked) => Some(dtype.all_ones().ok_or_else(|| {
             bad(format!(
-                "{}: the winner array of {ranked} holds lane numbers, an unsigned integer, not {}",
+                "{}: the winner array of {ranked} holds sample numbers, an unsigned integer, not {}",
                 slot.name,
                 dtype.word()
             ))
@@ -608,7 +608,7 @@ fn staged(
             },
             segment: None,
             one_step: None,
-            // a stage over the run or over the keys has no lanes to range over
+            // a stage over the run or over the keys has no samples to range over
             active: unit.active.clone().filter(|_| !apart),
             lanes: unit.lanes.clone().filter(|_| !apart),
             boxable: unit.boxable && team.is_none() && !apart,
@@ -1062,7 +1062,7 @@ mod tests {
     }
 
     /// Oracle: the integer table (an unsigned plane of 32 bits holds at most 2^32 - 1, all ones; one of 64 bits has 64 one bits,
-    /// which the wire's signed 64-bit fill reads as -1) and the specification (a winner plane holds lane numbers, unsigned).
+    /// which the wire's signed 64-bit fill reads as -1) and the specification (a winner plane holds sample numbers, unsigned).
     #[test]
     fn a_winner_plane_the_run_makes_is_its_own_unsigned_dtype_filled_with_all_ones() {
         let winner = DeclaredSlot {

@@ -179,9 +179,9 @@ pub trait Backend: Default + Sync + 'static {
     fn raise(&self, request: &str) -> Result<String, toolkit::Refusal>;
     /// The writer of the library, as the writer door hands it out.
     fn writer(&self) -> Writer;
-    /// The top-level loops of the walk `walk` of `ctx` that the target runs interchanged across lanes (the lane loop inside each
+    /// The top-level loops of the walk `walk` of `ctx` that the target runs interchanged across samples (the sample loop inside each
     /// trip), in walk order. A kernel with such a loop has its wide values placed in scratch planes. The default is the empty
-    /// answer: a target whose writer interchanges no loop has none, and its wide values are never placed for the lanes' sake.
+    /// answer: a target whose writer interchanges no loop has none, and its wide values are never placed for the samples' sake.
     ///
     /// # Errors
     /// The IR door's refusal of the analysis.

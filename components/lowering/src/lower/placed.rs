@@ -1,5 +1,5 @@
 //! The placement of wide values: a kernel for a device, or whose loops the host runs interchanged, keeps each wide value that
-//! needs a plane in a scratch plane, so the lane rows hold what a loop carries. The IR rewrite is the wing's; this module decides
+//! needs a plane in a scratch plane, so the sample rows hold what a loop carries. The IR rewrite is the wing's; this module decides
 //! when it runs, with which numbers of the deciding card, and how a two-path kernel's single step shares the planes of the fused
 //! body.
 use super::card::BuildNumbers;

@@ -1,5 +1,5 @@
 //! The chain step: a chain of kernels is one kernel when the fusion rule fuses every boundary between its members, else a unit per
-//! piece, each piece reading what an earlier piece handed on in a plane the runtime makes per lane. The IR decisions (the
+//! piece, each piece reading what an earlier piece handed on in a plane the runtime makes per sample. The IR decisions (the
 //! composition, the cuts, the pieces) come from the wing analysis; this module reads the fusion row of the build's target from the facts and
 //! hands the pieces to the steps that follow as pending units.
 use super::request::{DeclaredSlot, KernelRequest, Member};

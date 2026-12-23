@@ -55,17 +55,17 @@ impl StageSpace {
 pub(crate) struct TeamRecord {
     /// The threads of one team.
     pub(crate) threads: i64,
-    /// The lanes one block of a warp per lane serves; one otherwise.
+    /// The lanes one block of a warp per sample serves; one otherwise.
     pub(crate) lanes: i64,
-    /// The warps of one team of a warp per lane; one otherwise.
+    /// The warps of one team of a warp per sample; one otherwise.
     pub(crate) warps: i64,
-    /// The keys a block of the launch stands for, when it stands for one (else it stands for a lane).
+    /// The keys a block of the launch stands for, when it stands for one (else it stands for a sample).
     pub(crate) keys: Option<KeysGrid>,
-    /// The chunk of lanes or the cell an ordered scatter's block stands for, when it stands for one.
+    /// The chunk of samples or the cell an ordered scatter's block stands for, when it stands for one.
     pub(crate) scatter: Option<ScatterGrid>,
 }
 
-/// A launch whose blocks are the chunks of lanes or the cells of an ordered scatter.
+/// A launch whose blocks are the chunks of samples or the cells of an ordered scatter.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ScatterGrid {
     /// `chunks` or `targets`.
@@ -98,7 +98,7 @@ pub(crate) struct KeyedRecord {
     pub(crate) payload: Vec<i64>,
 }
 
-/// A scratch plane the runtime makes once per kernel and lane count.
+/// A scratch plane the runtime makes once per kernel and sample count.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlaneRecord {
     /// The plane's name.

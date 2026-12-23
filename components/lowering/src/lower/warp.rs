@@ -1,4 +1,4 @@
-//! The warp form of a kernel built for the device: one warp serves a lane, and every wide value is held sliced across the warp's
+//! The warp form of a kernel built for the device: one warp serves a sample, and every wide value is held sliced across the warp's
 //! lanes. The slicing is the wing's; this step decides whether a kernel takes the form. How many lanes one block serves, and so
 //! the launch, is the library's writer's to decide and answer with the text, and the stage block of the unit states what it
 //! answered. The numbers this step reads come from the device card.
@@ -15,13 +15,13 @@ use raptor_wings::lanes::slice::{slice_sinks, SliceSpec};
 use raptor_wings::stages::{stages, Stages};
 use rcore::integers::IndexWidth;
 
-/// The writers' unit as a warp per lane: the form alone. The lanes a block serves and the team of its block are the writer's to
+/// The writers' unit as a warp per sample: the form alone. The lanes a block serves and the team of its block are the writer's to
 /// decide, and it answers them with the text.
 pub(super) fn shape(unit: &mut Unit) {
     unit.form = Form::WarpStage;
 }
 
-/// The team the writer answered for a unit written as a warp per lane, as the stage block of the unit states it.
+/// The team the writer answered for a unit written as a warp per sample, as the stage block of the unit states it.
 pub(super) fn state_team(note: &mut Note, team: TeamAnswer) {
     note.stage.team = Some(TeamRecord {
         threads: team.threads,
@@ -43,7 +43,7 @@ fn asked(request: &KernelRequest) -> Result<Option<bool>, Refusal> {
     })
 }
 
-/// The step: a kernel that is one plain launch of wide values the form has a rule for becomes a warp per lane.
+/// The step: a kernel that is one plain launch of wide values the form has a rule for becomes a warp per sample.
 pub(super) fn slice(
     ctx: *mut Ctx,
     request: &KernelRequest,
@@ -66,7 +66,7 @@ pub(super) fn slice(
         .collect()
 }
 
-/// One unit as a warp per lane, or as it is when the form has no rule for it.
+/// One unit as a warp per sample, or as it is when the form has no rule for it.
 fn one_unit(
     ctx: *mut Ctx,
     request: &KernelRequest,
@@ -101,7 +101,7 @@ fn one_unit(
     // the warp form fixes the block, so a bound the request states could not hold: refused here, where the form is decided
     if let Some((threads, blocks)) = request.settings.launch_bounds {
         return Err(bad(format!(
-            "launch_bounds ({threads}, {blocks}): '{}' is written as a warp per lane, whose block the warp form fixes; drop \
+            "launch_bounds ({threads}, {blocks}): '{}' is written as a warp per sample, whose block the warp form fixes; drop \
              launch_bounds or state wide_form='thread'",
             unit.member.name
         )));

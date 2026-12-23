@@ -44,7 +44,7 @@ pub struct DeclaredSlot {
     pub zeroed: bool,
     /// The plane this slot counts the appends into, when it is the one-element count of an appended plane.
     pub counts: Option<String>,
-    /// The plane this slot ranks, when it is the plane of winner lanes of a minimum or maximum taken in sample order.
+    /// The plane this slot ranks, when it is the plane of winner samples of a minimum or maximum taken in sample order.
     pub winner_of: Option<String>,
     /// The plane this slot holds the correction of, when it is the companion plane of a compensated accumulate or of a sum over
     /// samples.
@@ -82,12 +82,12 @@ pub enum Body {
     Fused(Vec<Member>),
 }
 
-/// A set of lanes the caller builds: the launch runs lane `map[t]` for launch lane `t`, or lane `t` itself for a prefix.
+/// A set of samples the caller builds: the launch runs sample `map[t]` for launch sample `t`, or sample `t` itself for a prefix.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IndexSet {
     /// The word size of the map.
     pub bits: MapBits,
-    /// Whether the set is the first lanes up to a count, with no map.
+    /// Whether the set is the first samples up to a count, with no map.
     pub prefix: bool,
 }
 
@@ -117,7 +117,7 @@ pub enum WideForm {
     Auto,
     /// Each thread keeps its wide values.
     Thread,
-    /// A warp holds each lane's wide values.
+    /// A warp holds each sample's wide values.
     Team,
 }
 
@@ -128,7 +128,7 @@ pub struct Settings {
     pub fold_form: FoldForm,
     /// How wide values are held.
     pub wide_form: WideForm,
-    /// How the linear algebra of a lane is held: block sums kept for a team of threads, or written per entry.
+    /// How the linear algebra of a sample is held: block sums kept for a team of threads, or written per entry.
     pub linalg_form: LinalgForm,
     /// Whether a keyed accumulate is routed to the ordered stages. An emulated build routes as its precision's sums are routed; for the other precisions it
     /// is as stated.
@@ -252,9 +252,9 @@ pub struct KernelRequest {
     pub steps: Option<Steps>,
     /// The axes of the kernel's samples, in order.
     pub sample_space: Vec<SampleAxis>,
-    /// The parameter planes the caller declares shared: one value for every lane.
+    /// The parameter planes the caller declares shared: one value for every sample.
     pub shared: Vec<String>,
-    /// The kernel's broadcast pattern: for a matrix plane or a table the kernel reads at sample indices, whether it varies along each lane
+    /// The kernel's broadcast pattern: for a matrix plane or a table the kernel reads at sample indices, whether it varies along each sample
     /// axis.
     pub broadcast: Vec<(String, Vec<bool>)>,
     /// The payload of each broadcast table: the extents of the table's own leading dimensions (none for a table of scalars), stated by
@@ -309,7 +309,7 @@ pub struct TargetText {
     pub entry: String,
     /// The precision's id: `float64`, `float32` or `emulated`.
     pub precision: String,
-    /// Whether the lane loop runs its lanes side by side.
+    /// Whether the sample loop runs its samples side by side.
     pub vectorised: bool,
     /// The thread box, when the unit has one with an axis.
     pub thread_box: Option<ThreadBox>,
@@ -663,7 +663,7 @@ pub struct KernelAnswer {
     /// The C source of the meta of the library that lowered the answer (in a merged answer, the leading library's). What a linked
     /// file registers is the set text, made once for the file.
     pub meta_source: String,
-    /// Bytes of per-lane storage the kernel's body declares for its library results (a chain or a fused body: all its members
+    /// Bytes of per-sample storage the kernel's body declares for its library results (a chain or a fused body: all its members
     /// together), under the fold threshold and form the lowering decided its rolled sites with.
     pub working_set_bytes: i64,
     /// The name of the device card's wide class whose thresholds placed the kernel's wide values: the class nearest the
@@ -2075,10 +2075,10 @@ mod tests {
         assert_eq!(DeclaredSlot::read(&slot.write()).unwrap(), slot);
     }
 
-    /// Oracle: the integer table, which has a `uint64` plane row: a winner plane of 64-bit lane numbers reads back as written, and a
+    /// Oracle: the integer table, which has a `uint64` plane row: a winner plane of 64-bit sample numbers reads back as written, and a
     /// dtype word that names no row is refused naming the word.
     #[test]
-    fn a_winner_plane_of_64_bit_lane_numbers_reads_back_and_an_unknown_dtype_word_is_refused_by_name(
+    fn a_winner_plane_of_64_bit_sample_numbers_reads_back_and_an_unknown_dtype_word_is_refused_by_name(
     ) {
         let slot = DeclaredSlot {
             like: Some("bar_y".into()),

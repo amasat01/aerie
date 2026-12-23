@@ -9,21 +9,21 @@ machine of its own (the tests do) and the file is the same on every machine. The
 build does (no self-check block in the unit texts); a reader that wants the texts of a single kernel
 sets `exports_block` to true.
 
-The kernels cover what the tests that read the file need: a plain kernel under a lane broadcast, a
-split kernel, an events kernel, a sum over every lane, an ordered sum over rows, a chain of four
-kernels, and a mutable matrix and an index-lane kernel on the device. Further kernels state one
+The kernels cover what the tests that read the file need: a plain kernel under a sample broadcast, a
+split kernel, an events kernel, a sum over every sample, an ordered sum over rows, a chain of four
+kernels, and a mutable matrix and an index-sample kernel on the device. Further kernels state one
 property each of the units the lowering writes: the stages of a split kernel (a mean and a standard
 score, a centred vector), the block sums of a key, a sorted index, a dense contraction, an automatic
 dispatch group (static and state-dependent selector, and inside a fused loop on both targets), a
 segmented one whose branch units place wide values, and a plain wide kernel the device writes as a
-warp per lane.
+warp per sample.
 
 Regenerate when the request format changes, from a folder that holds no Python module named like the
 standard library, with the front end and the built libraries it loads on the path: `python
 regen_typed_calls.py`.
 """
 
-# The kernels are written in the front end's kernel language: a kernel names its lane axes inside an
+# The kernels are written in the front end's kernel language: a kernel names its sample axes in an
 # annotation, assigns its output parameter and needs no docstring, which the checker reads as
 # undefined names and unused locals.
 # ruff: noqa: F821, F841, D103
