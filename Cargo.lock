@@ -191,6 +191,7 @@ version = "0.0.1"
 dependencies = [
  "aether_contract",
  "aether_writers",
+ "codec",
  "raptor_door",
 ]
 
