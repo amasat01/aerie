@@ -989,7 +989,13 @@ test_reading.run(done)
 dist = os.environ.get("AERIE_DIST")
 if not dist:
     sys.exit("test_binding: AERIE_DIST is not set: it names the folder of the built backends")
-test_link_digests.run(done, dist)
+# a platform with no cuda wheel has no device library to lower the device half with
+if cuda_folder is None:
+    not_run.append(
+        "the rows of a file two targets load, lowered for the device and the host: no CUDA_LIB"
+    )
+else:
+    test_link_digests.run(done, dist)
 
 
 def make_nodes():
