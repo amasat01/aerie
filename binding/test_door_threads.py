@@ -12,6 +12,7 @@ is the oracle of the values read through each export and through each callable's
 import faulthandler
 import gc
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,7 @@ import weakref
 import numpy as np
 
 import _aerie as o
-from test_door import FIXTURE, Export, digest
+from test_door import FIXTURE, Captured, Export, digest
 
 THREADS = 6
 NODE_THREADS = 2
@@ -109,6 +110,167 @@ def run(done, backends, lib_path):
         ":"
         " none crashes, and a callable the collector released is refused by name"
     )
+    door = o.Door(backends["cpu"])
+    child_graph_released_on_another_thread(door, lambda owner: record_refused_child(door, owner))
+    door.ctx_free()
+    done.append(
+        "record_child_graph: the owner a refused call kept, recorded on one thread into a graph"
+        " freed and dropped on another, is released once, on the thread that dropped the graph"
+    )
+    recording_belongs_to_the_thread_that_began_it(done, backends["cpu"])
+    owners_released_at_shutdown(lib_path)
+    done.append(
+        "record_child_graph: owners kept by an open recording and by a graph are released once"
+        " at the interpreter's end"
+    )
+
+
+def name_refused_child(door, cell, owner):
+    """Name a child graph over `cell` to the open recording of the host context `door`, which
+    refuses it, as a host context refuses every one; the recording keeps `owner` all the same.
+    """
+    try:
+        door.record_child_graph("step", 0x1000, [cell], [o.EG_ACCESS_READ], owner)
+    except o.NotWritten as refusal:
+        assert "a host context records no driver graph" in str(refusal), str(refusal)
+    else:
+        raise AssertionError("a host context recorded a child graph")
+
+
+def record_refused_child(door, owner):
+    """A graph of the host context `door` that keeps `owner`: a refused child graph, then a copy."""
+    cell, copied = door.plane_wrap(np.ones(1)), door.plane_wrap(np.zeros(1))
+    door.record_begin()
+    name_refused_child(door, cell, owner)
+    door.copy(cell, copied)
+    return door.record_end()
+
+
+def recording_belongs_to_the_thread_that_began_it(done, backend):
+    """With a recording open on one thread, another thread's record_child_graph, host_call,
+    record_end and record_abort are refused by name, and its record_begin as the door refuses a
+    second recording, all before the door is asked (its stored reason stays); the recording stays
+    open with what it keeps, keeps nothing of theirs, and its own thread ends it.
+    """
+    door = o.Door(backend)
+    target = np.zeros(1)
+    cell, copied = door.plane_wrap(np.ones(1)), door.plane_wrap(target)
+    node = door.host_node("other thread", lambda views: None)
+    owner, kept = Captured(), Captured()
+    held = sys.getrefcount(owner)
+    calls = {
+        "record_child_graph": lambda: door.record_child_graph(
+            "step", 0x1000, [cell], [o.EG_ACCESS_READ], owner
+        ),
+        "host_call": lambda: door.host_call(node, [cell], [o.EG_ACCESS_READ]),
+        "record_end": door.record_end,
+        "record_abort": door.record_abort,
+        "record_begin": door.record_begin,
+    }
+    door.record_begin()
+    name_refused_child(door, cell, kept)
+    kept_count = sys.getrefcount(kept)
+    before = door.error()
+    seen = {}
+
+    def other_thread():
+        for name, call in calls.items():
+            try:
+                call()
+            except (RuntimeError, o.BadRequest) as refusal:
+                seen[name] = f"{type(refusal).__name__}: {refusal}"
+        seen["recording"] = door.recording
+
+    worker = threading.Thread(target=other_thread)
+    worker.start()
+    worker.join()
+    sentence = "a recording is ended, aborted and added to by the thread that began it"
+    want = {name: f"RuntimeError: {name}: {sentence}" for name in calls if name != "record_begin"}
+    want |= {"record_begin": "BadRequest: eg_record_begin: already recording", "recording": True}
+    assert seen == want, seen
+    assert door.error() == before and door.recording, door.error()
+    assert sys.getrefcount(owner) == held, "another thread's refused call kept its owner"
+    assert sys.getrefcount(kept) == kept_count, "another thread's call dropped the recording's keep"
+    door.copy(cell, copied)
+    door.graph_launch(door.record_end())
+    assert target[0] == 1.0, "the recording its own thread ended did not replay its copy"
+    door.host_node_free(node)
+    door.ctx_free()
+    done.append(
+        "a recording is one thread's: another thread's record_child_graph, host_call, record_end"
+        " and record_abort are refused by name, its record_begin as a second recording, before"
+        " the door is asked; the recording and its keeps are left to its own thread"
+    )
+
+
+def child_graph_released_on_another_thread(door, record):
+    """`record(owner)` runs on one thread and answers a graph of `door` that keeps `owner`; another
+    thread frees the graph and drops the last reference to it. The owner must live until then and
+    be released exactly once, on the thread that dropped the graph.
+    """
+    released, graphs, freer = [], [], []
+    alive = []
+
+    def record_here():
+        owner = Captured()
+        alive.append(weakref.ref(owner, lambda _: released.append(threading.get_ident())))
+        graphs.append(record(owner))
+
+    def free_here():
+        graph = graphs.pop()
+        door.graph_free(graph)
+        freer.append(threading.get_ident())
+        del graph
+
+    for work in (record_here, free_here):
+        worker = threading.Thread(target=work)
+        worker.start()
+        worker.join()
+        if work is record_here:
+            gc.collect()
+            assert len(alive) == 1 and alive[0]() is not None, "the owner died with its recorder"
+    assert freer and released == freer, (released, freer)
+
+
+class Noted:
+    """An owner that writes its word to the standard output when it is freed, also while the
+    interpreter ends (the write is bound when the class is made).
+    """
+
+    def __init__(self, word):
+        """Hold the word."""
+        self.word = word
+
+    def __del__(self, write=os.write):
+        """Write the word, one line."""
+        write(1, self.word.encode() + b"\n")
+
+
+def leave_owners_to_shutdown(backend):
+    """Answer what must stay alive to the interpreter's end: a graph that keeps an owner, and a
+    second context whose open recording keeps another.
+    """
+    door = o.Door(backend)
+    graph = record_refused_child(door, Noted("graph"))
+    open_door = o.Door(backend)
+    open_door.record_begin()
+    name_refused_child(open_door, open_door.plane_wrap(np.ones(1)), Noted("recording"))
+    return graph, open_door
+
+
+def owners_released_at_shutdown(lib_path):
+    """A child interpreter ends while a graph and an open recording keep owners: each is released
+    once, and the end is clean.
+    """
+    run = subprocess.run(
+        [sys.executable, __file__, lib_path, "shutdown"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    sys.stderr.write(run.stderr)
+    assert run.returncode == 0, f"the child ended with {run.returncode}: {run.stderr}"
+    assert sorted(run.stdout.split()) == ["graph", "recording"], run.stdout
 
 
 def runner_keeps_the_callables_of_its_graph(done, backend):
@@ -480,5 +642,9 @@ def replay_in_child(lib_path):
 
 if __name__ == "__main__":
     opened = o.Ctx().backend_open(sys.argv[1])
-    for refusal in sorted(set(replay_while_collected(opened, REPLAY_ROUNDS))):
-        print(refusal)
+    if sys.argv[2:] == ["shutdown"]:
+        # module globals: released when the interpreter ends
+        left = leave_owners_to_shutdown(opened)
+    else:
+        for refusal in sorted(set(replay_while_collected(opened, REPLAY_ROUNDS))):
+            print(refusal)

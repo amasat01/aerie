@@ -97,6 +97,7 @@
     X(eg_record_fork_end)                                                                          \
     X(eg_record_wait)                                                                              \
     X(eg_record_end)                                                                               \
+    X(eg_record_child_graph)                                                                       \
     X(eg_graph_launch)                                                                             \
     X(eg_graph_reverse)                                                                            \
     X(eg_graph_describe)                                                                           \
@@ -165,7 +166,8 @@ typedef struct {
 
 static PyTypeObject* backend_type = NULL;
 
-/* A list of counted references to host nodes' callables (see the rule at Handle). */
+/* A list of counted references to host nodes' callables and to child graphs' owners (see the
+ * rules at Handle). */
 typedef struct {
     PyObject** v;
     Py_ssize_t n;
@@ -197,11 +199,16 @@ typedef struct {
     pthread_mutex_t kept_lock;
     unsigned long kept_thread;
     PyObject* kept;
-    /* The callables of the host nodes the open recording has called, counted: the recording is one
-     * of the things through which the door can run a node, and the graph it ends in takes them
-     * over. Dropped at record_begin, record_abort, ctx_free and the Door's end. */
+    /* The callables of the host nodes the open recording has called, and the owners of the child
+     * graphs it has recorded, counted: the recording is one of the things through which the door
+     * can run a node, and the graph it ends in takes them over. Dropped at record_begin,
+     * record_abort, a record_end that FAULTs, ctx_free and the Door's end, each after the door's
+     * call that ends its use. */
     Keeps recorded;
     int recording;
+    /* The thread that began the open recording: only it adds to the recording, ends it or aborts
+     * it (recording_owned), so a keep and its node always land in the same recording. */
+    unsigned long recording_thread;
     /* The object whose critical section guards the Door's Python-side records (the open
      * recording). Its own object, not the Door. */
     PyObject* records;
@@ -245,7 +252,14 @@ static const char* const kind_names[]
  * reference to it in `keeps`, which the traverse shows to the garbage collector. So the collector
  * frees a cycle through a node's callables exactly when nothing can start a run of it, and a call
  * the door makes takes its own reference through the weak one (callables_hold) and gets none when
- * the collector has already judged them garbage: it is then refused by name. */
+ * the collector has already judged them garbage: it is then refused by name.
+ *
+ * The owners of a child graph (the objects that hold a graph another library captured, its reverse,
+ * and the memory they were captured over) follow the same rule through the same lists: the open
+ * recording keeps each with a counted reference from its record_child_graph call, the graph the
+ * recording ends in takes the list over in `keeps`, and the reference is dropped once, by
+ * keeps_drop when the recording ends without a graph, or with the graph handle at its collection,
+ * after the door has freed the graph, on whichever thread drops the handle. */
 typedef struct {
     PyObject_HEAD Door* door;
     _Atomic(void*) ptr;
@@ -253,8 +267,8 @@ typedef struct {
     _Atomic Py_ssize_t
         users; /* calls using ptr and launch recipes running the plan; COUNT_CLOSED once freed */
     _Atomic(struct HostNode*) node; /* a host node handle: the node's callables */
-    PyObject**
-        keeps; /* the callables of the nodes the door can run through this handle (counted) */
+    PyObject** keeps;   /* the callables of the nodes the door can run through this handle and the
+                           owners of its child graphs (counted) */
     Py_ssize_t n_keeps; /* fixed once the handle is returned: set while it is made, read after */
 } Handle;
 
@@ -373,16 +387,14 @@ static void door_free_context(Door* d)
 
 /* ---- handles ------------------------------------------------------------------------------- */
 
-/* The handle of a pointer of the door. It takes over `keeps` (the callables it keeps, filled before
- * the collector can see the handle, so no thread traverses a list that is being grown), also when
- * it fails. */
-static PyObject* handle_make_keeping(Door* d, Kind kind, void* ptr, Keeps keeps)
+/* The handle of a pointer of the door, with `keeps` (filled before the collector can see the
+ * handle, so no thread traverses a list that is being grown); NULL with the memory error raised,
+ * `ptr` and `keeps` left to the caller. */
+static PyObject* handle_alloc(Door* d, Kind kind, void* ptr, Keeps keeps)
 {
     Handle* h = (Handle*)PyType_GenericAlloc(handle_type, 0);
-    if (!h) {
-        keeps_drop(&keeps);
+    if (!h)
         return NULL;
-    }
     Py_INCREF((PyObject*)d);
     h->door = d;
     atomic_store(&h->ptr, ptr);
@@ -392,11 +404,29 @@ static PyObject* handle_make_keeping(Door* d, Kind kind, void* ptr, Keeps keeps)
     return (PyObject*)h;
 }
 
+static eg_status handle_release(Door* d, Kind kind, void* ptr);
+
+/* The handle of a pointer of the door through which it can run host nodes or child graphs. It takes
+ * over `ptr` and `keeps` (the callables and owners it keeps), also when it fails: the door then
+ * frees the pointer first, and the keeps drop after it, so nothing the door still holds loses its
+ * owner. */
+static PyObject* handle_make_keeping(Door* d, Kind kind, void* ptr, Keeps keeps)
+{
+    PyObject* h = handle_alloc(d, kind, ptr, keeps);
+    if (!h) {
+        PyObject* raised = PyErr_GetRaisedException();
+        (void)handle_release(d, kind, ptr);
+        keeps_drop(&keeps);
+        PyErr_SetRaisedException(raised);
+    }
+    return h;
+}
+
 /* The handle of a pointer that runs no host node (check 9 refuses a graph, a runner or a host
- * node made here). */
+ * node made here); `ptr` is left to the caller when it fails. */
 static PyObject* handle_make(Door* d, Kind kind, void* ptr)
 {
-    return handle_make_keeping(d, kind, ptr, (Keeps){ NULL, 0 });
+    return handle_alloc(d, kind, ptr, (Keeps){ NULL, 0 });
 }
 
 /* The refusal of a handle of another context or a freed one, in the door's own words for the
@@ -742,10 +772,11 @@ static int arg_size(PyObject* o, const char* name, uint64_t* out)
     return 0;
 }
 
-/* A sequence of integers as an array of `width` bytes (4 or 8) each; None or NULL: none. `name`
- * names the sequence in a refusal, an element as name[i]. The array is PyMem memory the caller
- * frees. */
-static int seq_ints(PyObject* seq, const char* name, size_t width, void** out, Py_ssize_t* n)
+/* A sequence of integers as an array of `width` bytes (4 or 8) each, signed, or unsigned 32-bit
+ * words when `words` is set; None or NULL: none. `name` names the sequence in a refusal, an element
+ * as name[i]. The array is PyMem memory the caller frees. */
+static int seq_numbers(
+    PyObject* seq, const char* name, size_t width, int words, void** out, Py_ssize_t* n)
 {
     *out = NULL;
     *n   = 0;
@@ -764,7 +795,12 @@ static int seq_ints(PyObject* seq, const char* name, size_t width, void** out, P
     for (Py_ssize_t i = 0; i < *n; i++) {
         char element[64];
         snprintf(element, sizeof element, "%s[%zd]", name, i);
-        if (width == sizeof(int32_t)) {
+        if (words) {
+            uint32_t word;
+            if (arg_u32(PyTuple_GetItem(t, i), element, &word) < 0)
+                goto fail;
+            memcpy(v + (size_t)i * width, &word, width);
+        } else if (width == sizeof(int32_t)) {
             int32_t narrow;
             if (arg_i32(PyTuple_GetItem(t, i), element, &narrow) < 0)
                 goto fail;
@@ -783,6 +819,19 @@ fail:
     Py_DECREF(t);
     PyMem_Free(v);
     return -1;
+}
+
+/* A sequence of signed integers of `width` bytes (4 or 8) each, as seq_numbers reads it. */
+static int seq_ints(PyObject* seq, const char* name, size_t width, void** out, Py_ssize_t* n)
+{
+    return seq_numbers(seq, name, width, 0, out, n);
+}
+
+/* A sequence of unsigned 32-bit words (an access or a role per element), as seq_numbers reads it.
+ */
+static int seq_words(PyObject* seq, const char* name, void** out, Py_ssize_t* n)
+{
+    return seq_numbers(seq, name, sizeof(uint32_t), 1, out, n);
 }
 
 /* A sequence of live handles of the kind as an array of door pointers (PyMem memory). */
@@ -1008,8 +1057,8 @@ fail:
  * that frees host memory only, which is the one call the door allows there. A Door never closes
  * the backend library: its handle belongs to the caller of backend_open; the Door's hold on it
  * ends here, after its context is freed. */
-/* The Door owns counted references (the callables an open recording keeps), so the collector sees
- * them: a callable that reaches its Door is a cycle it can free. */
+/* The Door owns counted references (the callables and owners an open recording keeps), so the
+ * collector sees them: a callable or owner that reaches its Door is a cycle it can free. */
 static int Door_traverse(PyObject* o, visitproc visit, void* arg)
 {
     Door* d = (Door*)o;
@@ -1064,6 +1113,7 @@ static PyObject* m_ctx_free(PyObject* self, PyObject* args)
      * again either way */
     door_free_context(d);
     keeps_drop(&d->recorded);
+    d->recording = 0;
     Py_RETURN_NONE;
 }
 
@@ -1940,8 +1990,6 @@ static PyObject* m_runner_new(PyObject* self, PyObject* args, PyObject* kw)
             WITHOUT_GIL(d->fn.eg_runner_free(d->ctx, runner));
         } else {
             res = handle_make_keeping(d, KIND_RUNNER, runner, keeps);
-            if (!res)
-                WITHOUT_GIL(d->fn.eg_runner_free(d->ctx, runner));
         }
     }
 done:
@@ -2041,10 +2089,7 @@ static PyObject* m_runner_graph(PyObject* self, PyObject* args)
         WITHOUT_GIL(d->fn.eg_graph_free(d->ctx, graph));
         return NULL;
     }
-    PyObject* made = handle_make_keeping(d, KIND_GRAPH, graph, keeps);
-    if (!made)
-        WITHOUT_GIL(d->fn.eg_graph_free(d->ctx, graph));
-    return made;
+    return handle_make_keeping(d, KIND_GRAPH, graph, keeps);
 }
 
 /* A pair (slots, planes) as the cotangent or gradient binding of a reverse. */
@@ -2239,16 +2284,29 @@ static PyObject* m_copy(PyObject* self, PyObject* args)
     Py_RETURN_NONE;
 }
 
+/* 1 when no recording is open or the calling thread began it; else 0 with the refusal of `call`
+ * raised. A recording is one thread's, open until its end or abort has returned from the door and
+ * its keeps have moved or dropped: another thread's node could otherwise land in a recording begun
+ * after the one that kept its owner had ended. Read in the records section. */
+static int recording_owned(Door* d, const char* call)
+{
+    if (!d->recording || d->recording_thread == PyThread_get_thread_ident())
+        return 1;
+    PyErr_Format(PyExc_RuntimeError,
+        "%s: a recording is ended, aborted and added to by the thread that began it", call);
+    return 0;
+}
+
 static PyObject* m_record_abort(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
-    if (!PyArg_ParseTuple(args, "") || !door_ready(d))
+    if (!PyArg_ParseTuple(args, "") || !door_ready(d) || !recording_owned(d, "record_abort"))
         return NULL;
     /* whatever the door answers: a recording a failed record_end closed door-side is refused here
      * as not open, and the binding's own record of it ends all the same */
-    int refused  = door_check(d, WITHOUT_GIL(d->fn.eg_record_abort(d->ctx))) < 0;
-    d->recording = 0;
+    int refused = door_check(d, WITHOUT_GIL(d->fn.eg_record_abort(d->ctx))) < 0;
     keeps_drop(&d->recorded);
+    d->recording = 0;
     if (refused)
         return NULL;
     Py_RETURN_NONE;
@@ -2259,9 +2317,18 @@ static PyObject* m_record_begin(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
+    /* A recording stays open until its end or abort has returned from the door: another thread's
+     * begin in that span would open a recording whose state the returning call then clears. It is
+     * refused as the door refuses a second recording, so threads that take turns on one door retry
+     * on the one refusal they know. */
+    if (d->recording && d->recording_thread != PyThread_get_thread_ident()) {
+        PyErr_SetString(door_errors[EG_BAD_REQUEST - 1], "eg_record_begin: already recording");
+        return NULL;
+    }
     if (door_check(d, WITHOUT_GIL(d->fn.eg_record_begin(d->ctx))) < 0)
         return NULL;
-    d->recording = 1;
+    d->recording        = 1;
+    d->recording_thread = PyThread_get_thread_ident();
     keeps_drop(&d->recorded);
     Py_RETURN_NONE;
 }
@@ -2420,11 +2487,26 @@ static PyObject* graph_made(Door* d, eg_graph* graph)
 {
     Keeps keeps      = d->recorded;
     d->recorded      = (Keeps){ NULL, 0 };
-    d->recording     = 0;
     PyObject* handle = handle_make_keeping(d, KIND_GRAPH, graph, keeps);
-    if (!handle)
-        WITHOUT_GIL(d->fn.eg_graph_free(d->ctx, graph));
+    d->recording     = 0; /* only once the keeps have moved to the graph or dropped */
     return handle;
+}
+
+/* What record_end answers for the door's status `st`: the graph, or the refusal raised. A refusal
+ * leaves the recording open; a FAULT has ended it with no graph, so its keeps drop (after the door
+ * ended its use of them, and with the reason already taken). */
+static PyObject* record_end_answer(Door* d, eg_status st, eg_graph* graph)
+{
+    if (st == EG_OK)
+        return graph_made(d, graph);
+    door_raise(d, st);
+    if (st == EG_FAULT) {
+        PyObject* raised = PyErr_GetRaisedException();
+        keeps_drop(&d->recorded);
+        d->recording = 0;
+        PyErr_SetRaisedException(raised);
+    }
+    return NULL;
 }
 
 /* record_end(diff=None, constants=()): the graph that replays the recording. diff is a sequence of
@@ -2436,7 +2518,8 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
     eg_graph* graph      = NULL;
     PyObject* odiff      = Py_None;
     PyObject* oconstants = Py_None;
-    if (!PyArg_ParseTuple(args, "|OO", &odiff, &oconstants) || !door_ready(d))
+    if (!PyArg_ParseTuple(args, "|OO", &odiff, &oconstants) || !door_ready(d)
+        || !recording_owned(d, "record_end"))
         return NULL;
     if (odiff == Py_None && oconstants != Py_None) {
         PyErr_SetString(PyExc_TypeError,
@@ -2444,9 +2527,8 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
         return NULL;
     }
     if (odiff == Py_None) {
-        if (door_check(d, WITHOUT_GIL(d->fn.eg_record_end(d->ctx, NULL, &graph))) < 0)
-            return NULL;
-        return graph_made(d, graph);
+        eg_status st = WITHOUT_GIL(d->fn.eg_record_end(d->ctx, NULL, &graph));
+        return record_end_answer(d, st, graph);
     }
     PyObject* t = PySequence_Tuple(odiff);
     if (!t)
@@ -2503,12 +2585,12 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
         .vjps                                       = vjp,
         .n_constants                                = (int32_t)n_constants,
         .constants                                  = constants };
-    int bad = door_check(d, WITHOUT_GIL(d->fn.eg_record_end(d->ctx, &desc, &graph))) < 0;
+    eg_status st                   = WITHOUT_GIL(d->fn.eg_record_end(d->ctx, &desc, &graph));
     PyMem_Free(vjp);
     PyMem_Free(constants);
     Py_DECREF(t);
     Py_DECREF(tc);
-    return bad ? NULL : graph_made(d, graph);
+    return record_end_answer(d, st, graph);
 fail:
     PyMem_Free(vjp);
     PyMem_Free(constants);
@@ -3714,14 +3796,14 @@ static PyObject* m_host_node(PyObject* self, PyObject* args, PyObject* kw)
         return NULL;
     }
     /* the node's own handle keeps the callables (the reference of `callables` is given to it) */
-    Keeps keeps      = { NULL, 0 };
-    PyObject* handle = keeps_add(&keeps, callables) == 0
-        ? handle_make_keeping(d, KIND_HOST_NODE, made, keeps)
-        : NULL;
+    Keeps keeps = { NULL, 0 };
+    if (keeps_add(&keeps, callables) < 0) {
+        WITHOUT_GIL(d->fn.eg_host_node_free(d->ctx, made));
+        return NULL;
+    }
+    PyObject* handle = handle_make_keeping(d, KIND_HOST_NODE, made, keeps);
     if (handle)
         atomic_store(&((Handle*)handle)->node, node);
-    else
-        WITHOUT_GIL(d->fn.eg_host_node_free(d->ctx, made));
     return handle;
 }
 
@@ -3766,7 +3848,8 @@ static PyObject* m_host_call(PyObject* self, PyObject* args)
      * and another thread's record_end in that span would take the list without them. When the call
      * is refused the keep stays until the recording ends (a graph keeping a callable it cannot run
      * is harmless). */
-    if (d->recording && host_call_records(d, (Handle*)onode) < 0)
+    if (!recording_owned(d, "host_call")
+        || (d->recording && host_call_records(d, (Handle*)onode) < 0))
         goto done;
     if (door_check(d,
             WITHOUT_GIL(d->fn.eg_host_call(d->ctx, node, (int32_t)n_planes,
@@ -3778,6 +3861,93 @@ static PyObject* m_host_call(PyObject* self, PyObject* args)
 done:
     PyMem_Free(planes);
     PyMem_Free(access);
+    return res;
+}
+
+/* record_child_graph(name, graph, planes, access, owner, *, vjp=0, vjp_planes=(), vjp_of=(),
+ * vjp_role=(), vjp_owner=None, flags=0): records `graph`, a driver graph another library captured,
+ * as one child node of the open recording, with `vjp` its reverse; `access` has one entry per
+ * plane, `vjp_of` and `vjp_role` one per vjp plane. owner, and vjp_owner (given exactly when vjp
+ * is), are kept by the recording, then by its graph (the rule at Handle). Only the thread that
+ * began the recording adds to it. None, or the refusal raised. */
+static PyObject* m_record_child_graph(PyObject* self, PyObject* args, PyObject* kw)
+{
+    static char* names[] = { "name", "graph", "planes", "access", "owner", "vjp", "vjp_planes",
+        "vjp_of", "vjp_role", "vjp_owner", "flags", NULL };
+    Door* d              = (Door*)self;
+    const char* name;
+    PyObject *ograph, *oplanes, *oaccess, *owner, *ovjp = NULL, *ovjp_planes = NULL;
+    PyObject *ovjp_of = NULL, *ovjp_role = NULL, *vjp_owner = Py_None, *oflags = NULL;
+    uint64_t graph, vjp = 0;
+    uint32_t flags = 0;
+    void **planes = NULL, **vjp_planes = NULL;
+    void *access = NULL, *vjp_of = NULL, *vjp_role = NULL;
+    Py_ssize_t n_planes = 0, n_access = 0, n_vjp_planes = 0, n_vjp_of = 0, n_vjp_role = 0;
+    PyObject* res = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sOOOO|$OOOOOO", names, &name, &ograph, &oplanes,
+            &oaccess, &owner, &ovjp, &ovjp_planes, &ovjp_of, &ovjp_role, &vjp_owner, &oflags)
+        || arg_size(ograph, "graph", &graph) < 0 || (ovjp && arg_size(ovjp, "vjp", &vjp) < 0)
+        || (oflags && arg_u32(oflags, "flags", &flags) < 0))
+        goto done;
+    if (owner == Py_None) {
+        PyErr_SetString(
+            PyExc_TypeError, "record_child_graph: owner is the object that keeps the graph alive");
+        goto done;
+    }
+    if ((vjp != 0) != (vjp_owner != Py_None)) {
+        PyErr_SetString(PyExc_TypeError,
+            vjp ? "record_child_graph: vjp_owner is the object that keeps the vjp graph alive"
+                : "record_child_graph: vjp_owner without vjp; pass it with the vjp graph it keeps "
+                  "alive");
+        goto done;
+    }
+    if (!door_ready(d) || seq_handles(d, oplanes, KIND_PLANE, &planes, &n_planes) < 0
+        || seq_handles(d, ovjp_planes, KIND_PLANE, &vjp_planes, &n_vjp_planes) < 0
+        || seq_words(oaccess, "access", &access, &n_access) < 0
+        || seq_ints(ovjp_of, "vjp_of", sizeof(int32_t), &vjp_of, &n_vjp_of) < 0
+        || seq_words(ovjp_role, "vjp_role", &vjp_role, &n_vjp_role) < 0)
+        goto done;
+    if (n_planes != n_access) {
+        PyErr_SetString(PyExc_ValueError, "record_child_graph: planes and access differ in length");
+        goto done;
+    }
+    if (n_vjp_planes != n_vjp_of || n_vjp_planes != n_vjp_role) {
+        PyErr_SetString(PyExc_ValueError,
+            "record_child_graph: vjp_planes, vjp_of and vjp_role differ in length");
+        goto done;
+    }
+    if (!d->recording) {
+        PyErr_SetString(PyExc_RuntimeError, "record_child_graph: no recording is open");
+        goto done;
+    }
+    if (!recording_owned(d, "record_child_graph"))
+        goto done;
+    /* The recording keeps both owners BEFORE the door call, as host_call keeps a node's callables:
+     * the call runs without the section, and another thread's record_end in that span would take
+     * the list without them. When the call is refused the keeps stay until the recording ends. */
+    if (keeps_add(&d->recorded, Py_NewRef(owner)) < 0
+        || (vjp_owner != Py_None && keeps_add(&d->recorded, Py_NewRef(vjp_owner)) < 0))
+        goto done;
+    struct eg_child_graph_desc desc = { .struct_size = sizeof desc,
+        .flags                                       = flags,
+        .graph                                       = graph,
+        .vjp                                         = vjp,
+        .name                                        = name,
+        .planes                                      = (eg_plane* const*)planes,
+        .access                                      = (const uint32_t*)access,
+        .vjp_planes                                  = (eg_plane* const*)vjp_planes,
+        .vjp_of                                      = (const int32_t*)vjp_of,
+        .vjp_role                                    = (const uint32_t*)vjp_role,
+        .n_planes                                    = (int32_t)n_planes,
+        .n_vjp_planes                                = (int32_t)n_vjp_planes };
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_child_graph(d->ctx, &desc))) == 0)
+        res = Py_NewRef(Py_None);
+done:
+    PyMem_Free(planes);
+    PyMem_Free(vjp_planes);
+    PyMem_Free(access);
+    PyMem_Free(vjp_of);
+    PyMem_Free(vjp_role);
     return res;
 }
 
@@ -5012,6 +5182,7 @@ static PyObject* m_launch_recipe_free(PyObject* self, PyObject* args)
     A(record_fork_end)                                                                             \
     A(record_wait)                                                                                 \
     A(record_end)                                                                                  \
+    K(record_child_graph)                                                                          \
     A(graph_launch)                                                                                \
     K(graph_reverse)                                                                               \
     A(graph_describe)                                                                              \
@@ -5172,10 +5343,23 @@ static PyObject* Door_stream(PyObject* self, void* closure)
     return read ? PyLong_FromLongLong((long long)info.stream) : NULL;
 }
 
+/* Door.recording: whether a recording is open on the context (record_begin opens it, record_end
+ * and record_abort close it), read in the section that guards the open recording. */
+static PyObject* Door_recording(PyObject* self, void* closure)
+{
+    (void)closure;
+    Door* d = (Door*)self;
+    int recording;
+    SECTION_BEGIN(d->records) recording = d->recording;
+    SECTION_END
+    return PyBool_FromLong(recording);
+}
+
 static PyGetSetDef door_getset[] = {
     { "backend", Door_backend, NULL, NULL, NULL },
     { "machine_name", Door_machine_name, NULL, NULL, NULL },
     { "stream", Door_stream, NULL, NULL, NULL },
+    { "recording", Door_recording, NULL, NULL, NULL },
     { NULL, NULL, NULL, NULL, NULL },
 };
 

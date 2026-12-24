@@ -5,6 +5,7 @@ caller opened. The units come from the door's own fixture, built beside the exte
 libfixture_unit.<dylib or so>. numpy is the oracle.
 """
 
+import ctypes
 import gc
 import math
 import os
@@ -2437,6 +2438,381 @@ def check_record_abort(door, done, raises):
     )
 
 
+class Captured:
+    """A stand-in for the object another library hands out with a captured graph: what the
+    recording must keep alive.
+    """
+
+
+def watched(word):
+    """A Captured object, a weak reference to it and the list its release is noted in: the
+    reference's callback notes `word` there, so a release that runs twice or never shows.
+    """
+    released = []
+    owner = Captured()
+    return owner, weakref.ref(owner, lambda _: released.append(word)), released
+
+
+def child_call(door, owner, planes, access, change):
+    """A call of record_child_graph over `planes` with `access`, `owner` and the members in
+    `change` set apart from a good call's.
+    """
+    call = dict(name="step", graph=0x1000, planes=planes, access=access, owner=owner)
+    call.update(change)
+    return lambda: door.record_child_graph(**call)
+
+
+def check_child_graph(door, backend, done, raises):
+    """record_child_graph and Door.recording on a host context, which refuses every child graph.
+
+    The door's refusal passes through in its own words; the binding's own refusals come before the
+    door is asked and keep nothing; the owners a refused call kept are released once, when the
+    recording ends: at record_abort, at ctx_free, or with the graph the recording ended in.
+    """
+    for name in ("EG_GNODE_CHILD", "EG_CHILD_VALUE", "EG_CHILD_COTANGENT", "EG_CHILD_GRADIENT"):
+        assert getattr(o, name) == header_constants()[name], name
+    assert o.EG_CHILD_NOT_BITWISE == header_constants()["EG_CHILD_NOT_BITWISE"] == 1
+    done.append("the node kind and the child graph's role and flag words are the header's")
+
+    assert door.recording is False
+    door.record_begin()
+    assert door.recording is True
+    door.record_abort()
+    assert door.recording is False
+    door.record_begin()
+    door.graph_free(door.record_end())
+    assert door.recording is False
+    e = raises(AttributeError, lambda: setattr(door, "recording", True), "Door.recording: set")
+    assert door.recording is False, str(e)
+    done.append("Door.recording: True from record_begin to record_end or record_abort, read-only")
+
+    read, written = door.plane_wrap(np.ones(4)), door.plane_wrap(np.zeros(4))
+    both = [o.EG_ACCESS_READ, o.EG_ACCESS_WRITE]
+    owner, alive, released = watched("owner")
+    held = sys.getrefcount(owner)
+    e = raises(RuntimeError, child_call(door, owner, [read, written], both, {}), "not recording")
+    assert str(e) == "record_child_graph: no recording is open", str(e)
+    del e
+    assert sys.getrefcount(owner) == held, "a call refused as not recording kept its owner"
+
+    # the binding's own refusals: raised before the door is asked (the door's stored reason is
+    # the one before them) and before anything is kept
+    door.record_begin()
+    before = door.error()
+    rows = (
+        (ValueError, "planes and access differ in length", {"access": both[:1]}),
+        (ValueError, "vjp_planes, vjp_of and vjp_role differ in length", {"vjp_of": [0]}),
+        (TypeError, "expected a plane handle", {"planes": [read, 7]}),
+        (ValueError, "graph is -1, outside", {"graph": -1}),
+        (ValueError, "vjp is -1, outside", {"vjp": -1}),
+        (ValueError, "flags is 4294967296, outside", {"flags": 2**32}),
+        (ValueError, "access[1] is 4294967296, outside", {"access": [1, 2**32]}),
+        (ValueError, "access[1] is -1, outside 0 to 4294967295", {"access": [1, -1]}),
+        (
+            ValueError,
+            "vjp_role[0] is -1, outside 0 to 4294967295",
+            {"vjp": 0x2000, "vjp_owner": owner, "vjp_planes": [read], "vjp_of": [0]}
+            | {"vjp_role": [-1]},
+        ),
+        (
+            TypeError,
+            "record_child_graph: owner is the object that keeps the graph alive",
+            {"owner": None},
+        ),
+        (
+            TypeError,
+            "record_child_graph: vjp_owner is the object that keeps the vjp graph alive",
+            {"vjp": 0x2000},
+        ),
+        (
+            TypeError,
+            "record_child_graph: vjp_owner without vjp; pass it with the vjp graph it keeps alive",
+            {"vjp_owner": owner},
+        ),
+        (TypeError, "'unknown'", {"unknown": 1}),
+    )
+    for error, words, change in rows:
+        call = child_call(door, owner, [read, written], both, change)
+        e = raises(error, call, f"record_child_graph: {words}")
+        assert words in str(e), str(e)
+        assert door.error() == before, door.error()
+    del call, e, rows  # the last call, its traceback and the rows hold the owner
+    assert sys.getrefcount(owner) == held, "a call the binding refused kept its owner"
+    done.append("record_child_graph: the binding's own refusals come before the door and keep none")
+
+    # the door's refusals pass through in its words: the struct, plane and vjp checks, then the
+    # host context's; each argument reaches the door in its member
+    vjp_buffer = door.plane_wrap(np.zeros(4))
+    refused = (
+        (o.BadRequest, "eg_child_graph_desc.name: required, not empty", {"name": ""}),
+        (o.BadRequest, "child graph 'step': the graph handle is 0", {"graph": 0}),
+        (
+            o.BadRequest,
+            "child graph 'step': declare at least one plane it reads or writes",
+            {"planes": [], "access": []},
+        ),
+        (
+            o.BadRequest,
+            "eg_record_child_graph: planes[1]: access 4 is not EG_ACCESS_READ (1),",
+            {"access": [1, 4]},
+        ),
+        (
+            o.BadRequest,
+            "eg_record_child_graph: planes[1] is declared twice (with planes[0])",
+            {"planes": [read, read]},
+        ),
+        (
+            o.BadRequest,
+            "child graph 'step': n_vjp_planes 1 without vjp",
+            {"vjp_planes": [vjp_buffer], "vjp_of": [0], "vjp_role": [o.EG_CHILD_GRADIENT]},
+        ),
+        (
+            o.BadRequest,
+            "child graph 'step' vjp_planes[0]: vjp_of 5 is outside the 2 declared planes",
+            {"vjp": 0x2000, "vjp_owner": owner, "vjp_planes": [vjp_buffer], "vjp_of": [5]}
+            | {"vjp_role": [3]},
+        ),
+        (
+            o.BadRequest,
+            "child graph 'step' vjp_planes[0]: role 7 is not EG_CHILD_VALUE (1),",
+            {"vjp": 0x2000, "vjp_owner": owner, "vjp_planes": [vjp_buffer], "vjp_of": [0]}
+            | {"vjp_role": [7]},
+        ),
+        (
+            o.NotWritten,
+            "child graph 'step': a host context records no driver graph; a graph another library "
+            "captured is device work and runs in a recording of a device context",
+            {"vjp": 0x2000, "vjp_owner": owner, "vjp_planes": [vjp_buffer], "vjp_of": [0]}
+            | {"vjp_role": [3]},
+        ),
+        (
+            o.NotWritten,
+            "child graph 'step': a host context records no driver graph",
+            {"flags": o.EG_CHILD_NOT_BITWISE},
+        ),
+    )
+    for error, words, change in refused:
+        call = child_call(door, owner, [read, written], both, change)
+        e = raises(error, call, f"record_child_graph: {words}")
+        assert words in refusal_text(door, e), str(e)
+    del call, e, refused
+    assert door.recording is True, "a refused child graph closed the recording"
+    done.append(
+        "record_child_graph: the door's refusals pass through in its words, the recording open"
+    )
+    door.record_abort()
+    assert alive() is not None and released == [], "an owner the caller holds was released"
+    assert sys.getrefcount(owner) == held, "record_abort left a keep of the owner"
+    door.record_begin()
+
+    # the owners a refused call kept: once each however often they are named, released at
+    # record_abort and never before
+    reverse_owner, reverse_alive, reverse_released = watched("reverse owner")
+    for _ in range(2):
+        reverse = {
+            "vjp": 0x2000,
+            "vjp_planes": [vjp_buffer],
+            "vjp_of": [0],
+            "vjp_role": [o.EG_CHILD_GRADIENT],
+            "vjp_owner": reverse_owner,
+        }
+        raises(
+            o.NotWritten,
+            child_call(door, owner, [read, written], both, reverse),
+            "record_child_graph: refused on a host context, owners kept",
+        )
+    del reverse
+    assert sys.getrefcount(owner) == held + 1, "the recording keeps one reference to the owner"
+    same = {"vjp": 0x2000, "vjp_owner": owner, "vjp_planes": [vjp_buffer], "vjp_of": [0]}
+    raises(
+        o.NotWritten,
+        child_call(door, owner, [read, written], both, same | {"vjp_role": [3]}),
+        "record_child_graph: owner and vjp_owner one object",
+    )
+    del same
+    assert sys.getrefcount(owner) == held + 1, "owner and vjp_owner, one object, kept twice"
+    del owner, reverse_owner
+    gc.collect()
+    assert alive() is not None and reverse_alive() is not None, "an owner died in the recording"
+    door.record_abort()
+    assert alive() is None and reverse_alive() is None, "record_abort kept an owner"
+    gc.collect()
+    assert released == ["owner"] and reverse_released == ["reverse owner"], (
+        released,
+        reverse_released,
+    )
+    done.append(
+        "record_child_graph: a refused call's owners are kept once and released once at "
+        "record_abort"
+    )
+
+    # the graph a recording ends in takes the keeps over: released with its handle, after the
+    # graph is freed
+    src, dst = door.plane_wrap(np.full(4, 3.0)), door.plane_wrap(np.zeros(4))
+    owner, alive, released = watched("owner")
+    door.record_begin()
+    raises(
+        o.NotWritten,
+        child_call(door, owner, [read, written], both, {}),
+        "record_child_graph: refused, then the recording ends",
+    )
+    door.copy(src, dst)
+    graph = door.record_end()
+    del owner
+    gc.collect()
+    assert alive() is not None, "the graph did not take over the recording's keeps"
+    door.graph_launch(graph)
+    door.graph_free(graph)
+    assert alive() is not None, "an owner was released before its graph handle"
+    del graph
+    gc.collect()
+    assert released == ["owner"], released
+    owner, alive, released = watched("owner")
+    held = sys.getrefcount(owner)
+    door.record_begin()
+    raises(
+        o.NotWritten,
+        child_call(door, owner, [read, written], both, {}),
+        "record_child_graph: refused, the caller holding the owner",
+    )
+    door.copy(src, dst)
+    graph = door.record_end()
+    assert sys.getrefcount(owner) == held + 1, "the graph keeps one reference to the owner"
+    door.graph_free(graph)
+    del graph
+    gc.collect()
+    assert sys.getrefcount(owner) == held and alive() is not None, "an owner dropped twice"
+    done.append(
+        "record_child_graph, record_end: the graph keeps the owners and releases them once, with "
+        "its handle"
+    )
+
+    # a context freed with a recording open releases what the recording kept
+    other = o.Door(backend)
+    plane = other.plane_wrap(np.ones(2))
+    owner, alive, released = watched("owner")
+    other.record_begin()
+    raises(
+        o.NotWritten,
+        child_call(other, owner, [plane], [o.EG_ACCESS_READ], {}),
+        "record_child_graph: refused, then the context is freed",
+    )
+    del owner
+    assert other.recording is True
+    other.ctx_free()
+    assert alive() is None and released == ["owner"], released
+    assert other.recording is False, "ctx_free left the recording open"
+    done.append("record_child_graph, ctx_free: the open recording's owners are released once")
+
+
+def open_device_child(door, source, owner):
+    """Open a recording of `door` with one child node, a driver graph the door itself captured: a
+    copy of `source` into a device plane, and after it a copy into a second one. The captured graph
+    belongs to `owner`, as a captured graph belongs to the library that captured it. Answers the
+    plane the recording reads and the one it ends in.
+    """
+    middle = to_device(door, np.zeros_like(source))
+    end = to_device(door, np.zeros_like(source))
+    plane = to_device(door, source)
+    door.record_begin()
+    door.copy(plane, middle)
+    owner.graph = door.record_end()
+    door.record_begin()
+    door.record_child_graph(
+        "copy",
+        door.graph_driver_graph(owner.graph),
+        [plane, middle],
+        [o.EG_ACCESS_READ, o.EG_ACCESS_WRITE],
+        owner,
+    )
+    door.copy(middle, end)
+    return plane, end
+
+
+def record_device_child(door, source, owner):
+    """The graph of the recording `open_device_child` opens, and its two planes."""
+    planes = open_device_child(door, source, owner)
+    return door.record_end(), *planes
+
+
+def check_child_graph_device(door, done):
+    """On a device context a child graph replays in its graph, which keeps its owner until the
+    graph handle is gone; the same with the release on another thread.
+    """
+    import test_door_threads  # it imports this module: read once both are loaded
+
+    source = np.arange(8.0)
+    owner, alive, released = watched("owner")
+    graph, plane, end = record_device_child(door, source, owner)
+    del owner
+    gc.collect()
+    assert alive() is not None, "the graph did not keep the child graph's owner"
+    for round_ in range(3):
+        values = source + round_
+        host = door.plane_wrap(values)
+        door.copy(host, plane)
+        door.plane_free(host)
+        door.graph_launch(graph)
+        door.sync()
+        assert np.array_equal(from_device(door, end, source), values), round_
+    door.graph_free(graph)
+    assert alive() is not None, "an owner was released before its graph handle"
+    del graph
+    gc.collect()
+    assert released == ["owner"], released
+    held_owner = Captured()
+    held = sys.getrefcount(held_owner)
+    graph = record_device_child(door, source, held_owner)[0]
+    assert sys.getrefcount(held_owner) == held + 1, "the graph keeps one reference to the owner"
+    door.graph_free(graph)
+    del graph
+    gc.collect()
+    assert sys.getrefcount(held_owner) == held, "an owner the caller holds was dropped twice"
+    done.append(
+        "record_child_graph on a device: a child replays, its owner kept until its graph is freed"
+    )
+    test_door_threads.child_graph_released_on_another_thread(
+        door, lambda owner: record_device_child(door, source, owner)[0]
+    )
+    done.append(
+        "record_child_graph on a device: recorded on one thread, freed on another, released once"
+    )
+
+
+def spoil_capture(stream):
+    """End the driver's capture of `stream` as invalid: a wait for a captured stream does, and what
+    the capture's owner is then told when it asks for its graph is a failure.
+    """
+    driver, device, context = ctypes.CDLL("libcuda.so.1"), ctypes.c_int(), ctypes.c_void_p()
+    assert driver.cuDeviceGet(ctypes.byref(device), 0) == 0
+    assert driver.cuDevicePrimaryCtxRetain(ctypes.byref(context), device) == 0
+    assert driver.cuCtxPushCurrent_v2(context) == 0
+    assert driver.cuStreamSynchronize(ctypes.c_void_p(stream)) != 0, "the stream had no capture"
+    assert driver.cuCtxPopCurrent_v2(ctypes.byref(context)) == 0
+    assert driver.cuDevicePrimaryCtxRelease_v2(device) == 0
+
+
+def check_child_graph_fault(door, done, raises):
+    """A record_end that the driver fails is a FAULT which has ended the recording: Door.recording
+    is False, the owners it kept are released once, and the door records again.
+    """
+    source = np.arange(8.0)
+    owner, alive, released = watched("owner")
+    open_device_child(door, source, owner)
+    del owner
+    gc.collect()
+    assert alive() is not None, "the recording did not keep the child graph's owner"
+    spoil_capture(door.stream)
+    e = raises(o.Fault, door.record_end, "record_end: the driver ended the capture")
+    assert "eg_record_end: the device capture failed" in str(e), str(e)
+    del e
+    gc.collect()
+    assert door.recording is False, "a FAULT left the recording open"
+    assert released == ["owner"], released
+    door.graph_free(record_device_child(door, source, Captured())[0])
+    done.append("record_end on a device: a FAULT ends the recording and releases its owners once")
+
+
 def device_door(backend):
     """A context on device 0, or None where there is none: NOT_WRITTEN from a door built without a
     device group, BAD_REQUEST from one built with it where no CUDA driver opens.
@@ -2454,6 +2830,9 @@ DEVICE_PLAN_ROWS = (
     "emulated slot on a device plan",
     "device gemm_new, gemm_run",
     "gemm units on a device plan",
+    "record_child_graph on a device: a child replays, its owner kept until its graph is freed",
+    "record_child_graph on a device: recorded on one thread, freed on another, released once",
+    "record_end on a device: a FAULT ends the recording and releases its owners once",
 )
 
 
@@ -2498,7 +2877,7 @@ def check_device(door, done, raises):
     # an image the device cannot run is refused naming the unit, its file and the device
     e = raises(
         o.BadRequest,
-        lambda: door.unit_load(DEVICE_FIXTURE, "sass70", digest(0xE3)),
+        lambda: door.unit_load(DEVICE_FIXTURE, "otherarch", digest(0xE3)),
         "unit_load: an image with no code for this device",
     )
     text = refusal_text(door, e)
@@ -2613,6 +2992,8 @@ def run(done, raises, not_run, backends):
             else:
                 check_device(on_device, done, raises)
                 check_device_warp(on_device, done, not_run)
+                check_child_graph_device(on_device, done)
+                check_child_graph_fault(on_device, done, raises)
     else:
         not_run.append("Door: the cuda library refuses by name: no CUDA_LIB")
         device_rows_not_run(not_run, "no cuda library (no CUDA_LIB)")
@@ -3276,6 +3657,7 @@ def run(done, raises, not_run, backends):
     check_gather_table(door, done, raises)
     check_reverse_options(door, done, raises)
     check_record_abort(door, done, raises)
+    check_child_graph(door, cpu, done, raises)
     check_segmented(door, done, raises)
     check_auto_set(door, done, raises)
     check_integer_ranges(door, cpu, done, raises)
