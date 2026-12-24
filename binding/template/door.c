@@ -176,6 +176,8 @@ typedef struct {
 typedef struct {
     PyObject_HEAD DoorFunctions fn;
     Backend* backend; /* strong reference: the library the functions of `fn` live in */
+    /* The device of the context, which never changes: read once, when the context is made. */
+    int32_t device;
     /* NULL once the context is freed. Atomic: a call reads it on its own thread while ctx_free may
      * run on another; the count below orders the two. */
     _Atomic(eg_ctx*) ctx;
@@ -1047,6 +1049,12 @@ static PyObject* Door_new(PyTypeObject* type, PyObject* args, PyObject* kw)
         door_raise(d, st);
         goto fail;
     }
+    struct eg_ctx_info info = { .struct_size = sizeof info };
+    if ((st = d->fn.eg_ctx_info(made, &info)) != EG_OK) {
+        door_raise(d, st);
+        goto fail;
+    }
+    d->device = info.device;
     return (PyObject*)d;
 fail:
     Py_DECREF((PyObject*)d);
@@ -5343,6 +5351,14 @@ static PyObject* Door_stream(PyObject* self, void* closure)
     return read ? PyLong_FromLongLong((long long)info.stream) : NULL;
 }
 
+/* Door.device: the ordinal of the device the context works on, -1 for a host context. It asks the
+ * door nothing, so a caller may read it before every call. */
+static PyObject* Door_device(PyObject* self, void* closure)
+{
+    (void)closure;
+    return PyLong_FromLong(((Door*)self)->device);
+}
+
 /* Door.recording: whether a recording is open on the context (record_begin opens it, record_end
  * and record_abort close it), read in the section that guards the open recording. */
 static PyObject* Door_recording(PyObject* self, void* closure)
@@ -5359,6 +5375,7 @@ static PyGetSetDef door_getset[] = {
     { "backend", Door_backend, NULL, NULL, NULL },
     { "machine_name", Door_machine_name, NULL, NULL, NULL },
     { "stream", Door_stream, NULL, NULL, NULL },
+    { "device", Door_device, NULL, NULL, NULL },
     { "recording", Door_recording, NULL, NULL, NULL },
     { NULL, NULL, NULL, NULL, NULL },
 };

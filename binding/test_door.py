@@ -2871,6 +2871,8 @@ def check_device(door, done, raises):
     platform_word = door.ctx_info()["platform"]
     assert platform_word == "CUDA", platform_word
     done.append("ctx_info: a device context's platform word is CUDA")
+    assert door.device == door.ctx_info()["device"] == 0, door.device
+    done.append("Door.device: the ordinal of a device context, as ctx_info states it")
     check_device_streams(door, done, raises)
     rng = np.random.default_rng(11)
 
@@ -3004,6 +3006,10 @@ def run(done, raises, not_run, backends):
     # the array framework's word for the context's arrays is the door's to state
     assert info["platform"] == "cpu", info
     done.append("Door, ctx_info: a host context, whose platform word is cpu")
+    assert door.device == info["device"] == -1, door.device
+    e = raises(AttributeError, lambda: setattr(door, "device", 0), "Door.device: set")
+    assert door.device == -1, str(e)
+    done.append("Door.device: -1 on a host context, read-only")
     # the class key of the dispatch weights: row -1 is the built-in row (no card states a class
     # row for a host); the key is what the machine reads, a CPUID vendor and family on x86 and
     # vendor 0 ("other") where there is no CPUID
