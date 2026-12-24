@@ -8,7 +8,7 @@ use super::unit_meta::{DispatchStrategy, Slot as MetaSlot, SlotRole, UnitMeta};
 use super::{canonical, corrections, corrections_of, finished_slot, walk_of, wing, Cards, Pending};
 use aether_contract::names::binding_name;
 use aether_contract::refuse::{fault, not_written, Refusal};
-use aether_contract::types::{Access, Dtype, Segment};
+use aether_contract::types::{Access, Dtype, Role, Segment};
 use raptor_ir::record::Ctx;
 use raptor_ir::value::{ttype_val, Val};
 use raptor_wings::segment::{
@@ -160,6 +160,13 @@ fn branches(
         sweep: (!fixed).then(|| sweep_name(&request.name)),
         selector_reads,
     };
+    // a branch unit is guarded by every mask the kernel declares, whether or not one of its sinks reads it
+    let masks: Vec<DeclaredSlot> = member
+        .declared
+        .iter()
+        .filter(|slot| slot.role == Role::Terminated)
+        .cloned()
+        .collect();
     let mut units = vec![];
     for branch in 0..split.branches {
         // SAFETY: the caller's context is not read elsewhere while the units are made.
@@ -170,10 +177,12 @@ fn branches(
             j: branch as i64,
         };
         let name = ours.branches[branch].clone();
+        let mut kept = corrections_of(ctx, &member.declared, &made);
+        kept.extend(masks.iter().cloned());
         units.push(Pending {
             member: unit_member(
                 ctx,
-                (name, corrections_of(ctx, &member.declared, &made)),
+                (name, kept),
                 made,
                 (Some((&offsets, !fixed)), request.kernel_index_width()?),
             ),
@@ -367,10 +376,10 @@ pub(super) fn sweep_request(
 }
 
 /// The body of one split unit: its walk declares the offsets plane for a branch unit (floored to the cross-sample access class
-/// when the branch is guarded), and the finished-count plane for a finishing one.
+/// when the branch is guarded), the slots `kept` of the kernel's own, and the finished-count plane for a finishing one.
 fn unit_member(
     ctx: *mut Ctx,
-    (name, corrections): (String, Vec<DeclaredSlot>),
+    (name, kept): (String, Vec<DeclaredSlot>),
     sinks: Vec<u32>,
     (branch, width): (Option<(&str, bool)>, IndexWidth),
 ) -> Member {
@@ -380,7 +389,7 @@ fn unit_member(
         declared: branch
             .iter()
             .map(|(offsets, _)| DeclaredSlot::lookup(offsets, Dtype::integer("i64")))
-            .chain(corrections)
+            .chain(kept)
             .collect(),
         force: branch
             .filter(|(_, guarded)| *guarded)
@@ -505,6 +514,35 @@ mod tests {
             assert_eq!(group.sweep.as_deref(), Some("k__sweep"));
             assert!(group.classify.is_none());
         });
+    }
+
+    #[test]
+    fn every_branch_unit_declares_each_mask_of_the_kernel_whether_or_not_a_sink_reads_it() {
+        for moving in [false, true] {
+            with_kernel("SegmentedDispatch", moving, |ctx, request, member| {
+                let mask = |name: &str| DeclaredSlot {
+                    role: Role::Terminated,
+                    ..DeclaredSlot::lookup(name, Dtype::Bool)
+                };
+                let member = Member {
+                    declared: vec![mask("terminated"), mask("rejected")],
+                    ..member.clone()
+                };
+                let (units, group) = branches(ctx, request, &member, Find::Segmented)
+                    .unwrap()
+                    .expect("a split");
+                for unit in &units[..group.k] {
+                    let masks: Vec<&str> = unit
+                        .member
+                        .declared
+                        .iter()
+                        .filter(|slot| slot.role == Role::Terminated)
+                        .map(|slot| slot.name.as_str())
+                        .collect();
+                    assert_eq!(masks, ["terminated", "rejected"], "{}", unit.member.name);
+                }
+            });
+        }
     }
 
     /// The answer for the host to the kernel `y = dispatch(k; x + 1, x * 2)` pinned to the segmented strategy, with the same kernel
