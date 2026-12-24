@@ -6,15 +6,16 @@
 use super::request::{Body, DeclaredSlot, KernelRequest, Member, UnitAnswer};
 use super::unit_meta::{DispatchStrategy, Slot as MetaSlot, SlotRole, UnitMeta};
 use super::{canonical, corrections, corrections_of, finished_slot, walk_of, wing, Cards, Pending};
-use aether_writers::contract::types::{Access, Dtype, Segment};
-use aether_writers::refuse::{fault, not_written, Refusal};
-use aether_writers::spell::binding_name;
+use aether_contract::names::binding_name;
+use aether_contract::refuse::{fault, not_written, Refusal};
+use aether_contract::types::{Access, Dtype, Role, Segment};
 use raptor_ir::record::Ctx;
 use raptor_ir::value::{ttype_val, Val};
 use raptor_wings::segment::{
     auto_dispatch, branch_sinks, class_sinks, group_name, offsets_name, segmented_dispatch,
     SegmentedDispatch,
 };
+use rcore::integers::IndexWidth;
 use std::borrow::Cow;
 
 /// The plane of the fused-steps word, which the access class does not read.
@@ -42,6 +43,8 @@ pub(crate) struct Group {
     pub branches: Vec<String>,
     /// The unit that sweeps the stale samples, for a selector the kernel writes.
     pub sweep: Option<String>,
+    /// The `(role, name)` slots the selector reads in the kernel's walk, sorted.
+    pub selector_reads: Vec<(String, String)>,
 }
 
 /// The segmented split as a step: a kernel with a segmented dispatch becomes one pending unit per branch in order, and (for a
@@ -88,13 +91,17 @@ enum Find {
     Auto,
 }
 
-/// The segmented dispatch of a body and whether its selector is one no sink of the kernel writes, or none when the body has no
-/// segmented dispatch.
+/// A segmented dispatch, whether its selector is one no sink of the kernel writes, and the `(role, name)` slots the selector reads.
+type Split = (SegmentedDispatch, bool, Vec<(String, String)>);
+
+/// The segmented dispatch of a body, whether its selector is one no sink of the kernel writes and the slots the selector reads, or
+/// none when the body has no segmented dispatch.
 fn split_of(
     ctx: *mut Ctx,
     member: &Member,
     find: Find,
-) -> Result<Option<(SegmentedDispatch, bool)>, Refusal> {
+    width: IndexWidth,
+) -> Result<Option<Split>, Refusal> {
     // the probe walk binds no declared plane but the correction planes, which a walk of a compensated accumulate needs
     let bare = Member {
         declared: corrections(&member.declared),
@@ -102,7 +109,7 @@ fn split_of(
         exempt: vec![FUSED_STEPS_PLANE.to_string()],
         ..member.clone()
     };
-    let (walk, _) = canonical(ctx, &bare)?;
+    let (walk, _) = canonical(ctx, &bare, width)?;
     // SAFETY: `ctx` is the live context the caller holds.
     let context = unsafe { &*ctx };
     let found = match find {
@@ -113,8 +120,13 @@ fn split_of(
         return Ok(None);
     };
     let fixed = selector_is_static(ctx, walk, split.index)?;
+    let reads = walk_of(ctx, walk)?
+        .selector_reads
+        .get(split.index)
+        .cloned()
+        .ok_or_else(|| fault("a dispatch listing without the dispatch"))?;
     // an automatic group gets units only when nothing writes its selector: the sweep of a moving selector is the segmented kernel's own
-    Ok(Some((split, fixed)).filter(|(_, fixed)| *fixed || find == Find::Segmented))
+    Ok(Some((split, fixed, reads)).filter(|(_, fixed, _)| *fixed || find == Find::Segmented))
 }
 
 /// The units a split lowers to and the group they form, or none when the kernel has no dispatch of the kind asked for.
@@ -124,7 +136,9 @@ fn branches(
     member: &Member,
     find: Find,
 ) -> Result<Option<(Vec<Pending>, Group)>, Refusal> {
-    let Some((split, fixed)) = split_of(ctx, member, find)? else {
+    let Some((split, fixed, selector_reads)) =
+        split_of(ctx, member, find, request.kernel_index_width()?)?
+    else {
         return Ok(None);
     };
     if !fixed && !matches!(request.body, Body::Plain(_)) {
@@ -144,7 +158,15 @@ fn branches(
             .map(|branch| format!("{}__k{branch}", request.name))
             .collect(),
         sweep: (!fixed).then(|| sweep_name(&request.name)),
+        selector_reads,
     };
+    // a branch unit is guarded by every mask the kernel declares, whether or not one of its sinks reads it
+    let masks: Vec<DeclaredSlot> = member
+        .declared
+        .iter()
+        .filter(|slot| slot.role == Role::Terminated)
+        .cloned()
+        .collect();
     let mut units = vec![];
     for branch in 0..split.branches {
         // SAFETY: the caller's context is not read elsewhere while the units are made.
@@ -155,12 +177,14 @@ fn branches(
             j: branch as i64,
         };
         let name = ours.branches[branch].clone();
+        let mut kept = corrections_of(ctx, &member.declared, &made);
+        kept.extend(masks.iter().cloned());
         units.push(Pending {
             member: unit_member(
                 ctx,
-                (name, corrections_of(ctx, &member.declared, &made)),
+                (name, kept),
                 made,
-                Some((&offsets, !fixed)),
+                (Some((&offsets, !fixed)), request.kernel_index_width()?),
             ),
             segment: Some(segment),
             one_step: None,
@@ -169,7 +193,7 @@ fn branches(
             boxable: false,
             note: None,
             team: None,
-            warp: None,
+            warp: false,
             group: Some(ours.clone()),
             auto_set: None,
             exports_block: true,
@@ -179,7 +203,12 @@ fn branches(
         // SAFETY: the caller's context is not read elsewhere while the unit is made.
         let sinks = class_sinks(unsafe { &mut *ctx }, &split).map_err(wing)?;
         units.push(Pending {
-            member: unit_member(ctx, (classify, vec![]), sinks, None),
+            member: unit_member(
+                ctx,
+                (classify, vec![]),
+                sinks,
+                (None, request.kernel_index_width()?),
+            ),
             segment: None,
             one_step: None,
             active: None,
@@ -187,7 +216,7 @@ fn branches(
             boxable: false,
             note: None,
             team: None,
-            warp: None,
+            warp: false,
             group: Some(Group {
                 classify: None,
                 branches: vec![],
@@ -309,7 +338,9 @@ pub(super) fn sweep_request(
     let Body::Plain(member) = &request.body else {
         return Ok(None);
     };
-    let Some((split, false)) = split_of(ctx, member, Find::Segmented)? else {
+    let Some((split, false, _)) =
+        split_of(ctx, member, Find::Segmented, request.kernel_index_width()?)?
+    else {
         return Ok(None);
     };
     // SAFETY: the caller's context is not read elsewhere while the sweep's IR is made.
@@ -345,27 +376,27 @@ pub(super) fn sweep_request(
 }
 
 /// The body of one split unit: its walk declares the offsets plane for a branch unit (floored to the cross-sample access class
-/// when the branch is guarded), and the finished-count plane for a finishing one.
+/// when the branch is guarded), the slots `kept` of the kernel's own, and the finished-count plane for a finishing one.
 fn unit_member(
     ctx: *mut Ctx,
-    (name, corrections): (String, Vec<DeclaredSlot>),
+    (name, kept): (String, Vec<DeclaredSlot>),
     sinks: Vec<u32>,
-    branch: Option<(&str, bool)>,
+    (branch, width): (Option<(&str, bool)>, IndexWidth),
 ) -> Member {
     let mut member = Member {
         name,
         sinks,
         declared: branch
             .iter()
-            .map(|(offsets, _)| DeclaredSlot::lookup(offsets, Dtype::I64))
-            .chain(corrections)
+            .map(|(offsets, _)| DeclaredSlot::lookup(offsets, Dtype::integer("i64")))
+            .chain(kept)
             .collect(),
         force: branch
             .filter(|(_, guarded)| *guarded)
             .map(|_| Access::CrossSampleWrite),
         exempt: vec![FUSED_STEPS_PLANE.to_string()],
     };
-    member.declared.extend(finished_slot(ctx, &member));
+    member.declared.extend(finished_slot(ctx, &member, width));
     member
 }
 
@@ -378,8 +409,7 @@ mod tests {
     use super::super::lower;
     use super::super::unit_meta::{DerivedRole, LinkForm, LinkWhat};
     use super::*;
-    use crate::testing::{host_facts, shipped, TestHost};
-    use aether_writers::contract::types::Target;
+    use crate::testing::{host_facts, TestHost};
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
     use raptor_ir::dump::rx_load;
 
@@ -387,7 +417,7 @@ mod tests {
     /// that writes the plane `k`, so that no sink-free selector is left. The sinks are the last roots.
     fn dump(class: &str, moving: bool) -> String {
         let mut lines = vec![
-            "raptor.ir.dump/1".to_string(),
+            "raptor.ir.dump/3".to_string(),
             "n|Leaf|i32|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'k'), ('quantity', None), ('wire_index', 0), ('sorted', False))".into(),
             "n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False))".into(),
             "n|Op|f64|()|None|(#1, #1)|(('kind', 'add'), ('literal', None))".into(),
@@ -430,7 +460,7 @@ mod tests {
         };
         assert_eq!(status, RX_OK, "{:?}", unsafe { (*ctx).err.clone() });
         let request = KernelRequest::from_json(
-            r#"{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}, "facts": {"Host": "{}"}}"#,
+            r#"{"name": "k", "precision": "Float64", "target": "host", "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}}"#,
         )
         .unwrap();
         let member = Member {
@@ -486,6 +516,35 @@ mod tests {
         });
     }
 
+    #[test]
+    fn every_branch_unit_declares_each_mask_of_the_kernel_whether_or_not_a_sink_reads_it() {
+        for moving in [false, true] {
+            with_kernel("SegmentedDispatch", moving, |ctx, request, member| {
+                let mask = |name: &str| DeclaredSlot {
+                    role: Role::Terminated,
+                    ..DeclaredSlot::lookup(name, Dtype::Bool)
+                };
+                let member = Member {
+                    declared: vec![mask("terminated"), mask("rejected")],
+                    ..member.clone()
+                };
+                let (units, group) = branches(ctx, request, &member, Find::Segmented)
+                    .unwrap()
+                    .expect("a split");
+                for unit in &units[..group.k] {
+                    let masks: Vec<&str> = unit
+                        .member
+                        .declared
+                        .iter()
+                        .filter(|slot| slot.role == Role::Terminated)
+                        .map(|slot| slot.name.as_str())
+                        .collect();
+                    assert_eq!(masks, ["terminated", "rejected"], "{}", unit.member.name);
+                }
+            });
+        }
+    }
+
     /// The answer for the host to the kernel `y = dispatch(k; x + 1, x * 2)` pinned to the segmented strategy, with the same kernel
     /// as its own reverse, stating a value link for each plane the kernel reads.
     fn lowered_with_reverse() -> (Vec<UnitAnswer>, Vec<UnitAnswer>) {
@@ -499,7 +558,7 @@ mod tests {
                 reduced: false,
             };
             let own = KernelRequest {
-                facts: vec![(Target::Host, host_facts(&[]))],
+                facts: host_facts(),
                 body: Body::Plain(member.clone()),
                 ..request.clone()
             };
@@ -524,7 +583,7 @@ mod tests {
                 ..own
             };
             answer = Some(
-                lower(&TestHost, ctx, &request.to_json(), &shipped())
+                lower(&TestHost, ctx, &request.to_json(), &request.facts)
                     .unwrap()
                     .units,
             );
@@ -602,7 +661,7 @@ mod tests {
         let mut reason = String::new();
         with_kernel("SegmentedDispatch", moving, |ctx, request, member| {
             let own = KernelRequest {
-                facts: vec![(Target::Host, host_facts(&[]))],
+                facts: host_facts(),
                 body: Body::Plain(member.clone()),
                 ..request.clone()
             };
@@ -622,7 +681,7 @@ mod tests {
                 }],
                 ..own
             };
-            reason = lower(&TestHost, ctx, &stated.to_json(), &shipped())
+            reason = lower(&TestHost, ctx, &stated.to_json(), &stated.facts)
                 .unwrap_err()
                 .reason;
         });

@@ -12,8 +12,8 @@
 use crate::refusal::{Done, Kind, Refusal};
 use crate::wire;
 use aerie_record::store::Layout;
-use rcore::json::J;
-use rcore::sha256;
+use codec::json::J;
+use codec::sha256;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

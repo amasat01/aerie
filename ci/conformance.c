@@ -1,10 +1,10 @@
 /* The door checks every backend library must pass on any machine, driven through the loader the way
    hawk reaches a backend. Usage: conformance <backend folder> <runtime: 1 when the library carries
-   the runtime door> <device: 1 when its target is a device> <folder of the door-number-1 fixture> <folder of the
-   replies fixture> <folder for built units> Prints one line per check: `PASS <check>`, `FAIL
-   <check>: <why>` or `NOT RUN <check>: <why>`; ci/conformance.sh counts them. A check that needs
-   the backend's own machine (a device, a toolchain) is NOT RUN where the machine lacks it, never a
-   pass. */
+   the runtime door> <device: 1 when its target is a device> <folder of the door-number-1 fixture>
+   <folder of the replies fixture> <folder for built units> Prints one line per check: `PASS
+   <check>`, `FAIL <check>: <why>` or `NOT RUN <check>: <why>`; ci/conformance.sh counts them. A
+   check that needs the backend's own machine (a device, a toolchain) is NOT RUN where the machine
+   lacks it, never a pass. */
 #define _POSIX_C_SOURCE 200809L
 #include "aerie.h"
 #include "eagle/door/eg_door.h"
@@ -182,9 +182,13 @@ struct null_entry {
     int has_lib;
 };
 
+/* The walk declaration of a unit with no declared slot: it states the kernel's index width once,
+   and these kernels state none, so it is 32 bits. */
+static const char NO_SLOTS[] = "(IndexWidth(bits=32),)";
+
 static int32_t call_render(ob_backend* lib, int missing, ob_answer** out)
 {
-    return ob_render(lib, "", 0, missing ? NULL : "", "[]", NULL, "[]", NULL, 0, "", 0, out);
+    return ob_render(lib, "", 0, missing ? NULL : "", NO_SLOTS, NULL, "[]", NULL, 0, "", 0, out);
 }
 
 static int32_t call_facts(ob_backend* lib, int missing, ob_answer** out)
@@ -259,12 +263,12 @@ static int32_t call_serving(ob_backend* lib, int missing, ob_answer** out)
 
 static int32_t call_publish(ob_backend* lib, int missing, ob_answer** out)
 {
-    return ob_publish(lib, missing ? NULL : "", missing ? 1 : 0, "folder", out);
+    return ob_publish(lib, missing ? NULL : "", missing ? 1 : 0, "root", out);
 }
 
 static int32_t call_publish_folder(ob_backend* lib, int missing, ob_answer** out)
 {
-    return ob_publish(lib, "", 0, missing ? NULL : "folder", out);
+    return ob_publish(lib, "", 0, missing ? NULL : "root", out);
 }
 
 static int32_t call_plan(ob_backend* lib, int missing, ob_answer** out)
@@ -288,7 +292,7 @@ static int32_t call_build_key(ob_backend* lib, int missing, ob_answer** out)
 static int32_t call_published(ob_backend* lib, int missing, ob_answer** out)
 {
     (void)lib;
-    return ob_published(missing ? NULL : "folder", out);
+    return ob_published(missing ? NULL : "folder", "{}", out);
 }
 
 static int32_t call_store(ob_backend* lib, int missing, ob_answer** out)
@@ -316,7 +320,7 @@ static const struct null_entry NULL_TABLE[] = {
     { "raise", call_raise, "request is missing", 1 },
     { "author", call_author, "no context given", 1 },
     { "publish", call_publish, "inputs is missing", 1 },
-    { "publish", call_publish_folder, "folder is missing", 1 },
+    { "publish", call_publish_folder, "root is missing", 1 },
     { "target_id", call_target_id, "name is missing", 0 },
     { "roster", call_roster, "folders is missing", 0 },
     { "serving", call_serving, "roster is missing", 0 },
@@ -425,13 +429,15 @@ static int open_close_cells(const char* folder, const char* own, ob_backend* ope
 static int pointer_cells(
     ob_backend* open, ob_backend* closed, const char* closed_name, char* why, size_t why_size)
 {
-    int ok = ob_name(NULL) == NULL && ob_identity(NULL) == NULL
+    int ok = ob_name(NULL) == NULL && ob_identity(NULL) == NULL && ob_shown(NULL) == NULL
         && strcmp(ob_name(closed), closed_name) == 0 && ob_identity(closed) != NULL
+        && ob_shown(closed) != NULL && ob_shown(open) != NULL
         && ob_runtime_symbol(NULL, "eg_library_info") == NULL
         && ob_runtime_symbol(closed, "eg_library_info") == NULL
         && ob_runtime_symbol(open, NULL) == NULL && ob_runtime_symbol(open, "aerie_v1") == NULL;
     if (!ok)
-        snprintf(why, why_size, "ob_name, ob_identity or ob_runtime_symbol: a cell differs");
+        snprintf(
+            why, why_size, "ob_name, ob_identity, ob_shown or ob_runtime_symbol: a cell differs");
     return ok;
 }
 
@@ -571,7 +577,7 @@ static void check_close_under_threads(const char* folder, const char* own)
 
 /* The target ids of the four requests every backend is asked: its own is served, the others refused
  * naming the one it serves. */
-static const char* const TARGETS[] = { "host", "cuda", "embeddedc", "bogus" };
+static const char* const TARGETS[] = { "host", "cuda", "embedded-c", "bogus" };
 
 static void check_targets(ob_backend* lib, const char* name, const char* own)
 {
@@ -593,6 +599,19 @@ static void check_targets(ob_backend* lib, const char* name, const char* own)
     }
 }
 
+/* The writer entry answers one part, asked of no machine, and it is exactly the `writer` member of
+   the facts answer `facts`. */
+static void check_writer(ob_backend* lib, const char* facts)
+{
+    static reading w;
+    static char member[(1 << 16) + 16];
+    int answered = ASK(&w, ob_writer, lib) == RX_OK && w.len > 0 && w.part_lens[1] == 0;
+    verdict(&w, answered, "the writer entry answers one part");
+    snprintf(member, sizeof member, "\"writer\":%s", w.text);
+    verdict(&w, answered && strstr(facts, member) != NULL,
+        "the writer entry answers the writer member of the facts answer");
+}
+
 /* The facts of the library's own target, on a machine stated whole, are answered as JSON from the
    documents beside the library. */
 static void check_own_facts(ob_backend* lib, const char* own)
@@ -605,11 +624,13 @@ static void check_own_facts(ob_backend* lib, const char* own)
         ? "{\"device_release\": \"12.6\", \"device_arch\": \"sm_80\"}"
         : "{\"headers\": \"roots\", \"gcc\": false, \"isa\": \"arm64\", \"l1d_bytes\": 131072, "
           "\"l2_bytes\": 16777216, \"cache_source\": \"stated\"}";
-    if (strcmp(own, "embeddedc") == 0)
+    if (strcmp(own, "embedded-c") == 0)
         stated = NULL; /* its facts read no machine */
     int ok
         = ASK(&r, ob_facts, lib, own, compiler, stated) == RX_OK && r.len > 0 && r.text[0] == '{';
     verdict(&r, ok, "the facts of its own target are answered as JSON");
+    if (ok)
+        check_writer(lib, r.text);
 }
 
 /* The documents the library ships: an unknown name is refused listing them, and each listed one
@@ -773,7 +794,7 @@ static void check_concurrent_refusals(ob_backend* lib, const char* own)
    serves a device-free target (host, embedded C) runs it. A thread reads the four parts of its own
    answer: the entry part must be its own unit name and the text must name it. */
 static const char RENDER_DUMP[]
-    = "raptor.ir.dump/1\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), "
+    = "raptor.ir.dump/3\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), "
       "('name', 'a'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', "
       "()))\nn|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'b'), "
       "('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', "
@@ -781,8 +802,8 @@ static const char RENDER_DUMP[]
       "None))\nn|Assign|f64|()|None|(#2,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'), "
       "('axes', ()))\nroot|#0\nroot|#1\nroot|#2\nroot|#3\n";
 static const char RENDER_CONTRACT[]
-    = "{\"v\":1,\"name\":\"%s\",\"target\":\"Host\",\"scalar\":\"Float64\",\"kind\":{\"guard\":"
-      "\"Default\",\"lanes\":false,\"sink\":\"Plain\"},\"form\":\"Plain\",\"sinks\":[3],\"walk\":{"
+    = "{\"v\":3,\"name\":\"%s\",\"scalar\":\"Float64\",\"kind\":{\"guard\":"
+      "\"Default\",\"samples\":false,\"sink\":\"Plain\"},\"form\":\"Plain\",\"sinks\":[3],\"walk\":{"
       "\"access\":\"SampleLocal\",\"slots\":[{\"role\":\"PlaneIn\",\"name\":\"a\",\"dtype\":"
       "\"F64\",\"shape\":[],\"index\":0,\"zeroed\":false},{\"role\":\"PlaneIn\",\"name\":\"b\","
       "\"dtype\":\"F64\",\"shape\":[],\"index\":1,\"zeroed\":false},{\"role\":\"Mutable\",\"name\":"
@@ -808,7 +829,7 @@ static void* render_in_rounds(void* arg)
     snprintf(name, sizeof name, "unit%dx", self->number);
     snprintf(contract, sizeof contract, RENDER_CONTRACT, name);
     for (int round = 0; r && round < ROUNDS; round++) {
-        int status = ASK(r, ob_render, self->lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", "[]",
+        int status = ASK(r, ob_render, self->lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", NO_SLOTS,
             NULL, "[]", sinks, 1, contract, strlen(contract));
         const char* entry = r->text + r->part_lens[0] + r->part_lens[1];
         if (status != RX_OK || r->part_lens[2] != strlen(name)
@@ -827,7 +848,7 @@ static void check_concurrent_renders(ob_backend* lib, const char* own)
     pthread_t threads[REFUSING_THREADS];
     struct rendering work[REFUSING_THREADS];
     int wrong = 0;
-    if (strcmp(own, "host") != 0 && strcmp(own, "embeddedc") != 0) {
+    if (strcmp(own, "host") != 0 && strcmp(own, "embedded-c") != 0) {
         not_run(check, "the unit is a host unit and the library serves a device target");
         return;
     }
@@ -875,7 +896,8 @@ static char* json_string(char* out, const char* end, const char* text, size_t le
 
 /* A machine that has the library's tools builds a unit through them: the unit is rendered by the
    library (the same one the threads render), its text is built, an artifact is answered, and a
-   second call for the same unit and machine is a hit that runs no tool. A machine without the
+   second call for the same unit and machine is a hit that runs no tool. The first answer states the
+   seconds of the build and a report that holds the compiler's complaint. A machine without the
    tools, and a library that serves a device target (whose unit needs a device), are NOT RUN rows
    with the reason. */
 static void check_build(ob_backend* lib, const char* own, const char* units)
@@ -897,15 +919,15 @@ static void check_build(ob_backend* lib, const char* own, const char* units)
             "the machine lacks the library's tools (the machine's own tools_absent says which)");
         return;
     }
-    if (strcmp(own, "host") != 0 && strcmp(own, "embeddedc") != 0) {
+    if (strcmp(own, "host") != 0 && strcmp(own, "embedded-c") != 0) {
         not_run(check, "the library serves a device target: its unit is built by the device rows");
         return;
     }
     const rx_node sinks[] = { 3 };
     snprintf(contract, sizeof contract, RENDER_CONTRACT, "conformance_unit");
     static char rendered[1 << 16], unit[1 << 21];
-    if (ASK(&r, ob_render, lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", "[]", NULL, "[]", sinks, 1,
-            contract, strlen(contract))
+    if (ASK(&r, ob_render, lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", NO_SLOTS, NULL, "[]",
+            sinks, 1, contract, strlen(contract))
         != RX_OK) {
         fail(check, r.text);
         return;
@@ -915,17 +937,25 @@ static void check_build(ob_backend* lib, const char* own, const char* units)
     char* end = unit + sizeof unit;
     char* at  = unit + snprintf(unit, sizeof unit, "{\"name\":\"conformance_unit\",\"text\":");
     at        = json_string(at, end, rendered, lens[0]);
-    if (!at || at + len + 16 > end) {
-        fail(check, "the rendered unit does not fit the build request");
+    /* the machine crosses as the text of its answer, as the merge's ask carries it */
+    if (at && at + 16 < end)
+        at = json_string(at + snprintf(at, (size_t)(end - at), ",\"machine\":"), end, machine, len);
+    if (!at || at + 2 > end) {
+        fail(check, "the rendered unit and the machine do not fit the build request");
         return;
     }
-    at += snprintf(at, (size_t)(end - at), ",\"machine\":%s}", machine);
+    *at++ = '}';
     if (ASK(&r, ob_build, lib, unit, (size_t)(at - unit), units) != RX_OK) {
         fail(check, r.text);
         return;
     }
     if (!strstr(r.text, "\"artifact\":\"") || !strstr(r.text, "\"hit\":false")) {
         fail(check, "the first build answered no artifact, or a hit");
+        return;
+    }
+    if (!strstr(r.text, "\"seconds\":") || strstr(r.text, "\"seconds\":null")
+        || !strstr(r.text, "\"report\":{") || !strstr(r.text, "\"complaint\":")) {
+        fail(check, "the first build kept no seconds, or no report with the compiler's complaint");
         return;
     }
     if (ASK(&r, ob_build, lib, unit, (size_t)(at - unit), units) != RX_OK
@@ -1007,19 +1037,34 @@ static void check_publish(ob_backend* lib, const char* units)
         return;
     }
     snprintf(folder, sizeof folder, "%s/builds/%.64s", root, strstr(inputs, "\"key\":\"") + 7);
-    int32_t status = ASK(&r, ob_publish, lib, inputs, len, folder);
+    int32_t status = ASK(&r, ob_publish, lib, inputs, len, root);
     int whole      = status == RX_OK && strncmp(r.text, "{\"key\":\"c3c3", 12) == 0
         && holds(folder, "published.json");
     verdict(&r, whole, "the library publishes a build whole and answers its record");
-    int same = ASK(&again, ob_publish, lib, inputs, len, folder) == RX_OK
+    int same = ASK(&again, ob_publish, lib, inputs, len, root) == RX_OK
         && strcmp(again.text, r.text) == 0;
     verdict(&again, same, "a second publish of one key answers the first record");
-    int back
-        = ASK(&read_back, ob_published, folder) == RX_OK && strcmp(read_back.text, r.text) == 0;
+    int back = ASK(&read_back, ob_published, folder, "{}") == RX_OK
+        && strcmp(read_back.text, r.text) == 0 && strstr(r.text, "\"place\":\"") != NULL;
     verdict(&read_back, back, "the published record is read back as the publish answered it");
-    ASK(&again, ob_publish, lib, "{}", 2, folder);
+    char by_key[160];
+    snprintf(by_key, sizeof by_key, "{\"key\": \"%.64s\"}", strstr(inputs, "\"key\":\"") + 7);
+    int keyed = ASK(&read_back, ob_published, root, by_key) == RX_OK
+        && strcmp(read_back.text, r.text) == 0;
+    verdict(
+        &read_back, keyed, "a build is read back by its key from the root it was published under");
+    int absent = ASK(&read_back, ob_published, root, "{\"key\": \"nobody\"}") == RX_OK
+        && strcmp(read_back.text, "{\"place\":null}") == 0;
+    verdict(&read_back, absent, "a key nobody published answers a null place, not a refusal");
+    ASK(&again, ob_published, root, "{\"key\": \"a\", \"unit\": \"b\"}");
+    check_refused(&again, "published|published ask|at most one",
+        "an ask naming a key and a unit is refused by name");
+    ASK(&again, ob_published, root, "{\"Unit\": \"b\"}");
+    check_refused(&again, "published|published ask|'Unit'",
+        "an ask with an unknown member is refused naming it");
+    ASK(&again, ob_publish, lib, "{}", 2, root);
     check_refused(
-        &again, "publish|publish inputs|name", "a malformed publish text is refused by name");
+        &again, "publish|publish inputs|where", "a malformed publish text is refused by name");
     ASK(&again, ob_store, "stats", root);
     check_refused(
         &again, "store|stats|reset", "an operation the store does not answer is refused by name");
@@ -1033,18 +1078,25 @@ static void check_publish(ob_backend* lib, const char* units)
 static void check_plan_and_key(const char* own, const char* name)
 {
     static reading r, other;
-    char roster[256], targets[96], want_target[96], want_aerie[96];
+    char roster[256], targets[96], want_target[96], want_aerie[96], want_shown[96], shown[64];
+    /* the word a user reads is the machine name with each underscore written as a dash */
+    snprintf(shown, sizeof shown, "%s", name);
+    for (char* at = shown; *at; at++)
+        if (*at == '_')
+            *at = '-';
     snprintf(roster, sizeof roster,
-        "{\"aeries\":[{\"name\":\"%s\",\"targets\":[{\"request\":\"%s\",\"cut\":\"leads\","
-        "\"entry\":\"device\"}]}]}",
-        name, own);
+        "{\"aeries\":[{\"name\":\"%s\",\"shown\":\"%s\",\"targets\":[{\"request\":\"%s\","
+        "\"cut\":\"leads\",\"entry\":\"device\"}]}]}",
+        name, shown, own);
     snprintf(targets, sizeof targets, "[\"%s\"]", own);
     snprintf(want_target, sizeof want_target, "\"target\":\"%s\"", own);
     snprintf(want_aerie, sizeof want_aerie, "\"aerie\":\"%s\"", name);
+    snprintf(want_shown, sizeof want_shown, "\"backend\":\"%s\"", shown);
     int planned = ASK(&r, ob_plan, roster, targets) == RX_OK && strstr(r.text, want_target)
-        && strstr(r.text, want_aerie);
+        && strstr(r.text, want_aerie) && strstr(r.text, want_shown);
     verdict(&r, planned,
-        "the plan over a roster of the library's own target names the target and the library");
+        "the plan over a roster of the library's own target names the target and the library, "
+        "by machine name and as a user reads it");
     static const char KEY_INPUTS[] = "{\"steps\":[{\"identity\":\"i\",\"machine_key\":\"m\"}],"
                                      "\"requests\":[\"%s\"],\"dumps\":[\"d\"]}";
     char first[160], second[160];
@@ -1057,18 +1109,27 @@ static void check_plan_and_key(const char* own, const char* name)
 
 /* A dump of another IR version is refused by name at the library's door, by the two entries that
    load a dump (lowering and rendering), before they read anything else of the request: the text
-   names the version asked, so a caller sees what to regenerate. */
+   names the contract asked and the one it reads, so a caller sees what to regenerate. The version
+   refused is the one after the version RENDER_DUMP states, which the library accepts. */
 static void check_dump_version_refusals(ob_backend* lib)
 {
-    static const char NEXT_VERSION[] = "raptor.ir.dump/2\nroot|#0\n";
+    static const char FORMAT[] = "raptor.ir.dump/";
     static reading r;
-    ASK(&r, ob_lower, lib, NEXT_VERSION, sizeof NEXT_VERSION - 1, "", "{}", 2);
-    check_refused(&r, "unknown version|raptor.ir.dump/2",
-        "lowering a dump of another IR version is refused naming the version");
-    ASK(&r, ob_render, lib, NEXT_VERSION, sizeof NEXT_VERSION - 1, "", "[]", NULL, "[]", NULL, 0,
-        "{}", 2);
-    check_refused(&r, "unknown version|raptor.ir.dump/2",
-        "rendering a dump of another IR version is refused naming the version");
+    char header[64], next_version[96], names[128];
+    if (strncmp(RENDER_DUMP, FORMAT, sizeof FORMAT - 1) != 0) {
+        fail("a dump of another IR version is refused naming the version",
+            "the accepted dump states no version");
+        return;
+    }
+    long accepted = strtol(RENDER_DUMP + sizeof FORMAT - 1, NULL, 10);
+    snprintf(header, sizeof header, "%s%ld", FORMAT, accepted + 1);
+    int len = snprintf(next_version, sizeof next_version, "%s\nroot|#0\n", header);
+    snprintf(names, sizeof names, "contract %ld|contract %ld", accepted + 1, accepted);
+    ASK(&r, ob_lower, lib, next_version, (size_t)len, "", "{}", 2);
+    check_refused(&r, names, "lowering a dump of another IR version is refused naming the version");
+    ASK(&r, ob_render, lib, next_version, (size_t)len, "", NO_SLOTS, NULL, "[]", NULL, 0, "{}", 2);
+    check_refused(
+        &r, names, "rendering a dump of another IR version is refused naming the version");
 }
 
 int main(int argc, char** argv)

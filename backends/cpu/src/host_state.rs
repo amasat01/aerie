@@ -1,8 +1,8 @@
 //! What the host's facts start from: the machine the caller states for a build that is not for the machine running, the record
 //! the running machine reports (its instruction set and cache sizes) and the probe that asks it.
 use aerie_lowering::facts::{stated_closed, stated_size, stated_text, Failed};
-use aether_writers::contract::types::Caches;
-use aether_writers::contract::Json;
+use aether_contract::json::Json;
+use aether_contract::types::Caches;
 
 /// What the running machine reports: its instruction set (as the arm and x86 cards name it) and its cache sizes.
 pub struct Probe {
@@ -22,7 +22,7 @@ pub struct Stated {
     pub isa: Option<String>,
     /// The vector instruction set.
     pub vector_isa: Option<String>,
-    /// The first and second level data cache sizes with where they came from.
+    /// The first and second level data cache sizes.
     pub caches: Option<Caches>,
     /// The host profile asked for, in place of the compiler's default.
     pub host_profile: Option<String>,
@@ -34,12 +34,14 @@ pub struct Stated {
     pub gcc: Option<bool>,
     /// The release of a GCC compiler as `major.minor`, as its predefined macros say.
     pub gcc_release: Option<String>,
+    /// What the compiler said when its predefined macros could not be read: the command, its complaint and the way out.
+    pub family_failed: Option<String>,
     /// What the masked-call witness did on the compiler: `fixed`, `miscompile` or `unrun`; none counts as `unrun`.
     pub masked_call_witness: Option<String>,
 }
 
 /// The stated host machine of its JSON record (`isa`, `vector_isa`, `l1d_bytes`, `l2_bytes`, `cache_source`, `host_profile`,
-/// `headers`, `opt_level`, `gcc`, `gcc_release`, `masked_call_witness`, each optional); a key outside these, a value of the wrong kind and a
+/// `headers`, `opt_level`, `gcc`, `gcc_release`, `family_failed`, `masked_call_witness`, each optional); a key outside these, a value of the wrong kind and a
 /// cache record with a part missing are refused by name.
 pub fn read_stated(record: &Json) -> Result<Stated, Failed> {
     stated_closed(
@@ -55,6 +57,7 @@ pub fn read_stated(record: &Json) -> Result<Stated, Failed> {
             "opt_level",
             "gcc",
             "gcc_release",
+            "family_failed",
             "masked_call_witness",
         ],
     )?;
@@ -64,10 +67,10 @@ pub fn read_stated(record: &Json) -> Result<Stated, Failed> {
         stated_text(record, "cache_source")?,
     ) {
         (None, None, None) => None,
-        (Some(l1d_bytes), Some(l2_bytes), Some(source)) => Some(Caches {
+        // the source is the stated record's own word: the writers decide from the sizes and are told nothing of where they came from
+        (Some(l1d_bytes), Some(l2_bytes), Some(_)) => Some(Caches {
             l1d_bytes,
             l2_bytes,
-            source,
         }),
         _ => {
             return Err(Failed::Bad(
@@ -92,6 +95,7 @@ pub fn read_stated(record: &Json) -> Result<Stated, Failed> {
             }
         },
         gcc_release: stated_text(record, "gcc_release")?,
+        family_failed: stated_text(record, "family_failed")?,
         masked_call_witness: stated_text(record, "masked_call_witness")?,
     })
 }
@@ -132,10 +136,9 @@ fn probe_caches() -> Option<Caches> {
     ["hw.perflevel0.", "hw."].iter().find_map(|prefix| {
         let l1d_bytes = sysctl_number(&format!("{prefix}l1dcachesize"))?;
         let l2_bytes = sysctl_number(&format!("{prefix}l2cachesize"))?;
-        (l1d_bytes > 0 && l2_bytes > 0).then(|| Caches {
+        (l1d_bytes > 0 && l2_bytes > 0).then_some(Caches {
             l1d_bytes,
             l2_bytes,
-            source: format!("sysctl {prefix}l1dcachesize/l2cachesize"),
         })
     })
 }
@@ -189,10 +192,9 @@ fn probe_caches() -> Option<Caches> {
     let [Some(l1d_bytes), Some(l2_bytes)] = sizes else {
         return None;
     };
-    (l1d_bytes > 0 && l2_bytes > 0).then(|| Caches {
+    (l1d_bytes > 0 && l2_bytes > 0).then_some(Caches {
         l1d_bytes,
         l2_bytes,
-        source: root.into(),
     })
 }
 

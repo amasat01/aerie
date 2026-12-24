@@ -1,8 +1,8 @@
 //! Two first writers under one clean root, the build door making `units/` and the publisher making `builds/`, leave one marker
 //! and both results.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
-use aerie_record::store::{publish, reset, Layout};
-use rcore::json::J;
+use aerie_record::store::{publish, reset};
+use codec::json::J;
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use toolkit::store::{Built, Store};
@@ -30,8 +30,6 @@ fn two_first_writers_at_once_one_building_and_one_publishing_leave_one_marker_an
         let root = base.join(format!("r{round}")).join("root");
         let work = base.join(format!("r{round}")).join("work");
         let text = inputs(&work);
-        let key = "c3".repeat(32);
-        let folder = Layout::new(&root).build(&key);
         let start = Barrier::new(2);
         std::thread::scope(|scope| {
             let build = scope.spawn(|| {
@@ -46,7 +44,7 @@ fn two_first_writers_at_once_one_building_and_one_publishing_leave_one_marker_an
             });
             let published = scope.spawn(|| {
                 start.wait();
-                publish(&text, &folder)
+                publish(&text, &root)
             });
             build.join().unwrap().unwrap();
             published.join().unwrap().unwrap();

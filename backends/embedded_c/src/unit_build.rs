@@ -1,12 +1,13 @@
-//! The build of one C unit: the unit's text is the document the writer made (source, header, report); the audit reads the source
-//! and the header, the machine's C compiler checks the source under strict flags, and the three files are published in the store.
-use crate::{audit, CBackend};
+//! The build of one C unit: the unit's text is the document the writer made (source, header, report, the report holding the audit the
+//! writer ran on its own text and the digests of the text it read), a text its report did not audit is refused, the machine's C
+//! compiler checks the source under strict flags, and the three files are published in the store.
+use crate::CBackend;
 use aerie_lowering::backend::Backend;
 use aerie_lowering::facts::Failed;
 use aerie_lowering::tool::{facts_for, parse, refuse, text};
-use aether_writers::contract::Json;
-use rcore::json::J;
-use rcore::sha256;
+use aether_contract::json::Json;
+use codec::json::J;
+use codec::sha256;
 use std::fs;
 use std::path::Path;
 use toolkit::store::{Built, Store};
@@ -43,8 +44,8 @@ pub(crate) fn stated_machine(machine: &Json) -> Result<(String, String), Failed>
 /// store), `artifact` (the source's name), `source` (the header's), `format`, `key`, `hit`, `seconds`, `report` and `figures`.
 ///
 /// # Errors
-/// Refuses a text that is not the writer's document, a source the audit refuses, a source the compiler refuses, and what the
-/// tool side refuses.
+/// Refuses a text that is not the writer's document, a text its report's audit did not read, a source the compiler refuses, and
+/// what the tool side refuses.
 pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<String, Refusal> {
     let facts = parse(
         "the facts answer",
@@ -63,12 +64,10 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
         text(&unit, "c").ok_or_else(|| refuse("build: the unit text has no c"))?,
         text(&unit, "h").ok_or_else(|| refuse("build: the unit text has no h"))?,
     );
+    audited(&unit, source, header, name)?;
+    clean(source, header, name)?;
     let profile = Profile::of(machine)?;
     profile.check(&unit, name)?;
-    let hits = audit::audit(source, header, name);
-    if !hits.is_empty() {
-        return Err(refuse(hits.join("\n")));
-    }
     let key = text(machine, "key").unwrap_or("");
     let headers = header_dir(root, name, header)?;
     let argv: Vec<String> = recipe
@@ -160,9 +159,41 @@ pub(crate) fn build_unit(req: &Json, machine: &Json, root: &Path) -> Result<Stri
             "figures",
             checked.get("figures").cloned().unwrap_or(J::Null),
         ),
-        ("report", J::Null),
+        ("report", checked.get("report").cloned().unwrap_or(J::Null)),
         ("link_recipe", J::Null),
     ])))
+}
+
+/// Refuses a text the report's audit did not read: the writer audits its own source and header and its report states the SHA-256
+/// of each as written (`audit.sha256.c`, `audit.sha256.h`), so a report that states none, or the digest of another text, is not the
+/// audit of this one and cannot stand for it.
+fn audited(unit: &Json, source: &str, header: &str, name: &str) -> Result<(), Refusal> {
+    let stated = unit
+        .get("report")
+        .and_then(|r| r.get("audit"))
+        .and_then(|a| a.get("sha256"));
+    for (file, text) in [("c", source), ("h", header)] {
+        let Some(digest) = stated.and_then(|s| s.get(file)).and_then(Json::str) else {
+            return Err(refuse(format!("{name}: the report states no digest of the {file} text its audit read; build the text the C writer wrote, with the report it wrote for it")));
+        };
+        if digest != sha256::hex(text.as_bytes()) {
+            return Err(refuse(format!("{name}: the {file} text is not the {file} text its audit read (the report states another digest); build the text the C writer wrote, unchanged, with the report it wrote for it")));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a text in which the C writer's audit finds a form it bans. The build reads the audit again on the very text it
+/// publishes: the digest a report states is the report's own word, and a text changed together with its digest would carry it.
+fn clean(source: &str, header: &str, name: &str) -> Result<(), Refusal> {
+    let hits = writer_c::audit::audit(source, header, name);
+    if hits.is_empty() {
+        return Ok(());
+    }
+    Err(refuse(format!(
+        "{name}: the text holds a form the C writer's audit refuses, so it is not the text the C writer wrote; build that text:\n{}",
+        hits.join("\n")
+    )))
 }
 
 /// The argv of the check compile under each dialect, the card's with its `{std}` place filled: a card that states no such place
@@ -249,15 +280,8 @@ const REPORT_KEYS: [&str; 24] = [
     "checks",
 ];
 
-/// The rule deviations of the audit, as the old report recorded them: `(rule, category, reason)`.
-const DEVIATIONS: [(&str, &str, &str); 3] = [
-    ("misra-c2012-8.7", "advisory", "the entry function and its args struct are the unit's exported API, referenced from the consumer's translation unit, so a single-unit analysis cannot see the reference"),
-    ("misra-c2012-9.3", "required", "the emitted C contains no brace initialiser; the audit's audit.init rule refuses any `= {` in the source, so the checker's partial-initialiser report has nothing to apply to"),
-    ("misra-c2012-2.3", "advisory", "the HAWK_EMBEDDED_TYPES block is the same text in every header of a build, so a unit that reads no integer still declares hawk_int_t for the units beside it"),
-];
-
-/// The report the writer started, finished with the profile, the digest of the source, the deviations, the audit's clean verdict and
-/// the check compiles' rows, in the order of [`REPORT_KEYS`], as the text of the report file.
+/// The report the writer started (it states the deviations and the audit's verdict of its own text), finished with the profile, the
+/// digest of the source and the check compiles' rows, in the order of [`REPORT_KEYS`], as the text of the report file.
 fn finished_report(
     unit: &Json,
     profile: &Profile,
@@ -273,31 +297,6 @@ fn finished_report(
     put("hawk_version", Json::Str(crate::GENERATOR.into()));
     put("source_digest", Json::Str(sha256::hex(source.as_bytes())));
     put("profile", Json::Str(profile.repr()));
-    let mut deviations: Vec<Json> = DEVIATIONS
-        .iter()
-        .map(|(rule, category, reason)| {
-            Json::Obj(vec![
-                ("rule".into(), Json::Str((*rule).into())),
-                ("category".into(), Json::Str((*category).into())),
-                ("reason".into(), Json::Str((*reason).into())),
-            ])
-        })
-        .collect();
-    if let Some(Json::Arr(sites)) = started
-        .iter()
-        .find(|(k, _)| k == "fp_equality_sites")
-        .map(|(_, v)| v)
-        .filter(|v| matches!(v, Json::Arr(a) if !a.is_empty()))
-    {
-        deviations.push(Json::Obj(vec![
-            ("rule".into(), Json::Str("float-equality".into())),
-            ("category".into(), Json::Str("note".into())),
-            ("sites".into(), Json::Arr(sites.clone())),
-            ("reason".into(), Json::Str("the kernel compares reals for exact equality at these walk positions as its author wrote it; the C keeps the comparison and records each site for review".into())),
-        ]));
-    }
-    put("deviations", Json::Arr(deviations));
-    put("audit", Json::Obj(vec![("hits".into(), Json::Arr(vec![]))]));
     put(
         "checks",
         Json::Obj(vec![
@@ -546,6 +545,44 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "int a;");
         assert_ne!(header_dir(&root, "u", "int b;").unwrap(), first);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_text_stands_only_with_the_report_that_states_the_digests_of_its_two_files() {
+        let unit = |audit: &str| {
+            parse(
+                "a unit",
+                &format!(r#"{{"c": "int a;", "h": "int b;", "report": {{"audit": {audit}}}}}"#),
+            )
+            .unwrap()
+        };
+        let (c, h) = (sha256::hex(b"int a;"), sha256::hex(b"int b;"));
+        let honest = unit(&format!(
+            r#"{{"hits": [], "sha256": {{"c": "{c}", "h": "{h}"}}}}"#
+        ));
+        assert!(audited(&honest, "int a;", "int b;", "u").is_ok());
+        let refused = |unit: &Json, source: &str| {
+            audited(unit, source, "int b;", "u")
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused(&honest, "int a; ").contains("u: the c text is not the c text"));
+        let swapped = unit(&format!(r#"{{"sha256": {{"c": "{h}", "h": "{c}"}}}}"#));
+        assert!(refused(&swapped, "int a;").contains("u: the c text is not"));
+        for bare in [
+            r#"{"hits": []}"#,
+            "null",
+            r#"{"sha256": {}}"#,
+            &format!(r#"{{"sha256": {{"c": "{c}"}}}}"#),
+            r#"{"sha256": {"c": 1, "h": 2}}"#,
+        ] {
+            assert!(
+                refused(&unit(bare), "int a;").contains("states no digest"),
+                "{bare}"
+            );
+        }
+        let none = parse("a unit", r#"{"c": "int a;", "h": "int b;"}"#).unwrap();
+        assert!(refused(&none, "int a;").contains("u: the report states no digest of the c text"));
     }
 
     #[test]

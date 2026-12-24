@@ -43,7 +43,7 @@
   },
   "reserved_names": {
     "tool": "compiler",
-    "args": ["-E", "-P", "-x", "c++", "-std=c++23", "-DAETHER_CPP_MODE", "-I{include:aether}", "-I{include:eagle}", "{source}"],
+    "args": ["-E", "-P", "-x", "c++", "-std=c++23", "-DAETHER_CPP_MODE", "-I{include:aether}", "-I{include:eagle}", "-I{include:raptor}", "{source}"],
     "system_headers": ["cstdlib", "cstdio", "cstring", "cmath", "unistd.h"]
   }
 }

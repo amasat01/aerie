@@ -45,7 +45,7 @@ fn c(text: &str) -> CString {
 #[test]
 fn a_plan_of_two_leading_rows_is_refused_with_the_record_code() {
     let roster = c(
-        r#"{"aeries":[{"name":"a","targets":[{"request":"x","cut":"leads","entry":"device"},{"request":"y","cut":"leads","entry":"device"}]}]}"#,
+        r#"{"aeries":[{"name":"a","shown":"a","targets":[{"request":"x","cut":"leads","entry":"device"},{"request":"y","cut":"leads","entry":"device"}]}]}"#,
     );
     let targets = c(r#"["x","y"]"#);
     // SAFETY: both texts are NUL-terminated and the reply is the caller's.
@@ -70,8 +70,10 @@ fn the_build_key_answers_its_record() {
 fn a_folder_without_a_build_is_refused_with_the_io_code() {
     let folder = common::fresh("faces");
     let path = c(folder.to_str().unwrap());
+    let any = c("{}");
     // SAFETY: the text is NUL-terminated and the reply is the caller's.
-    let (status, code, text) = answer(|r| unsafe { abi::orc_published(path.as_ptr(), r) });
+    let (status, code, text) =
+        answer(|r| unsafe { abi::orc_published(path.as_ptr(), any.as_ptr(), r) });
     assert_eq!((status, code.as_str()), (1, "io"));
     assert_eq!(
         text,
@@ -109,9 +111,10 @@ fn a_missing_or_malformed_text_is_a_bad_argument_with_no_code() {
         (2, "", "inputs is missing")
     );
     let bytes: [u8; 3] = [0xff, b'a', 0];
+    let any = c("{}");
     // SAFETY: the bytes are NUL-terminated; the reply is the caller's.
     let (status, code, text) =
-        answer(|r| unsafe { abi::orc_published(bytes.as_ptr().cast::<c_char>(), r) });
+        answer(|r| unsafe { abi::orc_published(bytes.as_ptr().cast::<c_char>(), any.as_ptr(), r) });
     assert_eq!(
         (status, code.as_str(), text.as_str()),
         (2, "", "folder is not UTF-8")
@@ -176,43 +179,49 @@ fn a_published_record_cut_at_every_byte_is_refused_by_name_never_a_panic() {
         loads: "base".into(),
         units: vec![aerie_record::store::UnitRecord {
             name: "k".into(),
-            digest: rcore::sha256::hex(unit.to_json().as_bytes()),
+            digest: codec::sha256::hex(unit.to_json().as_bytes()),
             description: unit,
         }],
         files: vec![],
     }
     .to_json();
     let path = c(folder.to_str().unwrap());
+    let any = c("{}");
     let cuts: Vec<_> = (0..record.len())
         .map(|at| {
             std::fs::write(folder.join("published.json"), &record[..at]).unwrap();
             // SAFETY: the text is NUL-terminated and the reply is the caller's.
-            answer(|r| unsafe { abi::orc_published(path.as_ptr(), r) })
+            answer(|r| unsafe { abi::orc_published(path.as_ptr(), any.as_ptr(), r) })
         })
         .collect();
-    let sentence = format!(
-        "{}: published.json is not a build record; build again",
+    let opening = format!(
+        "{}: published.json is not a build record (",
         folder.display()
     );
     for (at, cut) in cuts.iter().enumerate() {
-        assert_eq!(
-            (cut.0, cut.1.as_str(), cut.2.as_str()),
-            (1, "io", sentence.as_str()),
-            "cut at {at}"
-        );
+        assert_eq!((cut.0, cut.1.as_str()), (1, "io"), "cut at {at}");
+        let reason = cut
+            .2
+            .strip_prefix(&opening)
+            .and_then(|rest| rest.strip_suffix("); build again"))
+            .unwrap_or_else(|| panic!("cut at {at}: {}", cut.2));
+        assert!(!reason.is_empty(), "cut at {at}");
     }
     std::fs::write(folder.join("published.json"), &record).unwrap();
     // SAFETY: as above.
     assert_eq!(
-        answer(|r| unsafe { abi::orc_published(path.as_ptr(), r) }).2,
-        record
+        answer(|r| unsafe { abi::orc_published(path.as_ptr(), any.as_ptr(), r) }).2,
+        format!(
+            r#"{},"place":"{}"}}"#,
+            &record[..record.len() - 1],
+            folder.display()
+        )
     );
 }
 
 #[test]
 fn a_roster_a_target_list_and_key_inputs_cut_at_every_byte_are_refused_by_name_never_a_panic() {
-    let roster =
-        r#"{"aeries":[{"name":"a","targets":[{"request":"x","cut":"leads","entry":"device"}]}]}"#;
+    let roster = r#"{"aeries":[{"name":"a","shown":"a","targets":[{"request":"x","cut":"leads","entry":"device"}]}]}"#;
     let targets = c(r#"["x"]"#);
     // SAFETY: the texts are NUL-terminated and the reply is the caller's.
     let cuts = every_cut(roster, |t, r| unsafe {
@@ -250,15 +259,17 @@ fn a_published_file_that_changed_answers_the_digest_sentence_of_the_store() {
         loads: "base".into(),
         units: vec![aerie_record::store::UnitRecord {
             name: "k".into(),
-            digest: rcore::sha256::hex(unit.to_json().as_bytes()),
+            digest: codec::sha256::hex(unit.to_json().as_bytes()),
             description: unit,
         }],
-        files: vec![("lib.so".into(), rcore::sha256::hex(b"another library"))],
+        files: vec![("lib.so".into(), codec::sha256::hex(b"another library"))],
     };
     std::fs::write(folder.join("published.json"), record.to_json()).unwrap();
     let path = c(folder.to_str().unwrap());
+    let any = c("{}");
     // SAFETY: the text is NUL-terminated and the reply is the caller's.
-    let (status, code, text) = answer(|r| unsafe { abi::orc_published(path.as_ptr(), r) });
+    let (status, code, text) =
+        answer(|r| unsafe { abi::orc_published(path.as_ptr(), any.as_ptr(), r) });
     assert_eq!((status, code.as_str()), (1, "io"));
     assert_eq!(
         text,

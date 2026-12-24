@@ -131,6 +131,18 @@ pub unsafe extern "C" fn omf_serving(
     unsafe { write(reply, answer) }
 }
 
+/// The word a user reads for the backend named `name` ([`crate::target::shown`]).
+///
+/// # Safety
+/// `name` is NULL or NUL-terminated; `reply` is NULL or a reply the caller owns.
+#[no_mangle]
+pub unsafe extern "C" fn omf_shown(name: *const c_char, reply: *mut ObReply) -> i32 {
+    // SAFETY: as the caller states.
+    let answer = unsafe { read(name, "name") }.map(crate::target::shown);
+    // SAFETY: as the caller states.
+    unsafe { write(reply, answer) }
+}
+
 /// The name the manifest of the backend folder `folder` states ([`crate::manifest::read`]): the loader opens
 /// `libaerie_<name>` in that folder.
 ///
@@ -141,7 +153,7 @@ pub unsafe extern "C" fn omf_name(folder: *const c_char, reply: *mut ObReply) ->
     // SAFETY: as the caller states.
     let answer = unsafe { read(folder, "folder") }.and_then(|f| {
         let manifest = crate::manifest::read(std::path::Path::new(f)).map_err(refused)?;
-        let name = manifest.get("name").and_then(rcore::json::J::str);
+        let name = manifest.get("name").and_then(codec::json::J::str);
         name.map(str::to_string)
             .ok_or_else(|| refused(format!("{f}: the manifest states no name")))
     });

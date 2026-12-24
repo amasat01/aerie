@@ -2,6 +2,15 @@
 
 The compiled backend libraries of the RAPTOR family and the one Python binding that reaches them.
 
+<p align="center">
+  <a href="https://amasat01.github.io/"><b>The RAPTOR family</b></a><br>
+  <a href="https://amasat01.github.io/hawk/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/amasat01/aerie/main/docs/_static/ecosystem/ecosystem_card_hawk_aerie_dark.svg"><img src="https://raw.githubusercontent.com/amasat01/aerie/main/docs/_static/ecosystem/ecosystem_card_hawk_aerie_light.svg" alt="hawk" width="430"></picture></a>
+  <a href="https://amasat01.github.io/aerie/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/amasat01/aerie/main/docs/_static/ecosystem/ecosystem_card_aerie_aerie_dark.svg"><img src="https://raw.githubusercontent.com/amasat01/aerie/main/docs/_static/ecosystem/ecosystem_card_aerie_aerie_light.svg" alt="aerie" width="430"></picture></a><br>
+  <a href="https://amasat01.github.io/eagle/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/amasat01/aerie/main/docs/_static/ecosystem/ecosystem_card_eagle_aerie_dark.svg"><img src="https://raw.githubusercontent.com/amasat01/aerie/main/docs/_static/ecosystem/ecosystem_card_eagle_aerie_light.svg" alt="eagle" width="430"></picture></a>
+  <a href="https://amasat01.github.io/aether/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/amasat01/aerie/main/docs/_static/ecosystem/ecosystem_card_aether_aerie_dark.svg"><img src="https://raw.githubusercontent.com/amasat01/aerie/main/docs/_static/ecosystem/ecosystem_card_aether_aerie_light.svg" alt="aether" width="430"></picture></a><br>
+  <a href="https://amasat01.github.io/raptor/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/amasat01/aerie/main/docs/_static/ecosystem/ecosystem_card_raptor_aerie_dark.svg"><img src="https://raw.githubusercontent.com/amasat01/aerie/main/docs/_static/ecosystem/ecosystem_card_raptor_aerie_light.svg" alt="raptor" width="430"></picture></a>
+</p>
+
 [hawk](https://github.com/amasat01/hawk) writes kernels; a backend builds and runs them. Each backend is one
 self-contained compiled library. hawk finds an installed backend through the entry-point group `hawk.backends` and
 calls it only through the binding: no backend is imported, and hawk holds no backend code.

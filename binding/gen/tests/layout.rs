@@ -49,12 +49,24 @@ fn planted(from: &str, to: &str) -> String {
     text.replacen(from, to, 1)
 }
 
+/// The door number the checked-in header defines.
+fn door_number() -> String {
+    let header = header();
+    let line = header
+        .lines()
+        .find_map(|line| line.strip_prefix("#define OB_ABI "));
+    line.map_or_else(
+        || panic!("the header defines OB_ABI"),
+        |n| n.trim().to_string(),
+    )
+}
+
 /// Asserts that check 8 is red on the planted header because its layout no longer matches its door number.
 fn red_on_layout(case: &str, header: &str) {
     let (passed, text) = check(case, header);
     assert!(!passed, "{case}: check 8 passed a changed layout:\n{text}");
     assert!(
-        text.contains("the layout of door 15"),
+        text.contains(&format!("the layout of door {}", door_number())),
         "{case}: red for another reason:\n{text}"
     );
 }

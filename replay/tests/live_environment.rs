@@ -7,17 +7,7 @@
 )]
 
 use aerie_lowering::tool;
-use aether_writers::contract::{Contract, Json};
-
-/// Puts the shipped documents of the libraries in the folder `facts` beside the running program, where the tool side reads them.
-fn shipped_beside_the_program() {
-    let beside = std::env::current_exe().unwrap().with_file_name("facts");
-    std::fs::create_dir_all(&beside).unwrap();
-    for file in std::fs::read_dir(aerie_replay::merged_facts()).unwrap() {
-        let file = file.unwrap().path();
-        std::fs::copy(&file, beside.join(file.file_name().unwrap())).unwrap();
-    }
-}
+use aether_contract::json::{Contract, Json};
 
 /// The host library's machine answer under the variables as they are now, and the facts answer (the build flags) it leads to.
 fn ask_now() -> (Json, String) {
@@ -30,7 +20,6 @@ fn ask_now() -> (Json, String) {
 /// Oracle: the options and the level a machine answer states are the variables' values; the flag list of the level is `-O1` for `O1`.
 #[test]
 fn a_variable_changed_between_two_asks_of_one_process_is_read_by_the_second() {
-    shipped_beside_the_program();
     std::env::remove_var("HAWK_HOST_PROFILE");
     std::env::remove_var("HAWK_OPT_LEVEL");
     let (first, first_facts) = ask_now();

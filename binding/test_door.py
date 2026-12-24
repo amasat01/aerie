@@ -9,6 +9,7 @@ import gc
 import math
 import os
 import platform
+import re
 import sys
 import weakref
 
@@ -37,6 +38,46 @@ def door_major():
             if line.startswith("#define EG_DOOR_VERSION_MAJOR "):
                 return int(line.split()[2].rstrip("uU"))
     raise AssertionError(f"{header} states no EG_DOOR_VERSION_MAJOR")
+
+
+def header_constants():
+    """Every integer #define of the run door's header and the header it includes, with its value.
+
+    Read from the headers' text, the module's independent reference: a C integer expression is
+    evaluated as Python once its integer suffixes are dropped.
+    """
+    folder = os.path.join(os.environ["AERIE_EAGLE_SRC"], "eagle", "door")
+    found = {}
+    for name in ("eg_door.h", "eg_unit_meta.h"):
+        with open(os.path.join(folder, name)) as header:
+            # a define continued over lines (a trailing backslash) is one logical line
+            for line in header.read().replace("\\\n", " ").splitlines():
+                m = re.match(r"\s*#define\s+(EG_\w+)[ \t]+(.*?)\s*(/\*.*|//.*)?$", line)
+                if m and m.group(2) and '"' not in m.group(2) and "." not in m.group(2):
+                    found[m.group(1)] = m.group(2)
+    values = {}
+    for name, text in found.items():
+        expression = re.sub(r"\b(0x[0-9a-fA-F]+|\d+)[uUlL]+\b", r"\1", text)
+        known = dict(values, UINT64_C=int, INT64_C=int, UINT32_C=int, INT32_C=int)
+        values[name] = eval(expression, {}, known)  # noqa: S307 - the header's own integers
+    return values
+
+
+# The door's version numbers: the binding states them to the door when it makes a context
+# (eg_ctx_settings.abi_major), and no caller reads them from the module.
+VERSION_NUMBERS = ("EG_DOOR_VERSION_MAJOR", "EG_META_SCHEMA_MAJOR")
+
+
+def check_constants(done):
+    """The module states each integer constant of the run door's headers but the version numbers."""
+    want = header_constants()
+    stated = [name for name in VERSION_NUMBERS if hasattr(o, name)]
+    assert all(name in want for name in VERSION_NUMBERS) and not stated, stated
+    for name in VERSION_NUMBERS:
+        del want[name]
+    wrong = {n: (v, getattr(o, n, None)) for n, v in want.items() if getattr(o, n, None) != v}
+    assert not wrong, wrong
+    done.append(f"the module states the {len(want)} integer constants of the run door's headers")
 
 
 def digest(byte):
@@ -169,6 +210,21 @@ def check_legacy_dlpack(door, done, raises):
     stated = [door.array_layout(a)["data"] for a in views]
     assert stated == [start, start, start, start + 3 * values.itemsize], (stated, start)
     done.append("array_layout: one memory states one address, an offset view data plus offset")
+
+    class Asked(Legacy):
+        """A producer that records the stream each export was asked with."""
+
+        streams = []
+
+        def __dlpack__(self, stream=None):
+            """Record `stream`, then export as the legacy producer does."""
+            self.streams.append(stream)
+            return super().__dlpack__()
+
+    door.array_layout(Asked(values))
+    door.array_layout(Asked(values), -1)
+    assert Asked.streams == [None, -1], Asked.streams
+    done.append("array_layout: the producer is asked with the stream the caller states, else none")
 
     held = np.zeros(8)
     alive = weakref.ref(held)
@@ -405,7 +461,7 @@ def check_gemm(door, done, raises):
         "tb": (o.EG_GEMM_TRANS_B, (3, 5), (4, 5), (3, 4)),
         "tc": (o.EG_GEMM_TRANS_C, (3, 5), (5, 4), (4, 3)),
         "all": (7, (5, 3), (4, 5), (4, 3)),
-        "lane": (0, (3, 5), (5, 4), (3, 4)),  # columns are n_samples / lane_fanin: 12 / 3
+        "sample": (0, (3, 5), (5, 4), (3, 4)),  # columns are n_samples / sample_fanin: 12 / 3
         "wide": (0, (3, 5), (5, 4), (3, 4)),
     }
     for bits, base, dtype in ((64, 0x30, np.float64), (32, 0x40, np.float32)):
@@ -447,34 +503,36 @@ def check_gemm(door, done, raises):
 
     e = raises(
         o.NotWritten,
-        lambda: door.unit_load(GEMM, "bad_banded", digest(0x67)),
-        "unit_load: a banded unit with a gemm record",
+        lambda: door.unit_load(GEMM, "bad_emulated", digest(0x67)),
+        "unit_load: an emulated unit with a gemm record",
     )
-    assert "banded unit with a gemm record" in refusal_text(door, e)
+    assert "emulated unit with a gemm record" in refusal_text(door, e)
     e = raises(
         o.BadRequest,
         lambda: door.unit_load(GEMM, "bad_extent", digest(0x64)),
         "unit_load: a gemm call extent of 0",
     )
     assert "extent 0" in refusal_text(door, e)
-    done.append("gemm record refusals at load: a banded unit, an extent of 0")
+    done.append("gemm record refusals at load: an emulated unit, an extent of 0")
 
-    # banded cells ride as unsigned 64-bit planes, never as doubles
-    cells = np.frombuffer(door.banded_pack(np.array([0.5, -2.0, 3.25]).tobytes()), dtype=np.uint64)
+    # emulated cells ride as unsigned 64-bit planes, never as doubles
+    cells = np.frombuffer(
+        door.emulated_pack(np.array([0.5, -2.0, 3.25]).tobytes()), dtype=np.uint64
+    )
     plane = door.plane_wrap(cells)
     door.plane_free(plane)
     made = door.plane_new([3], 1, 64, flags=o.EG_PLANE_ZERO)
     view = np.from_dlpack(Export(door.plane_dlpack(made, (1, 0))))
     assert view.dtype == np.uint64
     view[:] = cells
-    assert np.frombuffer(door.banded_unpack(view.tobytes()), dtype=np.float64).tolist() == [
+    assert np.frombuffer(door.emulated_unpack(view.tobytes()), dtype=np.float64).tolist() == [
         0.5,
         -2.0,
         3.25,
     ]
     door.plane_free(made)
     done.append(
-        "banded planes: packed cells wrap and export as uint64 planes and unpack to the values"
+        "emulated planes: packed cells wrap and export as uint64 planes and unpack to the values"
     )
 
 
@@ -629,8 +687,7 @@ def check_auto_set(door, done, raises):
     # the meta carries no code: the entries are empty functions, and the size block is the one every
     # unit library exports (GRefMirror, ScalarHandle, IntHandle, the index type, the triple)
     stubs = "".join(f"void {name}(void) {{}}\n" for name in entries) + (
-        '#include <stdint.h>\nconst char eagle_abi_tag[] = "aether-abi/2";\n'
-        "const uint64_t eagle_layout_sizes[5] = {40, 32, 32, 4, 24};\n"
+        "#include <stdint.h>\nconst uint64_t eagle_layout_sizes[5] = {40, 32, 32, 4, 24};\n"
     )
     flags = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
     names = 'M(name, "dispatch0"), M(k, 3), M(reserved0, 0), M(branches, u0_d0_branches)'
@@ -1067,8 +1124,8 @@ def check_typed_uniforms(door, done, raises):
     for hostile, error in ((None, TypeError), ("1", TypeError), (b"\x01", TypeError)):
         raises(error, lambda h=hostile: bound(real, h), f"bind: a uniform that is {hostile!r}")
     for hostile in (2**63, -(2**63) - 1, 2**200):
-        e = raises(OverflowError, lambda h=hostile: bound(i64, h), "bind: past 64 bits")
-        assert "uniform value 0" in str(e) and "64 bits" in str(e), str(e)
+        e = raises(ValueError, lambda h=hostile: bound(i64, h), "bind: past 64 bits")
+        assert f"uniform value 0 is {hostile}, outside" in str(e), str(e)
     e = raises(TypeError, lambda: bound(real, None), "bind: a uniform that is None names it")
     assert "uniform value 0 is a NoneType" in str(e), str(e)
     raises(
@@ -1126,7 +1183,8 @@ def check_unbind(door, done, raises):
     raises(TypeError, lambda: door.unbind(plan, None), "unbind: slots None")
     raises(TypeError, lambda: door.unbind(plan, ["1"]), "unbind: a slot that is a string")
     raises(TypeError, lambda: door.unbind(px, [0]), "unbind: a plane in place of a plan")
-    raises(OverflowError, lambda: door.unbind(plan, [2**31]), "unbind: a slot past 32 bits")
+    e = raises(ValueError, lambda: door.unbind(plan, [2**31]), "unbind: a slot past 32 bits")
+    assert "slots[0] is 2147483648, outside" in str(e), str(e)
     door.plan_free(plan)
     e = raises(ValueError, lambda: door.unbind(plan, [0]), "unbind: a freed plan")
     assert str(e)
@@ -1252,9 +1310,9 @@ def check_graph_members_and_plan_reads(door, done, raises):
     assert node["plane_names"] == ("cell",) and node["plane_ndim"] == (1,)
     assert node["plane_dtype"] == (0 | 64 << 8 | 1 << 16,)  # DLPack: kDLInt, 64 bits, 1 lane
     assert node["plane_shape"] == ((1,),)
-    assert node["side"] == o.EG_GSIDE_HOST and node["lanes"] == 1, node
+    assert node["side"] == o.EG_GSIDE_HOST and node["n_samples"] == 1, node
     done.append(
-        "graph_describe: a launch node names its planes, their dtype and shape, its side and lanes"
+        "graph_describe: a launch node names its planes, their dtype and shape, its side, samples"
     )
 
     # a host graph holds a table for a runtime of the caller's, only of HOST_TEAM launches
@@ -1319,7 +1377,8 @@ def check_graph_members_and_plan_reads(door, done, raises):
     assert "host plan" in refusal_text(door, e)
     e = raises(o.NotWritten, lambda: door.launch_block(team, 64), "launch_block: host")
     assert "host launch has no block" in refusal_text(door, e)
-    raises(OverflowError, lambda: door.launch_block(team, 1 << 33), "launch_block: 33 bits")
+    e = raises(ValueError, lambda: door.launch_block(team, 1 << 33), "launch_block: 33 bits")
+    assert "block is 8589934592, outside 0 to 4294967295" in str(e), str(e)
     done.append("plan_device_capacity, launch_block: a host plan refused by name")
     for plan in (probe, team, serial):
         door.plan_free(plan)
@@ -1551,18 +1610,18 @@ def check_fork_and_cond(door, done, raises):
         door.graph_free(graph)
     done.append("record_cond_begin: a WHILE with max_iters stops after that many passes")
 
-    # cell_index and baseline: the test reads lanes[2], then count[0] against base[1]
-    lane_array = np.array([9, 9, 0, 9], dtype=np.int32)
-    lane_plane = door.plane_wrap(lane_array)
+    # cell_index and baseline: the test reads samples[2], then count[0] against base[1]
+    sample_array = np.array([9, 9, 0, 9], dtype=np.int32)
+    sample_plane = door.plane_wrap(sample_array)
     out, (src, dst) = cells(11, 0)
     door.record_begin()
-    door.record_cond_begin(o.EG_COND_IF, lane_plane, cell_index=2)
+    door.record_cond_begin(o.EG_COND_IF, sample_plane, cell_index=2)
     door.copy(src, dst)
     door.record_cond_end()
     graph = door.record_end()
     door.graph_launch(graph)
     assert out[1][0] == 0
-    lane_array[2] = 1
+    sample_array[2] = 1
     door.graph_launch(graph)
     assert out[1][0] == 11
     door.graph_free(graph)
@@ -1631,7 +1690,7 @@ def check_reverse_structure(door, done):
         "graph_reverse: a fork of two branches then a join sums both paths, as the closed form"
     )
 
-    # an IF on lane 2 of a flag array: y = w1 x, and when the flag is set y = w2 x2 (taken or not)
+    # an IF on sample 2 of a flag array: y = w1 x, and when the flag is set y = w2 x2 (taken or not)
     x2 = -1.5 + 0.3 * np.arange(n)
     flags = np.array([7, 7, 0, 7], dtype=np.int32)
     arrays = [x.copy(), x2, np.zeros(n), w1, w2, np.ones(n), np.zeros(n), np.zeros(n)]
@@ -1860,9 +1919,9 @@ def check_gather_mask(door, done, raises):
 
 
 def check_gather_table(door, done, raises):
-    """A broadcast table (a gathered LOOKUP) binds with one value per kept lane, sized by the door.
+    """A broadcast table (a gathered LOOKUP) binds one value per kept sample, sized by the door.
 
-    The unit's launch has two static lane axes (3 and 6) and its table varies along both: 18 values.
+    The unit's launch has two static sample axes (3 and 6); its table varies along both: 18 values.
     """
     samples = 18
     unit = door.unit_load(FIXTURE, "gathl", digest(0xEB))
@@ -1871,22 +1930,22 @@ def check_gather_table(door, done, raises):
     door.bind(plan, [0, 1], [y, door.plane_wrap(np.zeros(samples))], [], [])
     short = door.plane_wrap(np.zeros(6))
     for what, call in (
-        ("bind: a table short of the lanes it varies along", lambda: door.bind(plan, [1], [short])),
+        ("bind: a table short of the samples it varies on", lambda: door.bind(plan, [1], [short])),
         ("bind: a short table into a bound plan", lambda: door.bind(plan, [0, 1], [y, short])),
     ):
         e = raises(o.BadRequest, call, what)
-        assert "a table of 18 elements is expected (18 for the lane axes it varies along)" in (
+        assert "a table of 18 elements is expected (18 for the sample axes it varies along)" in (
             refusal_text(door, e)
         ), str(e)
     done.append(
-        "bind: a gathered table of the lane count binds, a shorter one is refused by the door"
+        "bind: a gathered table of the sample count binds, a shorter one is refused by the door"
     )
     e = raises(
         o.BadRequest,
         lambda: door.unit_load(FIXTURE, "gathls", digest(0xEC)),
         "unit_load: a gathered table that is also shared",
     )
-    assert "is GATHER (it varies along lane axes) and SHARED" in refusal_text(door, e), str(e)
+    assert "is GATHER (it varies along sample axes) and SHARED" in refusal_text(door, e), str(e)
     done.append("unit_load: a table both gathered and shared contradicts itself and is refused")
 
 
@@ -2238,6 +2297,89 @@ def check_host_nodes(door, backend, done, raises):
     done.append("runner_new(steps=): a host node in it runs once per launch of the runner")
 
 
+def check_handle_lifetime(door, done, raises):
+    """A handle nobody frees is freed at its collection; one a call uses is not freed under it."""
+    # the door holds the wrapped array through its DLPack capsule until it frees the plane
+    array = np.zeros(4)
+    alone = sys.getrefcount(array)
+    plane = door.plane_wrap(array)
+    assert sys.getrefcount(array) > alone
+    del plane
+    assert sys.getrefcount(array) == alone, "the plane was not freed at its collection"
+    done.append("a handle nobody frees is freed at its collection")
+
+    cell = door.plane_wrap(np.zeros(1))
+    seen = []
+
+    def frees_its_plane(views):
+        """The callable frees the plane its own call is using: refused, the call goes on."""
+        try:
+            door.plane_free(cell)
+        except ValueError as refusal:
+            seen.append(str(refusal))
+
+    node = door.host_node("frees_its_plane", frees_its_plane)
+    door.host_call(node, [cell], [o.EG_ACCESS_READ])
+    assert seen == [
+        "the plane is in use by a call or a launch recipe; free the recipe first or "
+        "wait for the call to return"
+    ], seen
+    door.plane_free(cell)
+    e = raises(o.BadRequest, lambda: door.host_call(node, [cell], [o.EG_ACCESS_READ]), "freed")
+    assert str(e) == "plane: freed by the caller", str(e)
+    door.host_node_free(node)
+    done.append("a handle a call is using is not freed under it; a call after the free is refused")
+
+    # a free the door refuses (a callback must not call the door on its context) leaves the handle
+    # live and open to calls, and a later free frees it
+    used, other = door.plane_wrap(np.zeros(1)), door.plane_wrap(np.ones(1))
+    refusals = []
+
+    def frees_another(views):
+        """The callable frees a plane its call does not use: the door refuses the re-entry."""
+        try:
+            door.plane_free(other)
+        except o.BadRequest as refusal:
+            refusals.append(str(refusal))
+
+    node = door.host_node("frees_another", frees_another)
+    door.host_call(node, [used], [o.EG_ACCESS_READ])
+    assert len(refusals) == 1 and "host node 'frees_another'" in refusals[0], refusals
+    assert other.live
+    door.copy(used, other)
+    door.plane_free(other)
+    assert not other.live
+    door.plane_free(used)
+    door.host_node_free(node)
+    done.append("a free the door refuses leaves the handle live and usable; a later free frees it")
+
+
+def check_integer_ranges(door, backend, done, raises):
+    """A Python integer past the range of the member it fills is refused naming the argument.
+
+    Each value below fits a wider C type than its member, so a conversion that cut it to the
+    member's width would pass a different number on: the refusal is the only right answer.
+    """
+    rows = (
+        ("device", 2**32, lambda: o.Door(backend, 2**32)),
+        ("flags", 2**32 + 1, lambda: door.host_node("cut", lambda views: None, None, 2**32 + 1)),
+        ("flags", -1, lambda: door.runner_new([], 1, -1)),
+        ("memory_budget", -1, lambda: door.runner_new([], 1, memory_budget=-1)),
+        ("diff[0]", 2**31, lambda: door.record_end([(2**31, None)])),
+        ("shape[0]", 2**64, lambda: door.plane_new([2**64], 2, 64)),
+        ("dtype_bits", 2**32 + 64, lambda: door.plane_new([4], 2, 2**32 + 64)),
+        ("dtype_bits", 2**32 + 64, lambda: door.gemm_new((2, 2), (2, 2), (2, 2), 2**32 + 64)),
+    )
+    for name, value, call in rows:
+        e = raises(ValueError, call, f"{name}: {value}")
+        assert f"{name} is {value}, outside" in str(e), str(e)
+    e = raises(TypeError, lambda: door.set_count(None, 1.5), "set_count: a float count")
+    assert "count is a float: an integer is expected" in str(e), str(e)
+    e = raises(ValueError, lambda: door.set_count(None, np.int64(2**40)), "set_count: a wide int64")
+    assert "count is 1099511627776, outside" in str(e), str(e)
+    done.append("a Python integer past a member's range is refused naming the argument")
+
+
 def check_device_props(door, done, raises):
     """Rows of device_props here: the door's answer, or its refusal as the header states."""
     members = (
@@ -2295,6 +2437,341 @@ def check_record_abort(door, done, raises):
     )
 
 
+class Captured:
+    """A stand-in for the object another library hands out with a captured graph: what the
+    recording must keep alive.
+    """
+
+
+def watched(word):
+    """A Captured object, a weak reference to it and the list its release is noted in: the
+    reference's callback notes `word` there, so a release that runs twice or never shows.
+    """
+    released = []
+    owner = Captured()
+    return owner, weakref.ref(owner, lambda _: released.append(word)), released
+
+
+def child_call(door, owner, planes, access, change):
+    """A call of record_child_graph over `planes` with `access`, `owner` and the members in
+    `change` set apart from a good call's.
+    """
+    call = dict(name="step", graph=0x1000, planes=planes, access=access, owner=owner)
+    call.update(change)
+    return lambda: door.record_child_graph(**call)
+
+
+def check_child_graph(door, backend, done, raises):
+    """record_child_graph and Door.recording on a host context, which refuses every child graph.
+
+    The door's refusal passes through in its own words; the binding's own refusals come before the
+    door is asked and keep nothing; the owners a refused call kept are released once, when the
+    recording ends: at record_abort, at ctx_free, or with the graph the recording ended in.
+    """
+    for name in ("EG_GNODE_CHILD", "EG_CHILD_VALUE", "EG_CHILD_COTANGENT", "EG_CHILD_GRADIENT"):
+        assert getattr(o, name) == header_constants()[name], name
+    assert o.EG_CHILD_NOT_BITWISE == header_constants()["EG_CHILD_NOT_BITWISE"] == 1
+    done.append("the node kind and the child graph's role and flag words are the header's")
+
+    assert door.recording is False
+    door.record_begin()
+    assert door.recording is True
+    door.record_abort()
+    assert door.recording is False
+    door.record_begin()
+    door.graph_free(door.record_end())
+    assert door.recording is False
+    e = raises(AttributeError, lambda: setattr(door, "recording", True), "Door.recording: set")
+    assert door.recording is False, str(e)
+    done.append("Door.recording: True from record_begin to record_end or record_abort, read-only")
+
+    read, written = door.plane_wrap(np.ones(4)), door.plane_wrap(np.zeros(4))
+    both = [o.EG_ACCESS_READ, o.EG_ACCESS_WRITE]
+    owner, alive, released = watched("owner")
+    held = sys.getrefcount(owner)
+    e = raises(RuntimeError, child_call(door, owner, [read, written], both, {}), "not recording")
+    assert str(e) == "record_child_graph: no recording is open", str(e)
+    del e
+    assert sys.getrefcount(owner) == held, "a call refused as not recording kept its owner"
+
+    # the binding's own refusals: raised before the door is asked (the door's stored reason is
+    # the one before them) and before anything is kept
+    door.record_begin()
+    before = door.error()
+    rows = (
+        (ValueError, "planes and access differ in length", {"access": both[:1]}),
+        (ValueError, "vjp_planes, vjp_of and vjp_role differ in length", {"vjp_of": [0]}),
+        (TypeError, "expected a plane handle", {"planes": [read, 7]}),
+        (ValueError, "graph is -1, outside", {"graph": -1}),
+        (ValueError, "vjp is -1, outside", {"vjp": -1}),
+        (ValueError, "flags is 4294967296, outside", {"flags": 2**32}),
+        (ValueError, "access[1] is 4294967296, outside", {"access": [1, 2**32]}),
+        (ValueError, "access[1] is -1, outside 0 to 4294967295", {"access": [1, -1]}),
+        (
+            ValueError,
+            "vjp_role[0] is -1, outside 0 to 4294967295",
+            {"vjp": 0x2000, "vjp_owner": owner, "vjp_planes": [read], "vjp_of": [0]}
+            | {"vjp_role": [-1]},
+        ),
+        (
+            TypeError,
+            "record_child_graph: owner is the object that keeps the graph alive",
+            {"owner": None},
+        ),
+        (
+            TypeError,
+            "record_child_graph: vjp_owner is the object that keeps the vjp graph alive",
+            {"vjp": 0x2000},
+        ),
+        (
+            TypeError,
+            "record_child_graph: vjp_owner without vjp; pass it with the vjp graph it keeps alive",
+            {"vjp_owner": owner},
+        ),
+        (TypeError, "'unknown'", {"unknown": 1}),
+    )
+    for error, words, change in rows:
+        call = child_call(door, owner, [read, written], both, change)
+        e = raises(error, call, f"record_child_graph: {words}")
+        assert words in str(e), str(e)
+        assert door.error() == before, door.error()
+    del call, e, rows  # the last call, its traceback and the rows hold the owner
+    assert sys.getrefcount(owner) == held, "a call the binding refused kept its owner"
+    done.append("record_child_graph: the binding's own refusals come before the door and keep none")
+
+    # the door's refusals pass through in its words: the struct, plane and vjp checks, then the
+    # host context's; each argument reaches the door in its member
+    vjp_buffer = door.plane_wrap(np.zeros(4))
+    refused = (
+        (o.BadRequest, "eg_child_graph_desc.name: required, not empty", {"name": ""}),
+        (o.BadRequest, "child graph 'step': the graph handle is 0", {"graph": 0}),
+        (
+            o.BadRequest,
+            "child graph 'step': declare at least one plane it reads or writes",
+            {"planes": [], "access": []},
+        ),
+        (
+            o.BadRequest,
+            "eg_record_child_graph: planes[1]: access 4 is not EG_ACCESS_READ (1),",
+            {"access": [1, 4]},
+        ),
+        (
+            o.BadRequest,
+            "eg_record_child_graph: planes[1] is declared twice (with planes[0])",
+            {"planes": [read, read]},
+        ),
+        (
+            o.BadRequest,
+            "child graph 'step': n_vjp_planes 1 without vjp",
+            {"vjp_planes": [vjp_buffer], "vjp_of": [0], "vjp_role": [o.EG_CHILD_GRADIENT]},
+        ),
+        (
+            o.BadRequest,
+            "child graph 'step' vjp_planes[0]: vjp_of 5 is outside the 2 declared planes",
+            {"vjp": 0x2000, "vjp_owner": owner, "vjp_planes": [vjp_buffer], "vjp_of": [5]}
+            | {"vjp_role": [3]},
+        ),
+        (
+            o.BadRequest,
+            "child graph 'step' vjp_planes[0]: role 7 is not EG_CHILD_VALUE (1),",
+            {"vjp": 0x2000, "vjp_owner": owner, "vjp_planes": [vjp_buffer], "vjp_of": [0]}
+            | {"vjp_role": [7]},
+        ),
+        (
+            o.NotWritten,
+            "child graph 'step': a host context records no driver graph; a graph another library "
+            "captured is device work and runs in a recording of a device context",
+            {"vjp": 0x2000, "vjp_owner": owner, "vjp_planes": [vjp_buffer], "vjp_of": [0]}
+            | {"vjp_role": [3]},
+        ),
+        (
+            o.NotWritten,
+            "child graph 'step': a host context records no driver graph",
+            {"flags": o.EG_CHILD_NOT_BITWISE},
+        ),
+    )
+    for error, words, change in refused:
+        call = child_call(door, owner, [read, written], both, change)
+        e = raises(error, call, f"record_child_graph: {words}")
+        assert words in refusal_text(door, e), str(e)
+    del call, e, refused
+    assert door.recording is True, "a refused child graph closed the recording"
+    done.append(
+        "record_child_graph: the door's refusals pass through in its words, the recording open"
+    )
+    door.record_abort()
+    assert alive() is not None and released == [], "an owner the caller holds was released"
+    assert sys.getrefcount(owner) == held, "record_abort left a keep of the owner"
+    door.record_begin()
+
+    # the owners a refused call kept: once each however often they are named, released at
+    # record_abort and never before
+    reverse_owner, reverse_alive, reverse_released = watched("reverse owner")
+    for _ in range(2):
+        reverse = {
+            "vjp": 0x2000,
+            "vjp_planes": [vjp_buffer],
+            "vjp_of": [0],
+            "vjp_role": [o.EG_CHILD_GRADIENT],
+            "vjp_owner": reverse_owner,
+        }
+        raises(
+            o.NotWritten,
+            child_call(door, owner, [read, written], both, reverse),
+            "record_child_graph: refused on a host context, owners kept",
+        )
+    del reverse
+    assert sys.getrefcount(owner) == held + 1, "the recording keeps one reference to the owner"
+    same = {"vjp": 0x2000, "vjp_owner": owner, "vjp_planes": [vjp_buffer], "vjp_of": [0]}
+    raises(
+        o.NotWritten,
+        child_call(door, owner, [read, written], both, same | {"vjp_role": [3]}),
+        "record_child_graph: owner and vjp_owner one object",
+    )
+    del same
+    assert sys.getrefcount(owner) == held + 1, "owner and vjp_owner, one object, kept twice"
+    del owner, reverse_owner
+    gc.collect()
+    assert alive() is not None and reverse_alive() is not None, "an owner died in the recording"
+    door.record_abort()
+    assert alive() is None and reverse_alive() is None, "record_abort kept an owner"
+    gc.collect()
+    assert released == ["owner"] and reverse_released == ["reverse owner"], (
+        released,
+        reverse_released,
+    )
+    done.append(
+        "record_child_graph: a refused call's owners are kept once and released once at "
+        "record_abort"
+    )
+
+    # the graph a recording ends in takes the keeps over: released with its handle, after the
+    # graph is freed
+    src, dst = door.plane_wrap(np.full(4, 3.0)), door.plane_wrap(np.zeros(4))
+    owner, alive, released = watched("owner")
+    door.record_begin()
+    raises(
+        o.NotWritten,
+        child_call(door, owner, [read, written], both, {}),
+        "record_child_graph: refused, then the recording ends",
+    )
+    door.copy(src, dst)
+    graph = door.record_end()
+    del owner
+    gc.collect()
+    assert alive() is not None, "the graph did not take over the recording's keeps"
+    door.graph_launch(graph)
+    door.graph_free(graph)
+    assert alive() is not None, "an owner was released before its graph handle"
+    del graph
+    gc.collect()
+    assert released == ["owner"], released
+    owner, alive, released = watched("owner")
+    held = sys.getrefcount(owner)
+    door.record_begin()
+    raises(
+        o.NotWritten,
+        child_call(door, owner, [read, written], both, {}),
+        "record_child_graph: refused, the caller holding the owner",
+    )
+    door.copy(src, dst)
+    graph = door.record_end()
+    assert sys.getrefcount(owner) == held + 1, "the graph keeps one reference to the owner"
+    door.graph_free(graph)
+    del graph
+    gc.collect()
+    assert sys.getrefcount(owner) == held and alive() is not None, "an owner dropped twice"
+    done.append(
+        "record_child_graph, record_end: the graph keeps the owners and releases them once, with "
+        "its handle"
+    )
+
+    # a context freed with a recording open releases what the recording kept
+    other = o.Door(backend)
+    plane = other.plane_wrap(np.ones(2))
+    owner, alive, released = watched("owner")
+    other.record_begin()
+    raises(
+        o.NotWritten,
+        child_call(other, owner, [plane], [o.EG_ACCESS_READ], {}),
+        "record_child_graph: refused, then the context is freed",
+    )
+    del owner
+    assert other.recording is True
+    other.ctx_free()
+    assert alive() is None and released == ["owner"], released
+    assert other.recording is False, "ctx_free left the recording open"
+    done.append("record_child_graph, ctx_free: the open recording's owners are released once")
+
+
+def record_device_child(door, source, owner):
+    """A graph of `door` whose one child node is a driver graph the door itself captured: a copy
+    of `source` into a device plane, read back by a copy into a second one. The captured graph
+    belongs to `owner`, as a captured graph belongs to the library that captured it. Answers the
+    graph and the plane it ends in.
+    """
+    middle = to_device(door, np.zeros_like(source))
+    end = to_device(door, np.zeros_like(source))
+    plane = to_device(door, source)
+    door.record_begin()
+    door.copy(plane, middle)
+    owner.graph = door.record_end()
+    door.record_begin()
+    door.record_child_graph(
+        "copy",
+        door.graph_driver_graph(owner.graph),
+        [plane, middle],
+        [o.EG_ACCESS_READ, o.EG_ACCESS_WRITE],
+        owner,
+    )
+    door.copy(middle, end)
+    return door.record_end(), plane, end
+
+
+def check_child_graph_device(door, done):
+    """On a device context a child graph replays in its graph, which keeps its owner until the
+    graph handle is gone; the same with the release on another thread.
+    """
+    import test_door_threads  # it imports this module: read once both are loaded
+
+    source = np.arange(8.0)
+    owner, alive, released = watched("owner")
+    graph, plane, end = record_device_child(door, source, owner)
+    del owner
+    gc.collect()
+    assert alive() is not None, "the graph did not keep the child graph's owner"
+    for round_ in range(3):
+        values = source + round_
+        host = door.plane_wrap(values)
+        door.copy(host, plane)
+        door.plane_free(host)
+        door.graph_launch(graph)
+        door.sync()
+        assert np.array_equal(from_device(door, end, source), values), round_
+    door.graph_free(graph)
+    assert alive() is not None, "an owner was released before its graph handle"
+    del graph
+    gc.collect()
+    assert released == ["owner"], released
+    held_owner = Captured()
+    held = sys.getrefcount(held_owner)
+    graph = record_device_child(door, source, held_owner)[0]
+    assert sys.getrefcount(held_owner) == held + 1, "the graph keeps one reference to the owner"
+    door.graph_free(graph)
+    del graph
+    gc.collect()
+    assert sys.getrefcount(held_owner) == held, "an owner the caller holds was dropped twice"
+    done.append(
+        "record_child_graph on a device: a child replays, its owner kept until its graph is freed"
+    )
+    test_door_threads.child_graph_released_on_another_thread(
+        door, lambda owner: record_device_child(door, source, owner)[0]
+    )
+    done.append(
+        "record_child_graph on a device: recorded on one thread, freed on another, released once"
+    )
+
+
 def device_door(backend):
     """A context on device 0, or None where there is none: NOT_WRITTEN from a door built without a
     device group, BAD_REQUEST from one built with it where no CUDA driver opens.
@@ -2308,12 +2785,51 @@ def device_door(backend):
         return None
 
 
+DEVICE_PLAN_ROWS = (
+    "emulated slot on a device plan",
+    "device gemm_new, gemm_run",
+    "gemm units on a device plan",
+    "record_child_graph on a device: a child replays, its owner kept until its graph is freed",
+    "record_child_graph on a device: recorded on one thread, freed on another, released once",
+)
+
+
+def device_rows_not_run(not_run, reason):
+    """Record that the device plan rows of `check_device` did not run, and the true reason."""
+    not_run.extend(f"{row}: {reason}" for row in DEVICE_PLAN_ROWS)
+
+
+def check_device_streams(door, done, raises):
+    """A stream the library makes is a handle: used, waited for, freed once.
+
+    Its free at collection is the path of every handle kind, pinned by check_handle_lifetime.
+    """
+    stream = door.stream_new()
+    assert stream.kind == "stream" and stream.live
+    door.stream_use(stream)
+    door.stream_sync(stream)
+    door.stream_use(0)  # the context's own stream again
+    # no capture is in the way of this stream: the answer is the door's constant, an int
+    assert door.stream_blocked() == o.EG_STREAM_FREE == 0
+    assert (o.EG_STREAM_BLOCKED, o.EG_STREAM_CAPTURED, o.EG_STREAM_BESIDE_CAPTURE) == (1, 2, 3)
+    # a device context's stream is a word of its driver, never the host's -1
+    assert door.stream == door.ctx_info()["stream"] != -1, door.stream
+    door.stream_free(stream)
+    e = raises(o.BadRequest, lambda: door.stream_free(stream), "stream_free: a second free")
+    assert str(e) == "stream: freed by the caller", str(e)
+    done.append("streams: a handle of the door, freed once; Door.stream is the device's stream")
+
+
 def check_device(door, done, raises):
-    """Rows on a device context: a banded slot's refusal, routed gemm units, direct gemm calls.
+    """Rows on a device context: an emulated slot's refusal, routed gemm units, direct gemm calls.
 
     Data moves through the door's copy between host planes and device planes; numpy is the oracle,
     with the bound of `product`.
     """
+    platform_word = door.ctx_info()["platform"]
+    assert platform_word == "CUDA", platform_word
+    done.append("ctx_info: a device context's platform word is CUDA")
+    check_device_streams(door, done, raises)
     rng = np.random.default_rng(11)
 
     # an image the device cannot run is refused naming the unit, its file and the device
@@ -2331,15 +2847,17 @@ def check_device(door, done, raises):
     unit = door.unit_load(DEVICE_FIXTURE, "banded", digest(0xC4))
     plan = door.plan_new(unit, o.EG_STRUCTURE_DEVICE, o.EG_REDUCE_COMPENSATED, N)
     packed = door.plane_new([N], 1, 64, kind=o.EG_MEM_DEVICE)
-    door.bind(plan, [0], [packed])  # the packed cell is the banded real slot's own element type
+    door.bind(plan, [0], [packed])  # the packed cell is the emulated real slot's own element type
     doubles = door.plane_new([N], 2, 64, kind=o.EG_MEM_DEVICE)
     e = raises(o.BadRequest, lambda: door.bind(plan, [0], [doubles]), "bind: a double on a band")
-    assert "a banded cell is not a double; pack it with eg_banded_pack" in refusal_text(door, e)
+    assert "an emulated cell is not a double; pack it with eg_emulated_pack" in refusal_text(
+        door, e
+    )
     for plane in (packed, doubles):
         door.plane_free(plane)
     door.plan_free(plan)
     door.unit_free(unit)
-    done.append("banded slot on a device plan: a packed cell binds, a float64 plane is refused")
+    done.append("emulated slot on a device plan: a packed cell binds, a float64 plane is refused")
 
     m, k, n = 3, 5, 4
     for bits, dtype in ((64, np.float64), (32, np.float32)):
@@ -2367,7 +2885,7 @@ def check_device(door, done, raises):
         "tb": (o.EG_GEMM_TRANS_B, (3, 5), (4, 5), (3, 4)),
         "tc": (o.EG_GEMM_TRANS_C, (3, 5), (5, 4), (4, 3)),
         "all": (7, (5, 3), (4, 5), (4, 3)),
-        "lane": (0, (3, 5), (5, 4), (3, 4)),
+        "sample": (0, (3, 5), (5, 4), (3, 4)),
         "wide": (0, (3, 5), (5, 4), (3, 4)),
     }
     for bits, base, dtype in ((64, 0x30, np.float64), (32, 0x40, np.float32)):
@@ -2402,6 +2920,7 @@ def run(done, raises, not_run, backends):
     made from: "cpu" and "second" (a second open of the cpu library), and "cuda" when given.
     """
     cpu = backends["cpu"]
+    check_constants(done)
     # ---- the context: opening, refusals of the library, information ----
     e = raises(TypeError, lambda: o.Door(0), "Door: a handle that is no opened backend")
     assert "expected a backend" in str(e), str(e)
@@ -2413,6 +2932,7 @@ def run(done, raises, not_run, backends):
             assert "states no runtime" in str(refused), str(refused)
             done.append("Door: the cuda library, which states no runtime, refuses by name")
             not_run.append("the device rows: the cuda library is built without the device runtime")
+            device_rows_not_run(not_run, "the cuda library is built without the device runtime")
         else:
             assert sys.platform != "darwin", "a Mac has no CUDA toolkit to build the door with"
             assert built_with.ctx_info()["device"] == -1
@@ -2420,22 +2940,27 @@ def run(done, raises, not_run, backends):
             on_device = device_door(backends["cuda"])
             if on_device is None:
                 not_run.append("the device rows on the cuda library: no device context opens")
+                device_rows_not_run(not_run, "no device context opens on the cuda library")
             elif not os.path.exists(DEVICE_FIXTURE):
                 not_run.append(
                     "the device rows on the cuda library: no device fixture "
                     "(binding/build.sh builds it when the cuda library found a CUDA toolkit)"
                 )
+                device_rows_not_run(not_run, "no device fixture")
             else:
                 check_device(on_device, done, raises)
                 check_device_warp(on_device, done, not_run)
+                check_child_graph_device(on_device, done)
     else:
         not_run.append("Door: the cuda library refuses by name: no CUDA_LIB")
+        device_rows_not_run(not_run, "no cuda library (no CUDA_LIB)")
     door = o.Door(cpu)
-    device = device_door(cpu)
     info = door.ctx_info()
     assert info["abi_major"] == door_major() and info["device"] == -1 and info["stream"] == -1, info
     assert info["capabilities"] & o.EG_CAP_HOST, info
-    done.append("Door, ctx_info: a host context")
+    # the array framework's word for the context's arrays is the door's to state
+    assert info["platform"] == "cpu", info
+    done.append("Door, ctx_info: a host context, whose platform word is cpu")
     # the class key of the dispatch weights: row -1 is the built-in row (no card states a class
     # row for a host); the key is what the machine reads, a CPUID vendor and family on x86 and
     # vendor 0 ("other") where there is no CPUID
@@ -2535,7 +3060,8 @@ def run(done, raises, not_run, backends):
         "bind: slots and planes of different length",
     )
     raises(TypeError, lambda: door.bind(plan, [0], [plan]), "bind: a handle of another kind")
-    raises(TypeError, lambda: o.Door(cpu).launch(plan), "launch: a handle of another Door")
+    e = raises(o.BadRequest, lambda: o.Door(cpu).launch(plan), "launch: a handle of another Door")
+    assert str(e) == "plan is not a live handle of this context", str(e)
     done.append("bind and launch refusals: the door's reasons, and the binding's argument checks")
 
     # ---- clear and set_count ----
@@ -2551,11 +3077,12 @@ def run(done, raises, not_run, backends):
         o.BadRequest, lambda: door.set_count(plan, 1), "set_count: a unit with no index count slot"
     )
     assert "has no index count slot" in refusal_text(door, e)
-    raises(
-        OverflowError,
+    e = raises(
+        ValueError,
         lambda: door.set_count(plan, 1 << 32),
         "set_count: a count of more than 32 bits",
     )
+    assert "count is 4294967296, outside 0 to 4294967295" in str(e), str(e)
     door.plan_free(plan)
     prefix = door.unit_load(FIXTURE, "prefix", digest(0x92))
     count = np.zeros(1, dtype=np.uint32)
@@ -2632,12 +3159,12 @@ def run(done, raises, not_run, backends):
     assert copy_to[0] == total[0]
     done.append("reduce and copy: a compensated sum equals fsum, a max, a copy; a shape refused")
     ties = np.array([[4.0, 2.0, 7.0, 2.0, 7.0]])
-    low, lane = np.zeros(1), np.full(1, -1, dtype=np.int32)
-    pties, plow, plane = (door.plane_wrap(a) for a in (ties, low, lane))
+    low, sample = np.zeros(1), np.full(1, -1, dtype=np.int32)
+    pties, plow, plane = (door.plane_wrap(a) for a in (ties, low, sample))
     door.reduce(pties, plow, o.EG_REDUCE_MIN, o.EG_REDUCE_COMPENSATED, index=plane)
-    assert (low[0], lane[0]) == (2.0, 1), (low, lane)
+    assert (low[0], sample[0]) == (2.0, 1), (low, sample)
     door.reduce(pties, plow, o.EG_REDUCE_MAX, o.EG_REDUCE_COMPENSATED, index=plane)
-    assert (low[0], lane[0]) == (7.0, 2), (low, lane)
+    assert (low[0], sample[0]) == (7.0, 2), (low, sample)
     raises(
         o.BadRequest,
         lambda: door.reduce(pties, plow, o.EG_REDUCE_SUM, o.EG_REDUCE_COMPENSATED, index=plane),
@@ -2648,7 +3175,7 @@ def run(done, raises, not_run, backends):
     door.reduce(pflags, pflag, o.EG_REDUCE_ANY, o.EG_REDUCE_COMPENSATED)
     assert flag_out[0]
     done.append(
-        "reduce with index and any: the lowest lane of a tie, a refusal by name, the or of a mask"
+        "reduce with index and any: the lowest sample of a tie, a refusal by name, the or of a mask"
     )
     e = raises(o.BadRequest, lambda: door.record_end(), "record_end: not recording")
     refusal_text(door, e)
@@ -2687,34 +3214,36 @@ def run(done, raises, not_run, backends):
 
     # ---- the device group on a door built without it: no device is counted, the calls that
     # need one are NOT_WRITTEN, sync answers ----
-    if device is None:
-        assert door.device_count() == 0
-        for call in (
-            lambda: door.device_props(0),
-            lambda: door.stream_use(0),
-        ):
-            e = raises(o.NotWritten, call, "the device group: not built")
-            assert "the device group is not built" in refusal_text(door, e)
-        assert door.sync() is None
-        e = raises(
-            o.NotWritten,
-            lambda: o.Door(cpu, device=0),
-            "Door: a device context without a device",
-        )
-        assert "EG_CTX_DEVICE" in str(e), str(e)
-        done.append("the device group without a device: none counted, NOT_WRITTEN by reason")
-    else:
-        not_run.append("the device group without a device: this door has a device group")
-
-    # ---- a host context is one queue: the three stream calls refuse it by the same words ----
+    assert door.device_count() == 0
     for call in (
-        lambda: door.stream_new("cuda:0"),
-        lambda: door.stream_free(1),
-        lambda: door.stream_sync(1),
+        lambda: door.device_props(0),
+        lambda: door.stream_use(0),
     ):
-        e = raises(o.BadRequest, call, "stream calls on a host context")
-        assert "host-only context: it has one queue" in refusal_text(door, e)
-    done.append("stream_new, stream_free, stream_sync: a host context refuses them by name")
+        e = raises(o.NotWritten, call, "the device group: not built")
+        assert "the device group is not built" in refusal_text(door, e)
+    assert door.sync() is None
+    e = raises(
+        o.NotWritten,
+        lambda: o.Door(cpu, device=0),
+        "Door: a device context without a device",
+    )
+    assert "EG_CTX_DEVICE" in str(e), str(e)
+    done.append("the device group without a device: none counted, NOT_WRITTEN by reason")
+
+    # ---- a host context is one queue: it makes no stream, so no stream handle reaches the other
+    # calls; a number is no stream handle ----
+    e = raises(o.BadRequest, lambda: door.stream_new("cuda:0"), "stream_new on a host context")
+    assert "host-only context: it has one queue" in refusal_text(door, e)
+    for call in (lambda: door.stream_free(1), lambda: door.stream_sync(1)):
+        e = raises(TypeError, call, "a number as a stream handle")
+        assert str(e) == "expected a stream handle", str(e)
+    done.append("stream_new: a host context refuses it by name; a stream is a handle, not a number")
+
+    # ---- the door's attributes: the backend as a user reads it and the context's stream ----
+    assert door.backend == "cpu", door.backend  # the word a user reads; cpu has no underscore
+    assert door.machine_name == "cpu", door.machine_name  # the name the manifest states
+    assert door.stream == door.ctx_info()["stream"] == -1, door.stream
+    done.append("Door.backend is the word a user reads, Door.stream is the context's stream")
 
     # ---- events: a host context stamps a steady clock; an event never recorded is refused by name
     # ----
@@ -2745,8 +3274,8 @@ def run(done, raises, not_run, backends):
     won = door.plane_wrap(winners)
     door.scan(source, scanned, o.EG_SCAN_MIN, index=won)
     best, expected = 0, []
-    for lane in range(len(values)):
-        best = lane if values[lane] < values[best] else best
+    for sample in range(len(values)):
+        best = sample if values[sample] < values[best] else best
         expected.append(best)
     assert (winners == expected).all() and (result == np.minimum.accumulate(values)).all()
     e = raises(
@@ -2763,11 +3292,11 @@ def run(done, raises, not_run, backends):
         "refused by name"
     )
     done.append(
-        "scan: the running minimum with index equals a loop over lanes, a sum with index is "
+        "scan: the running minimum with index equals a loop over samples, a sum with index is "
         "refused by name"
     )
 
-    # ---- compact: the ascending lanes a bool plane keeps, numpy as the oracle ----
+    # ---- compact: the ascending samples a bool plane keeps, numpy as the oracle ----
     wanted_mask = np.arange(3000) % 7 == 0
     compacted = np.full(3000, -1, dtype=np.int32)
     compact_total = np.zeros(1, dtype=np.uint32)
@@ -2911,33 +3440,63 @@ def run(done, raises, not_run, backends):
     )
     done.append("plane_wrap: the door owns the tensor after a wrap, the caller after a refusal")
 
-    # ---- banded cells ----
+    # ---- emulated cells ----
     values = [0.0, 1.0, -2.5, 0.125, 3.75]
 
     def pack(xs):
-        return np.frombuffer(door.banded_pack(np.array(xs, dtype=np.float64).tobytes()), np.uint64)
+        return np.frombuffer(
+            door.emulated_pack(np.array(xs, dtype=np.float64).tobytes()), np.uint64
+        )
 
     def unpack(cs):
-        return tuple(np.frombuffer(door.banded_unpack(np.asarray(cs, np.uint64).tobytes()), float))
+        return tuple(
+            np.frombuffer(door.emulated_unpack(np.asarray(cs, np.uint64).tobytes()), float)
+        )
 
     cells = pack(values)
-    assert isinstance(door.banded_pack(b""), bytes) and len(cells) == 5
+    assert isinstance(door.emulated_pack(b""), bytes) and len(cells) == 5
     assert unpack(cells) == tuple(values)
-    assert door.banded_pack_scalar(-2.5) == cells[2]
-    assert door.banded_pack(b"") == b"" and door.banded_unpack(b"") == b""
+    assert door.emulated_pack_scalar(-2.5) == cells[2].tobytes()
+    # the widths are the door's to state: eight and sixteen bytes today
+    cell_bytes, partial_bytes = door.emulated_layout()
+    assert (cell_bytes, partial_bytes) == (8, 16) and len(
+        door.emulated_pack_scalar(1.0)
+    ) == cell_bytes
+    assert door.emulated_pack(b"") == b"" and door.emulated_unpack(b"") == b""
     inf = float("inf")
     special = unpack(pack([float("nan"), inf, -inf]))
     assert math.isnan(special[0]) and special[1:] == (inf, -inf), special
     flushed = unpack(pack([5e-324, -5e-324]))
     assert flushed == (0.0, 0.0) and all(math.copysign(1.0, v) == 1.0 for v in flushed), flushed
+    held = "is outside the range the emulated precision holds [2^-94, 2^126)"
+    refused = []
     for bad in (1e300, 1e-300):
-        e = raises(o.BadRequest, lambda: pack([1.0, bad]), "banded_pack: outside the band")
-        assert "outside tier 1" in refusal_text(door, e)
-        raises(o.BadRequest, lambda: door.banded_pack_scalar(bad), "banded_pack_scalar: outside")
-    raises(ValueError, lambda: door.banded_pack(b"\0" * 12), "banded_pack: a partial item")
-    raises(ValueError, lambda: door.banded_unpack(bytearray(b"\0" * 9)), "banded_unpack: 9 bytes")
+        shown = f"value {bad:.17g} {held}"
+        e = raises(o.BadRequest, lambda: pack([1.0, bad]), "emulated_pack: outside the range")
+        assert refusal_text(door, e) == f"eg_emulated_pack: element 1: {shown}", str(e)
+        refused.append(str(e))
+        e = raises(
+            o.BadRequest, lambda: door.emulated_pack_scalar(bad), "emulated_pack_scalar: outside"
+        )
+        assert refusal_text(door, e) == f"eg_emulated_pack_scalar: {shown}", str(e)
+        refused.append(str(e))
+    # a refusal of the pack entries names the value and the range, never how the precision is built
+    values = np.array([1.0]).tobytes()
+    for call in (
+        lambda: door.emulated_pack(values[:7]),
+        lambda: door.emulated_unpack(values[:7]),
+    ):
+        try:
+            call()
+        except (o.BadRequest, ValueError) as e:
+            refused.append(str(e))
+    assert all(w not in text.lower() for text in refused for w in ("band", "tier")), refused
+    raises(ValueError, lambda: door.emulated_pack(b"\0" * 12), "emulated_pack: a partial item")
+    raises(
+        ValueError, lambda: door.emulated_unpack(bytearray(b"\0" * 9)), "emulated_unpack: 9 bytes"
+    )
     done.append(
-        "banded cells: round trip, NaN and inf kept, subnormals flushed, out-of-band refused"
+        "emulated cells: round trip, NaN and inf kept, subnormals flushed, out-of-band refused"
     )
 
     # ---- planes the door makes, exported through DLPack ----
@@ -2953,15 +3512,12 @@ def run(done, raises, not_run, backends):
     door.launch(plan)
     assert np.array_equal(mine_view, 4.0 * x + 1.0)
     done.append("plane_new, plane_dlpack: numpy sees shape, dtype, zeros and a launch's results")
-    if device is None:
-        for kind in (o.EG_MEM_PINNED, o.EG_MEM_DEVICE):
-            e = raises(
-                o.NotWritten, lambda: door.plane_new([2], 2, 64, kind=kind), "plane_new: no device"
-            )
-            refusal_text(door, e)
-        done.append("plane_new: pinned and device memory refused on a door without a device")
-    else:
-        not_run.append("plane_new on a door without a device: this door has a device group")
+    for kind in (o.EG_MEM_PINNED, o.EG_MEM_DEVICE):
+        e = raises(
+            o.NotWritten, lambda: door.plane_new([2], 2, 64, kind=kind), "plane_new: no device"
+        )
+        refusal_text(door, e)
+    done.append("plane_new: pinned and device memory refused on a door without a device")
     e = raises(
         o.NotWritten, lambda: door.plane_new([2], 2, 16), "plane_new: a dtype it does not run"
     )
@@ -2969,16 +3525,11 @@ def run(done, raises, not_run, backends):
     e = raises(o.BadRequest, lambda: door.plane_new([-1], 2, 64), "plane_new: a negative extent")
     refusal_text(door, e)
     done.append("plane_new: a dtype and an extent refused by reason")
-    if device is None:
-        for member in (o.EG_DEVICE_DEFAULT, 0):
-            door.plane_free(door.plane_new([2], 2, 64, device=member))
-        e = raises(
-            o.BadRequest, lambda: door.plane_new([2], 2, 64, device=1), "plane_new: member 1"
-        )
-        assert "host-only context: it has one member" in refusal_text(door, e)
-        done.append("plane_new: the default member and member 0 made, member 1 refused by name")
-    else:
-        not_run.append("plane_new on member 1 of a host-only context: this door has a device group")
+    for member in (o.EG_DEVICE_DEFAULT, 0):
+        door.plane_free(door.plane_new([2], 2, 64, device=member))
+    e = raises(o.BadRequest, lambda: door.plane_new([2], 2, 64, device=1), "plane_new: member 1")
+    assert "host-only context: it has one member" in refusal_text(door, e)
+    done.append("plane_new: the default member and member 0 made, member 1 refused by name")
     del mine_view, view
     door.plan_free(plan)
     door.plane_free(mine)
@@ -3063,39 +3614,36 @@ def run(done, raises, not_run, backends):
     check_gather_table(door, done, raises)
     check_reverse_options(door, done, raises)
     check_record_abort(door, done, raises)
+    check_child_graph(door, cpu, done, raises)
     check_segmented(door, done, raises)
     check_auto_set(door, done, raises)
-    if device is None:
-        not_run.extend(
-            f"{row}: no device"
-            for row in (
-                "banded slot on a device plan",
-                "device gemm_new, gemm_run",
-                "gemm units on a device plan",
-            )
-        )
-    else:
-        check_device(device, done, raises)
+    check_integer_ranges(door, cpu, done, raises)
+    check_handle_lifetime(door, done, raises)
 
     # ---- handles and the context's end ----
     plane = door.plane_wrap(np.zeros(2))
     door.plane_free(plane)
     assert not plane.live
-    raises(ValueError, lambda: door.plane_free(plane), "plane_free: a second free of one handle")
+    e = raises(o.BadRequest, lambda: door.plane_free(plane), "plane_free: a second free")
+    assert str(e) == "plane: freed by the caller", str(e)
     raises(TypeError, lambda: o.Handle(), "Handle(): handles are made by the door")
     other = o.Door(cpu)
-    raises(
-        TypeError,
+    e = raises(
+        o.BadRequest,
         lambda: other.plane_free(door.plane_wrap(np.zeros(2))),
         "free: a handle of another Door",
     )
-    done.append("handles: freed once, never made by the caller, never crossing Doors")
+    assert str(e) == "plane is not a live handle of this context", str(e)
+    done.append(
+        "handles: freed once, never made by the caller, never crossing Doors; a dead or foreign "
+        "handle raises BadRequest in the door's words"
+    )
 
     # two opened handles of one cpu library are two contexts: a handle of one is refused by the
     # other, and freeing the first context leaves the second one working
     first, second = o.Door(cpu), o.Door(backends["second"])
     mine = first.plane_new([2], 2, 64)
-    raises(TypeError, lambda: second.plane_free(mine), "free: a handle of the other opened backend")
+    raises(o.BadRequest, lambda: second.plane_free(mine), "free: a handle of the other backend")
     first.ctx_free()
     raises(ValueError, first.ctx_info, "a call on the first context, freed")
     assert second.ctx_info()["abi_major"] == door_major()

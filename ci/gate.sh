@@ -1,6 +1,6 @@
 #!/bin/sh
 # The gate of the AERIE libraries (components/lowering and every folder of backends/) and the tools that prove them. Usage: sh ci/gate.sh [leg ...]   (no argument: every leg, in this order)
-#   fmt clippy test exports conformance binding floor abi wheels ruff cformat tidy words folders
+#   fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders docs isolation
 # Environment: PYTHON (the interpreter the binding is built for; the binding leg is red without it), AERIE_EAGLE_SRC (the eagle source root; every leg that builds is red without it), CXX (the C++ compiler of the cpu library's runtime), CLANG_TIDY (the clang-tidy
 # program; the tidy leg is RED without it), the cformat leg skips, saying so, unless clang-format is major version 23, PYTHON_FLOOR and FLOOR_INCLUDE (a Python 3.12 interpreter with NumPy and its headers; the floor leg
 # skips, saying so, when the interpreter is absent; the default is the macOS command line tools' one). The siblings ../raptor and ../aether are inputs (RAPTOR names the first);
@@ -9,11 +9,11 @@
 # list sources.txt and its sources) and plugin/ (the DLPack header). The list names each source with its group and each group with its flags; the cpu library is built from the groups core, host and absent, the cuda library from core, host and device, the binding is compiled against its header,
 # and the libraries embed the headers it holds. The binding and tidy legs refuse by name a root that lacks one of eagle/door/eg_door.h, eagle/door/sources.txt
 # and plugin/dlpack.h. The build also needs CXX (a C++23 compiler; the cpu library links no threading runtime: the exports leg refuses one)
-# and the raptor sibling's cpu facts and host door rows (RAPTOR);
+# and the raptor sibling (RAPTOR);
 # no prebuilt door library is an input. The cuda library also embeds the door's device group when the machine has a CUDA toolkit (nvcc: HAWK_NVCC or PATH; see the header of
 # backends/cuda/build.rs); without one it is built without the door, and the exports leg prints which mode it checked.
-# AERIE_SANITIZE=thread builds the binding and the cpu library's C and C++ objects with ThreadSanitizer (the binding and wheels legs, run
-# by a ThreadSanitizer interpreter: hawk's tests/sanitize/tsan_ft.sh); the Rust code stays uninstrumented, and no other value is accepted.
+# The binding_tsan leg builds the binding and the cpu library's C and C++ objects with ThreadSanitizer (AERIE_SANITIZE=thread; see
+# ci/binding_tsan.sh); the Rust code stays uninstrumented.
 # Each leg prints what it examined and is RED when it examined nothing. The exit status is non-zero when any leg is red.
 cd "$(dirname "$0")/.." || exit 2
 . ./ci/backends.sh
@@ -22,30 +22,18 @@ out=$(mktemp "${TMPDIR:-/tmp}/gate.XXXXXX")
 trap 'rm -f "$out" "$out".*' EXIT
 CFILES=$(git ls-files loader contract binding/template | grep -E '\.(c|h)$')
 
-# A library that embeds headers (its folder holds headers.sh) embeds them from folders its build names (AERIE_<BACKEND>_<TREE>_HEADERS,
-# TREE being each folder prepare_headers.sh writes for it: aether, eagle, facts, ir and any the backend adds). This gate prunes them from the
-# checkouts named by AERIE_AETHER_SRC (the aether checkout) and AERIE_EAGLE_SRC (the eagle checkout that holds eagle/door and plugin/)
-# into target/headers, and exports those variables; a leg that builds is red without the two.
-# builds the contract's static libraries in the raptor sibling (a no-op when current): the header step copies them and the binding links them
+# A library that embeds headers prunes them itself, in its build script, from the checkouts that sit beside the repository
+# (toolkit::prune); the one thing it needs from outside is the raptor IR and wings archives, which `contract_libraries` builds.
+# builds the contract's static libraries in the raptor sibling (a no-op when current): the library builds stage them and the binding links them
 contract_libraries() {
   cargo build --release -j "$JOBS" --manifest-path "${RAPTOR:-../raptor}/Cargo.toml" -p raptor_ir -p raptor_wings -p raptor_support >"$out" 2>&1 \
     || { grep -E "^error" "$out" | head -3; echo "RED: build of the contract libraries in ${RAPTOR:-../raptor}"; return 1; }
 }
 
 build_env() {
-  [ -z "$AERIE_CPU_AETHER_HEADERS" ] || return 0
-  [ -n "$AERIE_AETHER_SRC" ] && [ -n "$AERIE_EAGLE_SRC" ] || { echo "RED: AERIE_AETHER_SRC and AERIE_EAGLE_SRC name the checkouts whose headers the libraries embed"; return 1; }
+  [ -z "$contract_libraries_built" ] || return 0
   contract_libraries || return 1
-  sh ci/prepare_headers.sh target/headers "$AERIE_AETHER_SRC" "$AERIE_EAGLE_SRC" >"$out.headers" 2>&1 || { tail -3 "$out.headers"; echo "RED: ci/prepare_headers.sh"; return 1; }
-  cat "$out.headers"
-  for id in $(backend_ids); do
-    [ -f "backends/$id/headers.sh" ] || continue
-    up=$(echo "$id" | tr a-z A-Z)
-    for dir in target/headers/$id/*/; do
-      tree=$(basename "$dir"); tu=$(echo "$tree" | tr a-z A-Z)
-      eval "export AERIE_${up}_${tu}_HEADERS=$PWD/target/headers/$id/$tree"
-    done
-  done
+  contract_libraries_built=1
 }
 
 leg_skips=0; test_skips=0
@@ -82,7 +70,11 @@ leg_clippy() {
 leg_test() {
   build_env || return 1
   cargo test --release -j "$JOBS" --workspace --no-fail-fast -- --nocapture >"$out" 2>&1
-  rc=$?; n=$(passed); grep -E "FAILED|panicked|^error" "$out" | head -5
+  rc=$?; n=$(passed)
+  # the tests that failed, whatever panics other tests state on purpose: their count and the first one's name
+  failed=$(grep -cE '^test .* \.\.\. FAILED$' "$out")
+  [ "$failed" -eq 0 ] || echo "FAILED: $failed test(s), the first is $(grep -E '^test .* \.\.\. FAILED$' "$out" | head -1 | sed -E 's/^test (.*) \.\.\. FAILED$/\1/')"
+  grep -E "^error" "$out" | head -3
   files=; empty=
   for dir in $(git ls-files | grep -E '/tests/[^/]+\.rs$' | sed 's|/tests/[^/]*$||' | sort -u); do
     pkg=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$dir/Cargo.toml" | head -1)
@@ -164,6 +156,25 @@ leg_binding() {
   [ -n "$PYTHON" ] || { echo "RED: PYTHON is not set"; return 1; }
   build_and_test_binding "$PYTHON" "" || return 1
   [ "$binding_not_run" -eq 0 ] || leg_skips=$((leg_skips + 1))
+}
+
+# the binding built with ThreadSanitizer runs its threaded rows on the library of the host kind (ci/binding_tsan.sh); a report, a failed
+# row or a threaded row that did not run is RED. The group `counts` is proven on any interpreter; the group `sections` only on a
+# free-threaded one, and is a skip, NOT RUN by name, on an interpreter with the interpreter lock.
+leg_binding_tsan() {
+  build_env || return 1
+  [ -n "$PYTHON" ] || { echo "RED: PYTHON is not set"; return 1; }
+  door_root || return 1
+  contract_libraries || return 1
+  JOBS=$JOBS sh ci/dist.sh >"$out" 2>&1 || { grep -E "^error" "$out" | head -3; echo "RED: library build (ci/dist.sh)"; return 1; }
+  case $(uname -s) in Darwin) ext=dylib ;; *) ext=so ;; esac
+  host=$(backend_library "$(backend_with_entry host)")
+  HOST_LIB="$PWD/dist/$host/lib$host.$ext" sh ci/binding_tsan.sh >"$out" 2>&1; rc=$?
+  line=$(tail -1 "$out"); echo "examined: $line"
+  rows=$(echo "$line" | sed -n 's/^[A-Z]*  counts: \([0-9]*\) of .*/\1/p')
+  need binding_tsan "${rows:-0}" || return 1
+  [ $rc -eq 0 ] || { tail -12 "$out"; echo "RED: binding_tsan"; return 1; }
+  case $line in *"sections: NOT RUN"*) leg_skips=$((leg_skips + 1)) ;; esac
 }
 
 # the same for Python 3.12, the floor of the binding's stable ABI, with NumPy 2.2.5 or newer: older releases import every DLPack
@@ -318,7 +329,32 @@ leg_folders() {
   [ ! -s "$out.hits" ] || { head -8 "$out.hits"; echo "RED: a backend names a path of another backend"; return 1; }
 }
 
-legs=${*:-fmt clippy test exports conformance binding floor abi wheels ruff cformat tidy words folders}
+# The isolation proof of every backend (ci/isolation.sh, which states what each leg measures): the read set of each library's
+# build within its stated inputs and every declared crate named, an edit outside moving nothing and one inside moving it, and the
+# same folder rebuilding the same bytes. It runs over copies under ISOLATION_ROOT (default target/isolation, kept, so a later run
+# rebuilds only what changed). The merge across separately built libraries is replay/tests/wing_split_merge.rs, in the test leg.
+leg_isolation() {
+  # shellcheck disable=SC2046
+  ISOLATION_ROOT=${ISOLATION_ROOT:-$PWD/target/isolation} sh ci/isolation.sh $(backend_ids) >"$out" 2>&1
+  status=$?
+  grep -E '^(== |built:|read set|edges:|outside:|inside:|same folder|RED|GREEN)' "$out" | cut -c1-220
+  return $status
+}
+
+# The documentation builds from nothing with every warning an error: DOCS_PYTHON is an interpreter that has the packages of
+# docs/requirements.txt, and SITE_SRC is a checkout of the landing site, which holds the shared docs skin (module raptor_docs).
+# The leg is RED when either is unset. Pages are prose only: no sibling repository and no compiler is needed.
+leg_docs() {
+  [ -n "$DOCS_PYTHON" ] && [ -n "$SITE_SRC" ] || { echo "RED: set DOCS_PYTHON (an interpreter with docs/requirements.txt installed) and SITE_SRC (a checkout of the landing site); examined: 0 pages"; return 1; }
+  built=$(mktemp -d "${TMPDIR:-/tmp}/aerie_docs.XXXXXX")
+  (cd docs && PYTHONPATH="$SITE_SRC" "$DOCS_PYTHON" -m sphinx -q -W --keep-going -E -b html -j 1 . "$built") >"$out" 2>&1 \
+    || { tail -8 "$out"; rm -rf "$built"; echo "RED: the strict documentation build"; return 1; }
+  n=$(find "$built" -name '*.html' | wc -l | tr -d ' ')
+  rm -rf "$built"
+  echo "examined: $n html pages built with warnings as errors"; need docs "$n"
+}
+
+legs=${*:-fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders docs isolation}
 # a leg that skipped has proven nothing: it is listed as SKIPPED, never as green
 green=; red=; skipped=
 for l in $legs; do

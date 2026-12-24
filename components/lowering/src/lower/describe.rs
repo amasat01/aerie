@@ -6,13 +6,15 @@ use super::derived::Events;
 use super::request::{declared_slots, DeclaredSlot, KernelRequest, RelationKind, UnitAnswer};
 use super::unit_meta::{
     Access, BranchCost, DerivedRole, Dispatch, DispatchStrategy, FactValue, Keyed, PlaneLayout,
-    PlaneUnit, ReduceOp, ScalarType, Slot, SlotRole, Stage, TargetRecord, Team, TeamGrid, UnitMeta,
+    PlaneUnit, Precision, ReduceOp, Slot, SlotRole, Stage, TargetRecord, Team, TeamGrid, UnitMeta,
     WideLayout, Wire, WireDtype, FINISH_ENTRY_COUNTS, SLOT_GATHER, SLOT_PARAM_PLANE, SLOT_PRIOR,
     SLOT_ZEROED,
 };
 use aerie_record::description::{Description, TargetEntry};
-use aether_writers::contract::Json;
-use rcore::json::{parse, J};
+use aether_contract::json::Json;
+use codec::json::{parse, J};
+use raptor_wings::segment::{class_name, stale_name};
+use std::borrow::Cow;
 
 /// What the units of one answer share: every unit's meta (a cut kernel's listing unit and a segmented group's units are among
 /// them) and the contractions they are.
@@ -21,40 +23,67 @@ struct Family<'a> {
     metas: Vec<&'a UnitMeta>,
     /// `{"unit", ...}` of each unit that is a dense contraction, with the record the library states of it.
     contractions: Vec<J>,
+    /// The name of the unit a runtime loads for the kernel and the derived kernels it states; none when it has none.
+    derived: Option<(String, Vec<J>)>,
 }
 
 /// Fills the description of every unit of `units` from its meta and the request. The backend that loads the unit and the costs
 /// its dispatches are priced with are the build's and are not known here: the merge states them.
 pub fn fill(request: &KernelRequest, units: &mut [UnitAnswer]) {
+    let kernels = kernel_ranges(units);
+    let derived = derived_records(request, units, &kernels[1..]);
     let family = Family {
+        derived: loaded_unit(units, &kernels[0])
+            .filter(|_| !derived.is_empty())
+            .map(|at| (units[at].meta.name.clone(), derived)),
         metas: units.iter().map(|u| &u.meta).collect(),
         contractions: units
             .iter()
             .filter_map(|u| {
                 let found = u.contraction.as_ref()?;
-                let mut members = vec![("unit".to_string(), text(&u.meta.name))];
+                let mut members = vec![("unit".into(), text(&u.meta.name))];
                 if let J::Obj(own) = value_of(&found.put()) {
-                    members.extend(own);
+                    members.extend(own.into_owned());
                 }
-                Some(J::Obj(members))
+                Some(J::Obj(members.into()))
             })
             .collect(),
     };
-    let kernels = kernel_ranges(units);
     // a derived kernel's units are described by its own request: its derivative tag and members, never the kernel's
     let requests = std::iter::once(request).chain(request.derived.iter().map(|k| &k.request));
-    let mut described: Vec<Description> = kernels
+    let described: Vec<Description> = kernels
         .iter()
         .zip(requests)
         .flat_map(|(range, own)| range.clone().map(move |at| (at, own)))
-        .map(|(at, own)| describe(&units[at].meta, own, &family, true))
+        .map(|(at, own)| {
+            let mut described = describe(&units[at].meta, own, &family, true);
+            states_launch(&mut described, &units[at]);
+            described
+        })
         .collect();
-    let derived = derived_records(request, units, &kernels[1..]);
-    if let Some(at) = loaded_unit(units, &kernels[0]).filter(|_| !derived.is_empty()) {
-        described[at].kept.push(("derived".into(), J::Arr(derived)));
-    }
     for (unit, description) in units.iter_mut().zip(described) {
         unit.description = Some(description.to_json());
+    }
+}
+
+/// The launch of the unit on the target of its library: the threads of a block and the team of a form only that library writes.
+/// The cut the targets share holds neither.
+fn states_launch(description: &mut Description, unit: &UnitAnswer) {
+    for (_, entry) in &mut description.targets {
+        if unit.meta.launch.block > 0 {
+            entry.block = number(unit.meta.launch.block);
+        }
+        if let Some(form) = &unit.own_form {
+            entry.team = object(
+                [
+                    ("threads", form.block),
+                    ("lanes", form.lanes),
+                    ("warps", form.warps),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), number(value))),
+            );
+        }
     }
 }
 
@@ -91,7 +120,7 @@ fn derived_records(
         };
         let loaded = &units[loaded_unit(units, range).unwrap_or(range.start)].meta;
         let mut record = vec![
-            ("role".to_string(), text(derived_role_word(derived.role))),
+            ("role".into(), text(derived_role_word(derived.role))),
             ("kernel".into(), text(&loaded.name)),
             ("digest".into(), text(&loaded.digest)),
         ];
@@ -102,7 +131,7 @@ fn derived_records(
         if kernel.facts.events == Events::Refine {
             record.push(("events".into(), text("refine")));
         }
-        records.push(J::Obj(record));
+        records.push(J::Obj(record.into()));
     }
     records
 }
@@ -122,7 +151,7 @@ fn describe(
         .filter(|s| !is_fault_cells(request, &s.name))
         .cloned()
         .collect();
-    let scalar = scalar_word(meta.scalar_type);
+    let scalar = scalar_word(meta.precision);
     // the unit that lists the stages this unit is one of, and this unit's place among them
     let listing = family.metas.iter().copied().find_map(|source| {
         let at = source
@@ -144,9 +173,9 @@ fn describe(
     } else {
         vec![]
     };
-    let mut kept: Vec<(String, J)> = vec![
+    let mut kept: Vec<(Cow<'static, str>, J)> = vec![
         ("kernel".into(), text(&meta.name)),
-        ("scalar_type".into(), text(scalar)),
+        ("precision".into(), text(scalar)),
         ("exec_access".into(), text(access_word(meta.body.access))),
         ("digest".into(), text(&meta.digest)),
         (
@@ -164,9 +193,10 @@ fn describe(
             written.dedup();
             J::Arr(written.into_iter().map(text).collect())
         }),
-        ("buffers".into(), J::Arr(vec![])),
+        ("buffers".into(), J::Arr(vec![].into())),
         ("terminated_readonly".into(), J::Bool(meta.finish.is_none())),
     ];
+    kept.extend(finish_record(meta).map(|record| ("finish".into(), record)));
     kept.extend(slot_tables(&bindable, scalar));
     let first_of = listing.filter(|(source, at)| *at == 0 && source.name != meta.name);
     optional_members(meta, request, first_of.map(|(source, _)| source), &mut kept);
@@ -174,6 +204,8 @@ fn describe(
     if owns_planes {
         declared_members(meta, request, &declared, &mut kept);
     }
+    kept.extend(classify_index_planes(meta));
+    kept.extend(door_made(slots, request));
     if let Some(tag) = &request.derivative {
         kept.push(("derivative".into(), value_of(&tag.write())));
     }
@@ -184,22 +216,20 @@ fn describe(
     kept.push(("launch".into(), launch(meta)));
     let axes = plane_axes(meta, first_of.map(|(source, _)| source), &declared);
     if !axes.is_empty() {
-        kept.push(("plane_axes".into(), J::Obj(axes)));
+        kept.push(("plane_axes".into(), J::Obj(axes.into())));
     }
     refine_members(request, &mut kept);
     if !family.contractions.is_empty() {
-        kept.push(("contractions".into(), J::Arr(family.contractions.clone())));
+        let contractions = family.contractions.clone();
+        kept.push(("contractions".into(), J::Arr(contractions.into())));
     }
-    if let Some((source, 0)) = listing.filter(|_| lists_stages) {
-        split_block(source, request, family, &mut kept);
+    if let Some((source, 0)) = listing {
+        first_stage_members(source, request, family, lists_stages, &mut kept);
     }
     if meta.body.cell_row > 0 {
         kept.push(("cell_row".into(), number(meta.body.cell_row)));
     }
-    let chunk_cap = family.metas.iter().map(|m| m.body.scatter_chunks).max();
-    if let Some(cap) = chunk_cap.filter(|cap| *cap > 0) {
-        kept.push(("scatter_chunks".into(), number(cap)));
-    }
+    kernel_wide_members(meta, family, &mut kept);
     kept.push((
         "slots".into(),
         J::Arr(bindable.iter().map(|s| text(&s.name)).collect()),
@@ -242,7 +272,7 @@ fn plane_axes(
     meta: &UnitMeta,
     listing: Option<&UnitMeta>,
     declared: &[&DeclaredSlot],
-) -> Vec<(String, J)> {
+) -> Vec<(Cow<'static, str>, J)> {
     let mut axes = listing.map_or(vec![], |source| stated_plane_axes(source, declared));
     for (name, value) in stated_plane_axes(meta, declared) {
         axes.retain(|(held, _)| *held != name);
@@ -254,7 +284,7 @@ fn plane_axes(
 /// The per-slot tables of a unit: its mutable and output records, the per-sample widths, the shapes (`null` for a plane of a
 /// run-time length), the wire dtypes and the static shapes of its slots, its wide inputs, plane outputs and zeroed outputs, and
 /// its slots as `[role, name]` pairs with the mirror of each.
-fn slot_tables(slots: &[Slot], scalar: &'static str) -> Vec<(String, J)> {
+fn slot_tables(slots: &[Slot], scalar: &'static str) -> Vec<(Cow<'static, str>, J)> {
     vec![
         (
             "mutables".into(),
@@ -321,7 +351,7 @@ fn slot_tables(slots: &[Slot], scalar: &'static str) -> Vec<(String, J)> {
             J::Arr(
                 slots
                     .iter()
-                    .map(|s| J::Arr(vec![text(role_word(s.role)), text(&s.name)]))
+                    .map(|s| J::Arr(vec![text(role_word(s.role)), text(&s.name)].into()))
                     .collect(),
             ),
         ),
@@ -339,11 +369,11 @@ fn optional_members(
     meta: &UnitMeta,
     request: &KernelRequest,
     listing: Option<&UnitMeta>,
-    kept: &mut Vec<(String, J)>,
+    kept: &mut Vec<(Cow<'static, str>, J)>,
 ) {
     let slots = &meta.body.slots;
     let name_of = |slot: usize| slots.get(slot).map_or(J::Null, |s| text(&s.name));
-    let mut when = |name: &str, member: J| {
+    let mut when = |name: &'static str, member: J| {
         if !matches!(&member, J::Arr(a) if a.is_empty())
             && !matches!(&member, J::Obj(o) if o.is_empty())
         {
@@ -436,10 +466,29 @@ fn optional_members(
 
 /// The members of a unit's body a binder reads besides its slot tables: its reserved planes, the planes stored once for the
 /// run, its gathered matrices and the kernel's broadcast pattern, its finish and the planes whose names join a group to a wire
-/// name.
-fn body_members(meta: &UnitMeta, request: &KernelRequest, kept: &mut Vec<(String, J)>) {
+/// The finish record of a unit that finishes samples: its mask, its counter and its step count (a fixed count, or `"auto"` with
+/// its cap).
+fn finish_record(meta: &UnitMeta) -> Option<J> {
+    let finish = meta.finish.as_ref()?;
     let slots = &meta.body.slots;
     let name_of = |slot: usize| slots.get(slot).map_or(J::Null, |s| text(&s.name));
+    let mut record = vec![
+        ("mask".into(), name_of(finish.mask_slot)),
+        ("counter".into(), name_of(finish.counter_slot)),
+    ];
+    match finish.steps_max {
+        Some(most) => {
+            record.push(("steps".into(), text("auto")));
+            record.push(("steps_max".into(), number(most)));
+        }
+        None => record.push(("steps".into(), number(finish.steps))),
+    }
+    Some(J::Obj(record.into()))
+}
+
+/// name.
+fn body_members(meta: &UnitMeta, request: &KernelRequest, kept: &mut Vec<(Cow<'static, str>, J)>) {
+    let slots = &meta.body.slots;
     let own = |plane: &str| slots.iter().any(|s| s.name == plane);
     let reserved = |role: SlotRole, name: &str| {
         slots
@@ -453,7 +502,7 @@ fn body_members(meta: &UnitMeta, request: &KernelRequest, kept: &mut Vec<(String
     if let Some(plane) = ir_text("CELL_PLANE").and_then(|cell| reserved(SlotRole::PlaneIn, &cell)) {
         kept.push(("cell_plane".into(), plane));
     }
-    let mut when = |name: &str, member: J| {
+    let mut when = |name: &'static str, member: J| {
         if !matches!(&member, J::Arr(a) if a.is_empty())
             && !matches!(&member, J::Obj(o) if o.is_empty())
         {
@@ -495,18 +544,6 @@ fn body_members(meta: &UnitMeta, request: &KernelRequest, kept: &mut Vec<(String
         ),
     );
     if let Some(finish) = &meta.finish {
-        let mut record = vec![
-            ("mask".to_string(), name_of(finish.mask_slot)),
-            ("counter".into(), name_of(finish.counter_slot)),
-        ];
-        match finish.steps_max {
-            Some(most) => {
-                record.push(("steps".into(), text("auto")));
-                record.push(("steps_max".into(), number(most)));
-            }
-            None => record.push(("steps".into(), number(finish.steps))),
-        }
-        kept.push(("finish".into(), J::Obj(record)));
         for (member, count) in [
             ("step_ops", finish.step_ops),
             ("fp64_ops_ir", finish.fp64_ops_ir),
@@ -524,10 +561,7 @@ fn body_members(meta: &UnitMeta, request: &KernelRequest, kept: &mut Vec<(String
             let (group, wire) = s.name.rsplit_once(separator.as_str())?;
             Some((
                 s.name.clone(),
-                J::Obj(vec![
-                    ("group".into(), text(group)),
-                    ("wire".into(), text(wire)),
-                ]),
+                J::Obj(vec![("group".into(), text(group)), ("wire".into(), text(wire))].into()),
             ))
         });
         let joined = object(joined);
@@ -537,21 +571,21 @@ fn body_members(meta: &UnitMeta, request: &KernelRequest, kept: &mut Vec<(String
     }
 }
 
-/// The members a unit that declares the kernel's planes states from them (`declared`, the request's declared slots): its sorted
-/// and index inputs, the notes of its annotated planes, the grouped parameters, the natural shapes
-/// of its shared parameters and the declared planes it never binds.
+/// The members a unit that declares the kernel's planes states from them (`declared`, the request's declared slots) and from its
+/// own slots: its sorted and index inputs, the notes of its annotated planes, the grouped parameters, the natural shapes of the
+/// shared parameters it binds and the declared planes it never binds.
 fn declared_members(
     meta: &UnitMeta,
     request: &KernelRequest,
     declared: &[&DeclaredSlot],
-    kept: &mut Vec<(String, J)>,
+    kept: &mut Vec<(Cow<'static, str>, J)>,
 ) {
     let slots = &meta.body.slots;
     let of = |name: &str| declared.iter().copied().find(|d| d.name == name);
     let bound = |name: &str| {
         slots.iter().any(|s| s.name == name) || meta.body.cells.iter().any(|c| c.name == name)
     };
-    let mut when = |name: &str, member: J| {
+    let mut when = |name: &'static str, member: J| {
         if !matches!(&member, J::Arr(a) if a.is_empty())
             && !matches!(&member, J::Obj(o) if o.is_empty())
         {
@@ -579,34 +613,35 @@ fn declared_members(
         object(slots.iter().filter_map(|s| {
             let notes = &of(&s.name)?.facts.notes;
             (!notes.is_empty()).then(|| {
-                let notes = notes.iter().map(|(k, v)| (k.clone(), text(v)));
+                let notes = notes.iter().map(|(k, v)| (k.clone().into(), text(v)));
                 (s.name.clone(), J::Obj(notes.collect()))
             })
         })),
     );
     for (member, form) in [("records", "Record"), ("rows", "Rows")] {
-        let mut groups: Vec<(String, J)> = vec![];
+        let mut groups: Vec<(Cow<'static, str>, J)> = vec![];
         for (plane, group) in declared
             .iter()
             .filter_map(|d| Some((&d.name, d.facts.group.as_ref()?)))
             .filter(|(_, g)| g.form == form)
         {
-            let field = (group.field.clone(), text(plane));
+            let field = (group.field.clone().into(), text(plane));
             match groups.iter_mut().find(|(p, _)| *p == group.parameter) {
-                Some((_, J::Obj(fields))) => fields.push(field),
-                _ => groups.push((group.parameter.clone(), J::Obj(vec![field]))),
+                Some((_, J::Obj(fields))) => fields.to_mut().push(field),
+                _ => groups.push((group.parameter.clone().into(), J::Obj(vec![field].into()))),
             }
         }
-        when(member, J::Obj(groups));
+        when(member, J::Obj(groups.into()));
     }
+    // a shared parameter's natural shape: the slot's own shape, then the extents of the axes of the plane the unit binds
     when(
         "param_shapes",
-        object(request.shared.iter().filter(|n| bound(n)).filter_map(|n| {
-            let shape = &of(n)?.shape;
-            Some((
-                n.clone(),
-                J::Arr(shape.iter().map(|e| number(*e)).collect()),
-            ))
+        object(request.shared.iter().filter_map(|n| {
+            let at = slots.iter().position(|s| s.name == *n)?;
+            let axes = meta.launch.plane_axes.iter().find(|a| a.slot == at);
+            let extents = axes.map_or(&[][..], |a| a.extents.as_slice());
+            let shape = slots[at].shape.iter().chain(extents);
+            Some((n.clone(), J::Arr(shape.map(|e| number(*e)).collect())))
         })),
     );
     when(
@@ -622,31 +657,70 @@ fn declared_members(
     );
 }
 
-/// The planes of the refine entry of a kernel that declares a time step, as its declared planes state their roles:
-/// `refine_planes` = `{"t0", "tau"}` and `time_planes` = `{"plane", "step"}`, each only when both its planes are stated.
-fn refine_members(request: &KernelRequest, kept: &mut Vec<(String, J)>) {
-    let every = declared_slots(request);
-    let role = |word: &str| {
-        every
-            .iter()
-            .find(|d| d.facts.refine.as_deref() == Some(word))
-            .map(|d| text(&d.name))
+/// The members a unit states from the whole kernel: the derived kernels when it is the unit a runtime loads, and the chunk cap of
+/// the kernel's ordered scatters.
+fn kernel_wide_members(meta: &UnitMeta, family: &Family, kept: &mut Vec<(Cow<'static, str>, J)>) {
+    if let Some((_, records)) = family
+        .derived
+        .as_ref()
+        .filter(|(loaded, _)| *loaded == meta.name)
+    {
+        kept.push(("derived".into(), J::Arr(records.clone().into())));
+    }
+    let chunk_cap = family.metas.iter().map(|m| m.body.scatter_chunks).max();
+    if let Some(cap) = chunk_cap.filter(|cap| *cap > 0) {
+        kept.push(("scatter_chunks".into(), number(cap)));
+    }
+}
+
+/// The planes the unit's entry takes that the door makes and binds itself: no table a caller binds from states them.
+fn door_made(slots: &[Slot], request: &KernelRequest) -> Option<(Cow<'static, str>, J)> {
+    let made: Vec<J> = slots
+        .iter()
+        .filter(|s| is_fault_cells(request, &s.name))
+        .map(|s| text(&s.name))
+        .collect();
+    (!made.is_empty()).then(|| ("door_made".into(), J::Arr(made.into())))
+}
+
+/// The `index_planes` of the unit that classifies a segmented group: the slots it binds that the group's selector reads (the
+/// `selector_reads` its dispatch entries state), since the unit reads them to choose each sample's class.
+fn classify_index_planes(meta: &UnitMeta) -> Option<(Cow<'static, str>, J)> {
+    let own = meta
+        .body
+        .dispatches
+        .iter()
+        .find(|d| is_classify_record(d))?;
+    let read = |slot: &&Slot| own.selector_reads.iter().any(|pair| pair[1] == slot.name);
+    let planes = names(meta.body.slots.iter().filter(read));
+    (!matches!(&planes, J::Arr(a) if a.is_empty())).then(|| ("index_planes".into(), planes))
+}
+
+/// The planes of the refine entry of a kernel that declares a time step, as the request names them: `refine_planes` =
+/// `{"t0", "tau"}` and `time_planes` = `{"plane", "step"}`.
+fn refine_members(request: &KernelRequest, kept: &mut Vec<(Cow<'static, str>, J)>) {
+    let Some(named) = &request.refine else {
+        return;
     };
-    if let (Some(t0), Some(tau)) = (role("TimeAtStart"), role("PartialStep")) {
-        let record = J::Obj(vec![("t0".into(), t0), ("tau".into(), tau)]);
-        kept.push(("refine_planes".into(), record));
-    }
-    if let (Some(plane), Some(step)) = (role("Time"), role("Step")) {
-        let record = J::Obj(vec![("plane".into(), plane), ("step".into(), step)]);
-        kept.push(("time_planes".into(), record));
-    }
+    let pair = |a: &'static str, plane_a: &str, b: &'static str, plane_b: &str| {
+        J::Obj(vec![(a.into(), text(plane_a)), (b.into(), text(plane_b))].into())
+    };
+    kept.push((
+        "refine_planes".into(),
+        pair("t0", &named.t0, "tau", &named.tau),
+    ));
+    kept.push((
+        "time_planes".into(),
+        pair("plane", &named.time, "step", &named.step),
+    ));
 }
 
 /// `{name: {payload, axes}}` of the output planes `meta` states axes for: the plane's value components come first, then the
 /// named axes. The components are the slot's own shape where the slot holds the value whole, and otherwise the leading stated
-/// axes (one per dimension of the declared plane beyond the slot's). A plane whose stated axes are all payload is not listed;
+/// axes (one per dimension of the declared plane beyond the slot's; a plane declared with its whole type, the payload followed by
+/// the extents of its leading axes, is read the same way). A plane whose stated axes are all payload is not listed;
 /// a plane `declared` does not hold is listed whole.
-fn stated_plane_axes(meta: &UnitMeta, declared: &[&DeclaredSlot]) -> Vec<(String, J)> {
+fn stated_plane_axes(meta: &UnitMeta, declared: &[&DeclaredSlot]) -> Vec<(Cow<'static, str>, J)> {
     let mut out = vec![];
     for stated in &meta.launch.plane_axes {
         let Some(slot) = meta.body.slots.get(stated.slot) else {
@@ -663,10 +737,13 @@ fn stated_plane_axes(meta: &UnitMeta, declared: &[&DeclaredSlot]) -> Vec<(String
             .iter()
             .zip(&stated.extents)
             .map(|(label, extent)| {
-                J::Obj(vec![
-                    ("label".into(), label.as_deref().map_or(J::Null, text)),
-                    ("extent".into(), extent_of(*extent)),
-                ])
+                J::Obj(
+                    vec![
+                        ("label".into(), label.as_deref().map_or(J::Null, text)),
+                        ("extent".into(), extent_of(*extent)),
+                    ]
+                    .into(),
+                )
             })
             .collect();
         let rank = declared
@@ -681,62 +758,87 @@ fn stated_plane_axes(meta: &UnitMeta, declared: &[&DeclaredSlot]) -> Vec<(String
             .iter()
             .map(|e| extent_of(*e))
             .chain(slot.shape.iter().map(|e| number(*e)));
-        out.retain(|(held, _): &(String, J)| *held != slot.name);
+        out.retain(|(held, _): &(Cow<'static, str>, J)| *held != slot.name);
         out.push((
-            slot.name.clone(),
-            J::Obj(vec![
-                ("payload".into(), J::Arr(payload.collect())),
-                (
-                    "axes".into(),
-                    J::Arr(axes[components.min(axes.len())..].to_vec()),
-                ),
-            ]),
+            slot.name.clone().into(),
+            J::Obj(
+                vec![
+                    ("payload".into(), J::Arr(payload.collect())),
+                    (
+                        "axes".into(),
+                        J::Arr(axes[components.min(axes.len())..].to_vec().into()),
+                    ),
+                ]
+                .into(),
+            ),
         ));
     }
     out
 }
 
-/// What the first stage of a cut kernel carries from `source`, the unit that lists the stages: every stage, every cell, the
-/// scratch planes and the keyed planes, and `source` itself (its name, digest and slot names), the unit a run loads and binds.
-fn split_block(
+/// What the first stage of a cut kernel states from `source`, the unit that lists the stages: every cell of the kernel as that
+/// unit records them, in its own description and in the one a stage nests, and the split block.
+fn first_stage_members(
     source: &UnitMeta,
     request: &KernelRequest,
     family: &Family,
-    kept: &mut Vec<(String, J)>,
+    lists_stages: bool,
+    kept: &mut Vec<(Cow<'static, str>, J)>,
 ) {
-    let body = &source.body;
-    let cells = object(body.cells.iter().map(|c| {
+    kept.retain(|(member, _)| member != "cells");
+    kept.push(("cells".into(), listed_cells(source)));
+    split_block(source, request, family, lists_stages, kept);
+}
+
+/// Every cell of a cut kernel as `source`, the unit that lists the stages, records it: a cell a later stage reads is the runtime's
+/// own (`internal`) unless the caller declares it.
+fn listed_cells(source: &UnitMeta) -> J {
+    object(source.body.cells.iter().map(|c| {
         (
             c.name.clone(),
             cell_record(c.op, c.position, c.columns, Some(c.internal)),
         )
-    }));
-    let stages = J::Arr(
-        source
-            .stages
-            .iter()
-            .map(|st| stage_record(st, source, request, family))
-            .collect(),
+    }))
+}
+
+/// What the first stage of a cut kernel carries from `source`, the unit that lists the stages: every stage (unless
+/// `lists_stages` is false, as in the description a stage nests, which cannot contain itself), the scratch planes and the keyed
+/// planes, and `source` itself (its name, digest and slot names), the unit a run loads and binds.
+fn split_block(
+    source: &UnitMeta,
+    request: &KernelRequest,
+    family: &Family,
+    lists_stages: bool,
+    kept: &mut Vec<(Cow<'static, str>, J)>,
+) {
+    let body = &source.body;
+    let source_record = J::Obj(
+        vec![
+            ("name".into(), text(&source.name)),
+            ("digest".into(), text(&source.digest)),
+            (
+                "slots".into(),
+                J::Arr(body.slots.iter().map(|s| text(&s.name)).collect()),
+            ),
+        ]
+        .into(),
     );
-    let source_record = J::Obj(vec![
-        ("name".into(), text(&source.name)),
-        ("digest".into(), text(&source.digest)),
-        (
-            "slots".into(),
-            J::Arr(body.slots.iter().map(|s| text(&s.name)).collect()),
-        ),
-    ]);
-    let mut set = |name: &str, value: J| {
+    let mut set = |name: &'static str, value: J| {
         kept.retain(|(held, _)| held != name);
         kept.push((name.into(), value));
     };
-    set("cells", cells);
-    set("stages", stages);
+    if lists_stages {
+        let stages = source
+            .stages
+            .iter()
+            .map(|st| stage_record(st, source, request, family));
+        set("stages", J::Arr(stages.collect()));
+    }
     set("source", source_record);
     let scratch = object(body.team_planes.iter().map(|p| {
         let mut row = vec![
-            ("dtype".to_string(), text(team_dtype_word(p.dtype))),
-            ("per_lane".into(), number(p.per_lane)),
+            ("dtype".into(), text(p.dtype.word())),
+            ("size".into(), number(p.size)),
         ];
         if p.layout == PlaneLayout::PlaneMajor {
             row.push(("layout".into(), text("plane_major")));
@@ -754,12 +856,12 @@ fn split_block(
                     .map_or(J::Null, |s| text(&s.name)),
             )),
             PlaneUnit::Once => row.push(("once".into(), J::Bool(true))),
-            PlaneUnit::Lane => {}
+            PlaneUnit::Sample => {}
         }
         if p.fill_promised {
             row.push(("fill".into(), number(p.fill)));
         }
-        (p.name.clone(), J::Obj(row))
+        (p.name.clone(), J::Obj(row.into()))
     }));
     if !matches!(&scratch, J::Obj(o) if o.is_empty()) {
         set("team_planes", scratch);
@@ -792,7 +894,7 @@ fn split_block(
 fn stage_record(stage: &Stage, source: &UnitMeta, request: &KernelRequest, family: &Family) -> J {
     let list = |items: &[String]| J::Arr(items.iter().map(|i| text(i)).collect());
     let mut record = vec![
-        ("kernel".to_string(), text(&stage.unit.name)),
+        ("kernel".into(), text(&stage.unit.name)),
         (
             "description".into(),
             stage_description(stage, request, family),
@@ -803,7 +905,7 @@ fn stage_record(stage: &Stage, source: &UnitMeta, request: &KernelRequest, famil
     if let Some(team) = &stage.team {
         record.push(("team".into(), team_record(team, source)));
     }
-    J::Obj(record)
+    J::Obj(record.into())
 }
 
 /// The description of the unit a stage runs, the same function over that unit; null when no unit of the answer is that one.
@@ -819,7 +921,7 @@ fn stage_description(stage: &Stage, request: &KernelRequest, family: &Family) ->
 /// The team of a team stage: its threads, lanes and warps, and the grid it runs over with what that grid is of.
 fn team_record(team: &Team, source: &UnitMeta) -> J {
     let body = &source.body;
-    let mut out = vec![("threads".to_string(), number(team.threads))];
+    let mut out = vec![("threads".into(), number(team.threads))];
     if team.lanes > 1 {
         out.push(("lanes".into(), number(team.lanes)));
     }
@@ -855,7 +957,7 @@ fn team_record(team: &Team, source: &UnitMeta) -> J {
         }
         TeamGrid::Lanes => {}
     }
-    J::Obj(out)
+    J::Obj(out.into())
 }
 
 /// The keys of a block sum: its width, its axes as `[label, extent]` pairs (`null` for an extent known at run time) and its
@@ -866,19 +968,19 @@ fn keys_record(keyed: &Keyed) -> J {
         .iter()
         .zip(&keyed.axis_extents)
         .map(|(label, extent)| {
-            J::Arr(vec![
-                label.as_deref().map_or(J::Null, text),
-                extent_of(*extent),
-            ])
+            J::Arr(vec![label.as_deref().map_or(J::Null, text), extent_of(*extent)].into())
         });
-    J::Obj(vec![
-        ("width".into(), number(keyed.width)),
-        ("axes".into(), J::Arr(axes.collect())),
-        (
-            "payload".into(),
-            J::Arr(keyed.payload.iter().map(|e| number(*e)).collect()),
-        ),
-    ])
+    J::Obj(
+        vec![
+            ("width".into(), number(keyed.width)),
+            ("axes".into(), J::Arr(axes.collect())),
+            (
+                "payload".into(),
+                J::Arr(keyed.payload.iter().map(|e| number(*e)).collect()),
+            ),
+        ]
+        .into(),
+    )
 }
 
 /// A cell's record: its reduction (`arg` before the fold when the cell takes the winner's position) and its columns, and whether
@@ -886,18 +988,18 @@ fn keys_record(keyed: &Keyed) -> J {
 fn cell_record(op: ReduceOp, position: bool, columns: i64, internal: Option<bool>) -> J {
     let fold = format!("{}{}", if position { "arg" } else { "" }, reduce_word(op));
     let mut record = vec![
-        ("op".to_string(), J::Str(fold)),
+        ("op".into(), J::Str(fold.into())),
         ("columns".into(), number(columns)),
     ];
     if internal == Some(true) {
         record.push(("internal".into(), J::Bool(true)));
     }
-    J::Obj(record)
+    J::Obj(record.into())
 }
 
 /// The dispatch groups of the unit's body: each by name, branch count and strategy, with the plane its automatic choice counts
-/// into and the cost of each branch, the class, stale and offsets planes of a segmented group, the unit that classifies, the
-/// branch units and the units a run of the group loads. The classify unit's own record of its group is not listed.
+/// into and the cost of each branch, the class and stale planes of a segmented group by name and the offsets plane it binds, the
+/// unit that classifies, the branch units and the units a run of the group loads. The classify unit's own record of its group is not listed.
 fn dispatches(meta: &UnitMeta) -> J {
     let slots = &meta.body.slots;
     let slot_name = |s: Option<usize>| {
@@ -913,21 +1015,32 @@ fn dispatches(meta: &UnitMeta) -> J {
         listed
             .map(|d| {
                 let mut entry = vec![
-                    ("name".to_string(), text(&d.name)),
+                    ("name".into(), text(&d.name)),
                     ("K".into(), number(i64::try_from(d.k).unwrap_or(i64::MAX))),
                     ("strategy".into(), text(strategy_word(d.strategy))),
+                    ("static_selector".into(), J::Bool(d.static_selector)),
+                    (
+                        "selector_reads".into(),
+                        J::Arr(
+                            d.selector_reads
+                                .iter()
+                                .map(|pair| J::Arr(pair.iter().map(|w| text(w)).collect()))
+                                .collect(),
+                        ),
+                    ),
                 ];
                 if d.strategy == DispatchStrategy::Auto {
                     entry.push(("mix".into(), slot_name(d.mix_slot)));
                     let branches = d.branch_costs.iter().map(branch_cost).collect();
                     entry.push((
                         "cost".into(),
-                        J::Obj(vec![("branches".into(), J::Arr(branches))]),
+                        J::Obj(vec![("branches".into(), J::Arr(branches))].into()),
                     ));
                 }
                 if d.strategy == DispatchStrategy::Segmented {
-                    entry.push(("class".into(), slot_name(d.class_slot)));
-                    entry.push(("stale".into(), slot_name(d.stale_slot)));
+                    // the class and stale planes are the group's, which the runtime makes for a branch that binds neither
+                    entry.push(("class".into(), text(&class_name(&d.name))));
+                    entry.push(("stale".into(), text(&stale_name(&d.name))));
                     entry.push(("offsets".into(), slot_name(d.offsets_slot)));
                 }
                 if let Some(classify) = &d.classify {
@@ -943,10 +1056,13 @@ fn dispatches(meta: &UnitMeta) -> J {
                     .iter()
                     .chain(selector)
                     .map(|r| {
-                        J::Obj(vec![
-                            ("name".into(), text(&r.name)),
-                            ("digest".into(), text(&r.digest)),
-                        ])
+                        J::Obj(
+                            vec![
+                                ("name".into(), text(&r.name)),
+                                ("digest".into(), text(&r.digest)),
+                            ]
+                            .into(),
+                        )
                     })
                     .collect();
                 if matches!(
@@ -954,9 +1070,9 @@ fn dispatches(meta: &UnitMeta) -> J {
                     DispatchStrategy::Segmented | DispatchStrategy::Auto
                 ) && !group.is_empty()
                 {
-                    entry.push(("group_units".into(), J::Arr(group)));
+                    entry.push(("group_units".into(), J::Arr(group.into())));
                 }
-                J::Obj(entry)
+                J::Obj(entry.into())
             })
             .collect(),
     )
@@ -974,20 +1090,23 @@ fn is_classify_record(d: &Dispatch) -> bool {
 
 /// One branch's operation counts; `stores` is negative when no sink takes the branch's value directly.
 fn branch_cost(cost: &BranchCost) -> J {
-    J::Obj(vec![
-        ("arith32".into(), J::Num(cost.arith32)),
-        ("arith64".into(), J::Num(cost.arith64)),
-        ("special32".into(), J::Num(cost.special32)),
-        ("special64".into(), J::Num(cost.special64)),
-        ("loads".into(), J::Num(cost.loads)),
-        ("gathers".into(), J::Num(cost.gathers)),
-        ("chain32".into(), J::Num(cost.chain32)),
-        ("chain64".into(), J::Num(cost.chain64)),
-        ("chain_special32".into(), J::Num(cost.chain_special32)),
-        ("chain_special64".into(), J::Num(cost.chain_special64)),
-        ("stores".into(), J::Num(cost.stores.unwrap_or(-1.0))),
-        ("unpriced".into(), J::Bool(cost.unpriced)),
-    ])
+    J::Obj(
+        vec![
+            ("arith32".into(), J::Num(cost.arith32)),
+            ("arith64".into(), J::Num(cost.arith64)),
+            ("special32".into(), J::Num(cost.special32)),
+            ("special64".into(), J::Num(cost.special64)),
+            ("loads".into(), J::Num(cost.loads)),
+            ("gathers".into(), J::Num(cost.gathers)),
+            ("chain32".into(), J::Num(cost.chain32)),
+            ("chain64".into(), J::Num(cost.chain64)),
+            ("chain_special32".into(), J::Num(cost.chain_special32)),
+            ("chain_special64".into(), J::Num(cost.chain_special64)),
+            ("stores".into(), J::Num(cost.stores.unwrap_or(-1.0))),
+            ("unpriced".into(), J::Bool(cost.unpriced)),
+        ]
+        .into(),
+    )
 }
 
 /// A record of a mutable or output slot: its name, its kind, its element count, no default, its shape when it is a matrix or
@@ -995,15 +1114,14 @@ fn branch_cost(cost: &BranchCost) -> J {
 fn mutable(slot: &Slot) -> J {
     let kind = match (slot.dtype, slot.shape.len()) {
         (WireDtype::Int64, 0) => "int",
-        (WireDtype::Int32, _) => "int32",
-        (WireDtype::Uint32, _) => "uint32",
+        (dtype @ (WireDtype::Int32 | WireDtype::Uint32 | WireDtype::Uint64), _) => dtype.word(),
         (_, 0) => "scalar",
         (_, 1) => "vector",
         (_, 2) => "matrix",
         _ => "tensor",
     };
     let mut entry = vec![
-        ("name".to_string(), text(&slot.name)),
+        ("name".into(), text(&slot.name)),
         ("dtype".into(), text(kind)),
         ("width".into(), number(width(slot))),
         ("default".into(), J::Null),
@@ -1017,7 +1135,7 @@ fn mutable(slot: &Slot) -> J {
     if slot.flags & SLOT_PRIOR != 0 {
         entry.push(("prior".into(), J::Bool(true)));
     }
-    J::Obj(entry)
+    J::Obj(entry.into())
 }
 
 /// The element count of one sample's value of a slot: the product of its extents, 1 for a scalar.
@@ -1045,19 +1163,7 @@ fn runtime_length(role: SlotRole) -> bool {
 fn wire_word(dtype: WireDtype, scalar: &'static str) -> &'static str {
     match dtype {
         WireDtype::Real => scalar,
-        other => team_dtype_word(other),
-    }
-}
-
-/// The word of an element type as a scratch plane states it (`real` for the unit's scalar type).
-fn team_dtype_word(dtype: WireDtype) -> &'static str {
-    match dtype {
-        WireDtype::Real => "real",
-        WireDtype::Int64 => "int64",
-        WireDtype::Int32 => "int32",
-        WireDtype::Uint32 => "uint32",
-        WireDtype::Bool => "bool",
-        WireDtype::BandPartial => "band_partial",
+        other => other.word(),
     }
 }
 
@@ -1095,18 +1201,18 @@ fn ir_text(name: &str) -> Option<String> {
 
 /// An object of `members` with each name once: a plane a unit both reads and writes has two slots of one name, and states one fact.
 fn object(members: impl Iterator<Item = (String, J)>) -> J {
-    let mut once: Vec<(String, J)> = vec![];
+    let mut once: Vec<(Cow<'static, str>, J)> = vec![];
     for (name, value) in members {
         if !once.iter().any(|(held, _)| *held == name) {
-            once.push((name, value));
+            once.push((name.into(), value));
         }
     }
-    J::Obj(once)
+    J::Obj(once.into())
 }
 
 /// A JSON text.
 fn text(value: &str) -> J {
-    J::Str(value.to_string())
+    J::Str(value.to_string().into())
 }
 
 #[allow(
@@ -1137,7 +1243,7 @@ fn slots_of(slots: &[Slot], role: SlotRole) -> impl Iterator<Item = &Slot> {
 /// The text of a name that is a JSON string, or the empty text.
 fn key_of(name: &J) -> String {
     match name {
-        J::Str(s) => s.clone(),
+        J::Str(s) => s.to_string(),
         _ => String::new(),
     }
 }
@@ -1148,39 +1254,48 @@ fn param(slot: &Slot) -> J {
         slot.dtype,
         WireDtype::Int64 | WireDtype::Int32 | WireDtype::Uint32
     );
-    J::Obj(vec![
-        ("name".into(), text(&slot.name)),
-        ("dtype".into(), text(if integer { "int" } else { "float" })),
-    ])
+    J::Obj(
+        vec![
+            ("name".into(), text(&slot.name)),
+            ("dtype".into(), text(if integer { "int" } else { "float" })),
+        ]
+        .into(),
+    )
 }
 
-/// The launch shape of the unit: its lane axes and group, and the index set and block it states.
+/// The launch shape of the unit: its sample axes and group, and the index set and block it states.
 fn launch(meta: &UnitMeta) -> J {
     let l = &meta.launch;
     let axes = l
-        .lane_labels
+        .sample_labels
         .iter()
-        .zip(&l.lane_extents)
+        .zip(&l.sample_extents)
         .map(|(label, extent)| {
-            J::Obj(vec![
-                ("label".into(), label.as_deref().map_or(J::Null, text)),
-                (
-                    "extent".into(),
-                    if *extent < 0 {
-                        J::Null
-                    } else {
-                        number(*extent)
-                    },
-                ),
-            ])
+            J::Obj(
+                vec![
+                    ("label".into(), label.as_deref().map_or(J::Null, text)),
+                    (
+                        "extent".into(),
+                        if *extent < 0 {
+                            J::Null
+                        } else {
+                            number(*extent)
+                        },
+                    ),
+                ]
+                .into(),
+            )
         })
         .collect();
     let mut members = vec![(
-        "lane_space".to_string(),
-        J::Obj(vec![
-            ("axes".into(), J::Arr(axes)),
-            ("group".into(), number(l.group)),
-        ]),
+        "sample_space".into(),
+        J::Obj(
+            vec![
+                ("axes".into(), J::Arr(axes)),
+                ("group".into(), number(l.group)),
+            ]
+            .into(),
+        ),
     )];
     let wide = object(
         meta.body
@@ -1190,7 +1305,7 @@ fn launch(meta: &UnitMeta) -> J {
             .map(|p| {
                 (
                     p.name.clone(),
-                    J::Obj(vec![("layout".into(), text("warp_tiled"))]),
+                    J::Obj(vec![("layout".into(), text("warp_tiled"))].into()),
                 )
             }),
     );
@@ -1200,12 +1315,12 @@ fn launch(meta: &UnitMeta) -> J {
     if let Some(count) = l.index_count_slot.and_then(|s| meta.body.slots.get(s)) {
         let set = match l.index_map_slot.and_then(|s| meta.body.slots.get(s)) {
             None => vec![
-                ("width".to_string(), number(32)),
+                ("width".into(), number(32)),
                 ("prefix".into(), J::Bool(true)),
                 ("count".into(), text(&count.name)),
             ],
             Some(map) => vec![(
-                "width".to_string(),
+                "width".into(),
                 number(if map.dtype == WireDtype::Int64 {
                     64
                 } else {
@@ -1213,12 +1328,9 @@ fn launch(meta: &UnitMeta) -> J {
                 }),
             )],
         };
-        members.push(("index_set".into(), J::Obj(set)));
+        members.push(("index_set".into(), J::Obj(set.into())));
     }
-    if l.block > 0 {
-        members.push(("block".into(), number(l.block)));
-    }
-    J::Obj(members)
+    J::Obj(members.into())
 }
 
 /// A typed record's JSON as the description's value type.
@@ -1229,11 +1341,14 @@ fn value_of(json: &Json) -> J {
 /// What one target's library states of the unit.
 fn target_entry(record: &TargetRecord) -> TargetEntry {
     let thread_box = record.thread_box.as_ref().map_or(J::Null, |b| {
-        J::Obj(vec![
-            ("axis".into(), number(b.axis)),
-            ("T".into(), number(b.t)),
-            ("stride".into(), number(b.stride)),
-        ])
+        J::Obj(
+            vec![
+                ("axis".into(), number(b.axis)),
+                ("T".into(), number(b.t)),
+                ("stride".into(), number(b.stride)),
+            ]
+            .into(),
+        )
     });
     let facts = record
         .facts
@@ -1243,7 +1358,7 @@ fn target_entry(record: &TargetRecord) -> TargetEntry {
                 FactValue::Text(t) => text(t),
                 FactValue::Number(n) => number(*n),
             };
-            (fact.name.clone(), value)
+            (fact.name.clone().into(), value)
         })
         .collect();
     TargetEntry {
@@ -1254,16 +1369,19 @@ fn target_entry(record: &TargetRecord) -> TargetEntry {
             .as_ref()
             .map_or(J::Null, |t| value_of(&t.put())),
         facts: J::Obj(facts),
+        block: J::Null,
+        team: J::Null,
+        plan: J::Null,
         built: None,
     }
 }
 
 /// The word the description states a scalar type with.
-fn scalar_word(scalar: ScalarType) -> &'static str {
+fn scalar_word(scalar: Precision) -> &'static str {
     match scalar {
-        ScalarType::Float64 => "float64",
-        ScalarType::Float32 => "float32",
-        ScalarType::Banded => "banded",
+        Precision::Float64 => "float64",
+        Precision::Float32 => "float32",
+        Precision::Emulated => "emulated",
     }
 }
 
@@ -1319,6 +1437,7 @@ fn role_word(role: SlotRole) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::super::unit_meta::{Body, Launch, PlaneAxes};
     use super::*;
 
     #[test]
@@ -1336,6 +1455,79 @@ mod tests {
         assert_eq!(
             aerie_record::json::emit(&names(slots.iter())),
             r#"["x","y"]"#
+        );
+    }
+
+    /// The listing `stated_plane_axes` gives the sink `out` bound with `bound` as its payload and `axes` as the axes its launch
+    /// states, when the request declares it with the type `declared` (none when no declaration covers it).
+    fn listed(
+        declared: Option<&[i64]>,
+        bound: &[i64],
+        axes: &[(&str, i64)],
+    ) -> Option<(Vec<i64>, Vec<String>)> {
+        use super::super::request::DeclaredSlot;
+        use aether_contract::types::{Dtype, Role};
+        let meta = UnitMeta {
+            body: Body {
+                slots: vec![Slot {
+                    role: SlotRole::PlaneOut,
+                    name: "out".into(),
+                    shape: bound.to_vec(),
+                    ..Slot::default()
+                }],
+                ..Body::default()
+            },
+            launch: Launch {
+                plane_axes: vec![PlaneAxes {
+                    slot: 0,
+                    labels: axes.iter().map(|(l, _)| Some((*l).into())).collect(),
+                    extents: axes.iter().map(|(_, e)| *e).collect(),
+                    extent_slots: vec![-1; axes.len()],
+                }],
+                ..Launch::default()
+            },
+            ..UnitMeta::default()
+        };
+        let slot = declared.map(|shape| DeclaredSlot {
+            role: Role::PlaneOut,
+            shape: shape.to_vec(),
+            ..DeclaredSlot::lookup("out", Dtype::F64)
+        });
+        let listing = stated_plane_axes(&meta, &slot.iter().collect::<Vec<_>>());
+        let (_, entry) = listing.into_iter().next()?;
+        let payload = entry.get("payload")?.arr().iter().map(J::int).collect();
+        let labels = entry.get("axes")?.arr().iter();
+        let labels = labels.filter_map(|a| a.get("label")?.str().map(String::from));
+        Some((payload, labels.collect()))
+    }
+
+    #[test]
+    fn a_plane_whose_every_stated_axis_is_payload_is_not_listed() {
+        assert_eq!(
+            listed(Some(&[71, 71]), &[], &[("row", 71), ("col", 71)]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_leading_axes_of_the_declared_rank_are_payload_and_the_rest_are_axes() {
+        let key = [("row", 24), ("col", 24), ("key", -1)];
+        assert_eq!(
+            listed(Some(&[24, 24]), &[], &key),
+            Some((vec![24, 24], vec!["key".into()]))
+        );
+        let input = [("component", 3), ("channel", -1), ("input", 4)];
+        assert_eq!(
+            listed(Some(&[3]), &[], &input),
+            Some((vec![3], vec!["channel".into(), "input".into()]))
+        );
+    }
+
+    #[test]
+    fn a_plane_no_declaration_covers_is_listed_whole() {
+        assert_eq!(
+            listed(None, &[2], &[("row", 71), ("col", 71)]),
+            Some((vec![2], vec!["row".into(), "col".into()]))
         );
     }
 }

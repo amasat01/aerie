@@ -7,9 +7,9 @@ mod merge_input;
 mod typed;
 use aerie_lowering::lower::request::{DerivativeTag, KernelAnswer, RelationKind, Steps};
 use aerie_lowering::lower::unit_meta::DerivedRole;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
-use rcore::json::{parse, J};
+use aerie_replay::Target;
+use aether_contract::json::{Contract, Json};
+use codec::json::{parse, J};
 
 fn description_of(unit: &aerie_lowering::lower::request::UnitAnswer) -> J {
     parse(unit.description.as_ref().expect("a description")).expect("it is JSON")
@@ -20,15 +20,15 @@ fn names(list: &J) -> Vec<&str> {
 }
 
 fn keys(object: &J) -> Vec<&str> {
-    object.obj().iter().map(|(k, _)| k.as_str()).collect()
+    object.obj().iter().map(|(k, _)| &**k).collect()
 }
 
 #[test]
 fn the_description_of_every_unit_of_the_fixture_states_its_meta() {
     let mut related = 0;
     for call in typed::calls() {
-        let request = typed::request_for(&call, Target::Host, &[], false);
-        let answer = typed::lowered(&call, &[], false);
+        let request = typed::request_for(&call, Target::Host, false);
+        let answer = typed::lowered(&call, false);
         // every description reads back under the record's own rules (no member twice, none unknown)
         let reread = KernelAnswer::from_json(&answer.to_json())
             .unwrap_or_else(|why| panic!("{}: {}", call.name, why.reason));
@@ -96,13 +96,44 @@ fn the_description_of_every_unit_of_the_fixture_states_its_meta() {
 /// Oracle: the request's `steps`. A unit that finishes samples states a fixed count as that number and no cap, and an auto
 /// count as `"auto"` with the request's cap.
 #[test]
+fn the_launch_of_a_description_states_its_sample_space_and_no_lane_space() {
+    let mut seen = 0;
+    for call in typed::calls() {
+        for unit in &typed::lowered(&call, false).units {
+            let description = description_of(unit);
+            let launch = description.get("launch").expect("a launch");
+            let members = keys(launch);
+            assert!(
+                !members.contains(&"lane_space"),
+                "{}: {members:?}",
+                call.name
+            );
+            let space = launch.get("sample_space").unwrap_or_else(|| {
+                panic!(
+                    "{}: {}: no sample_space in {members:?}",
+                    call.name, unit.meta.name
+                )
+            });
+            assert!(space.get("axes").is_some() && space.get("group").is_some());
+            seen += 1;
+        }
+    }
+    assert!(seen > 25, "{seen} units");
+}
+
+#[test]
 fn the_finish_record_states_the_step_count_the_request_declares() {
     let mut fixed = 0;
     for call in typed::calls() {
-        let request = typed::request_for(&call, Target::Host, &[], false);
-        let answer = typed::lowered(&call, &[], false);
+        let request = typed::request_for(&call, Target::Host, false);
+        let answer = typed::lowered(&call, false);
         for unit in answer.units.iter().filter(|u| u.meta.finish.is_some()) {
             let description = description_of(unit);
+            // the finish record follows the flag that says the unit writes its mask, as a binder reads the two together
+            let order = keys(&description);
+            let flag = order.iter().position(|k| *k == "terminated_readonly");
+            let record = order.iter().position(|k| *k == "finish");
+            assert_eq!(flag.map(|at| at + 1), record, "{}", call.name);
             let finish = description.get("finish").expect("finish");
             let (steps, most) = (finish.get("steps").unwrap(), finish.get("steps_max"));
             match request.steps.expect("a finishing kernel states its steps") {
@@ -132,7 +163,7 @@ fn an_adjoint_like_gradient_is_stated_among_every_gradient() {
     let (call, mut request, plane, of) = typed::calls()
         .into_iter()
         .find_map(|call| {
-            let request = typed::request_for(&call, Target::Host, &[], false);
+            let request = typed::request_for(&call, Target::Host, false);
             let row = request
                 .relations
                 .iter()
@@ -152,6 +183,127 @@ fn an_adjoint_like_gradient_is_stated_among_every_gradient() {
             .find_map(|d| d.get(member).and_then(|m| m.get(&plane)));
         assert_eq!(stated.and_then(J::str), Some(of.as_str()), "{member}");
     }
+}
+
+/// Oracle: the names the group's planes have in the units that bind them (the classify unit writes the class plane). Each branch
+/// of a segmented group states the class and stale planes of its group by name, which the runtime makes for a branch that binds
+/// neither, and the offsets plane it binds.
+#[test]
+fn a_segmented_branch_states_the_planes_of_its_group() {
+    let mut branches = 0;
+    let calls = typed::calls();
+    let both = calls
+        .iter()
+        .flat_map(|call| [Target::Host, Target::Device].map(|t| (call, t)));
+    for (call, target) in both {
+        let Ok(answer) = typed::run(call, &typed::request_for(call, target, false)) else {
+            continue;
+        };
+        let bound: Vec<&str> = answer
+            .units
+            .iter()
+            .flat_map(|u| u.meta.body.slots.iter().map(|s| s.name.as_str()))
+            .collect();
+        for unit in &answer.units {
+            let description = description_of(unit);
+            for entry in description.get("dispatch").unwrap().arr() {
+                let segmented = entry.get("strategy").and_then(J::str) == Some("segmented");
+                if !segmented || entry.get("classify").is_none() {
+                    continue;
+                }
+                let group = entry.get("name").and_then(J::str).unwrap();
+                for member in ["class", "stale", "offsets"] {
+                    let plane = format!("{group}_{member}");
+                    let stated = entry.get(member).and_then(J::str);
+                    assert_eq!(stated, Some(plane.as_str()), "{}: {member}", unit.meta.name);
+                }
+                assert!(bound.contains(&format!("{group}_class").as_str()));
+                branches += 1;
+            }
+        }
+    }
+    assert!(
+        branches > 0,
+        "no unit of the fixture is a branch of a segmented group"
+    );
+}
+
+/// Oracle: the group's units. Every dispatch entry states whether its selector is static and the slots the selector reads: a
+/// group with a classify unit has a static selector (nothing the kernel writes moves it), one with a sweep unit has not, and
+/// each slot read is a role and the name of a plane some unit of the kernel binds.
+#[test]
+fn every_dispatch_entry_states_its_selector() {
+    let mut entries = 0;
+    for call in typed::calls() {
+        let answer = typed::lowered(&call, false);
+        let bound: Vec<&str> = answer
+            .units
+            .iter()
+            .flat_map(|u| u.meta.body.slots.iter().map(|s| s.name.as_str()))
+            .collect();
+        for unit in &answer.units {
+            let description = description_of(unit);
+            for entry in description.get("dispatch").unwrap().arr() {
+                let at = |m: &str| {
+                    entry
+                        .get(m)
+                        .unwrap_or_else(|| panic!("{}: no {m}", unit.meta.name))
+                };
+                let fixed = matches!(at("static_selector"), J::Bool(true));
+                if entry.get("classify").is_some() {
+                    assert!(fixed, "{}", unit.meta.name);
+                }
+                if entry.get("sweep").is_some() {
+                    assert!(!fixed, "{}", unit.meta.name);
+                }
+                for pair in at("selector_reads").arr() {
+                    let pair = names(pair);
+                    assert_eq!(pair.len(), 2, "{}", unit.meta.name);
+                    assert!(bound.contains(&pair[1]), "{}: {pair:?}", unit.meta.name);
+                }
+                entries += 1;
+            }
+        }
+    }
+    assert!(entries > 0, "no unit of the fixture has a dispatch group");
+}
+
+/// Oracle: the group's own record of its selector. The unit that classifies a segmented group binds the planes its selector reads
+/// to choose each sample's class, and states them as its index planes: those slots of the unit that the group's `selector_reads`
+/// name.
+#[test]
+fn the_classify_unit_of_a_segmented_group_states_the_planes_its_selector_reads_as_index_planes() {
+    let mut classifiers = 0;
+    for call in typed::calls() {
+        let answer = typed::lowered(&call, false);
+        for unit in &answer.units {
+            let Some(own) = unit.meta.body.dispatches.iter().find(|d| {
+                d.strategy == aerie_lowering::lower::unit_meta::DispatchStrategy::Segmented
+                    && d.classify.is_none()
+                    && d.branches.is_empty()
+                    && d.class_slot.is_some()
+            }) else {
+                continue;
+            };
+            let read = |name: &str| own.selector_reads.iter().any(|pair| pair[1] == name);
+            let bound: Vec<&str> = unit
+                .meta
+                .body
+                .slots
+                .iter()
+                .map(|s| s.name.as_str())
+                .filter(|name| read(name))
+                .collect();
+            assert!(!bound.is_empty(), "{}", unit.meta.name);
+            let description = description_of(unit);
+            let stated = description
+                .get("index_planes")
+                .unwrap_or_else(|| panic!("{}: no index_planes", unit.meta.name));
+            assert_eq!(names(stated), bound, "{}", unit.meta.name);
+            classifiers += 1;
+        }
+    }
+    assert!(classifiers > 0, "no unit of the fixture classifies a group");
 }
 
 /// The steps the taping twins of the fixture keep: `STEPS_PER_RECORD` of `tests/data/regen_typed_calls.py`, which built them.
@@ -177,7 +329,7 @@ fn the_kernel_unit_lists_each_derived_unit_by_role_name_and_digest_and_a_twin_wi
     ];
     for (line, units) in expected {
         let call = typed::calls().into_iter().find(|c| c.name == line).unwrap();
-        let answer = typed::lowered(&call, &[], false);
+        let answer = typed::lowered(&call, false);
         let digest_of = |name: &str| {
             let unit = answer.units.iter().find(|u| u.meta.name == name).unwrap();
             unit.meta.digest.clone()
@@ -215,7 +367,7 @@ fn the_kernel_unit_lists_each_derived_unit_by_role_name_and_digest_and_a_twin_wi
 #[test]
 fn the_jump_record_of_a_derivative_tag_reaches_the_description_as_stated() {
     let call = typed::calls().into_iter().next().unwrap();
-    let mut request = typed::request_for(&call, Target::Host, &[], false);
+    let mut request = typed::request_for(&call, Target::Host, false);
     let record = r#"{"rule":"spread","cells":["jump_near0","jump_sd0_2"],"h":null}"#;
     let mut text = request.to_json();
     let tag = format!(r#""derivative":{{"kind":"Vjp","wrt":["t"],"primal":"p","jump":{record}}},"#);
@@ -243,7 +395,7 @@ fn the_jump_record_of_a_derivative_tag_reaches_the_description_as_stated() {
 #[test]
 fn the_reverse_choice_of_a_derivative_tag_reaches_the_description_as_stated() {
     let call = typed::calls().into_iter().next().unwrap();
-    let text = typed::request_for(&call, Target::Host, &[], false).to_json();
+    let text = typed::request_for(&call, Target::Host, false).to_json();
     let tagged = |choice: &str| {
         let tag = format!(
             r#""derivative":{{"kind":"Vjp","wrt":["t"],"primal":"p","steps_reverse":{choice}}},"#
@@ -276,7 +428,7 @@ fn a_derived_unit_states_the_derivative_tag_of_its_own_entry_and_never_the_kerne
         .into_iter()
         .find(|c| c.name == "pend_recorded_host")
         .unwrap();
-    let mut request = typed::request_for(&call, Target::Host, &[], false);
+    let mut request = typed::request_for(&call, Target::Host, false);
     let tag = |primal: &str| DerivativeTag {
         kind: "Vjp".into(),
         wrt: vec!["theta".into()],
@@ -312,11 +464,10 @@ fn a_derived_unit_states_the_derivative_tag_of_its_own_entry_and_never_the_kerne
 /// The answers of the two libraries to the first call that has a unit with a text, and the merge input over them.
 fn both_answers() -> (KernelAnswer, KernelAnswer) {
     let call = typed::calls().into_iter().next().unwrap();
-    let mut lead = typed::request_for(&call, Target::Device, &[], false);
-    lead.companions = vec![Target::Host];
+    let lead = typed::request_for(&call, Target::Device, false);
     let device = typed::run(&call, &lead).unwrap();
-    let mut beside = typed::request_for(&call, Target::Host, &[], false);
-    beside.peer = Some((Target::Device, device.peer.clone().unwrap()));
+    let mut beside = typed::request_for(&call, Target::Host, false);
+    beside.peer = Some(("cuda".into(), device.peer.clone().unwrap()));
     let host = typed::run(&call, &beside).unwrap();
     (device, host)
 }
@@ -327,14 +478,16 @@ fn the_merged_description_has_the_targets_by_id_and_the_backend_that_loads_from_
     let (d, h) = (device.to_json(), host.to_json());
     for order in [["cuda", "host"], ["host", "cuda"]] {
         let input = merge_input::input(&order, &[&h, &d])
-            .replace("\"loads\":null", "\"loads\":\"lib_loader\"");
+            .replace("\"loads\":null", "\"loads\":\"lib_loader\"")
+            .replace("\"loads_backend\":null", "\"loads_backend\":\"lib-loader\"");
         let merged =
             KernelAnswer::from_json(&aerie_lowering::lower::merge(&input).unwrap()).unwrap();
         let description = description_of(&merged.units[0]);
         assert_eq!(keys(description.get("targets").unwrap()), ["cuda", "host"]);
         assert_eq!(
             description.get("loads").and_then(J::str),
-            Some("lib_loader")
+            Some("lib-loader"),
+            "the description states the backend as a user reads it"
         );
     }
 }

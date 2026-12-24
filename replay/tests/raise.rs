@@ -7,11 +7,11 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
-use aether_writers::contract::types::Target;
+use aerie_replay::Target;
+use codec::json::{self, J};
 use raptor_ir::canon::{rx_canonical, rx_digest};
 use raptor_ir::door::RX_OK;
 use raptor_ir::dump::rx_load;
-use rcore::json::{self, J};
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -81,7 +81,8 @@ fn digest(ir: &str) -> String {
             ctx.cast(),
             roots.as_ptr(),
             count,
-            c"()".as_ptr(),
+            // a declaration states the kernel's index width; these kernels state none, so it is 32 bits
+            c"(IndexWidth(bits=32),)".as_ptr(),
             std::ptr::null(),
             c"()".as_ptr(),
             &raw mut walk,
@@ -187,20 +188,19 @@ fn the_kernels_of_the_example_project_have_the_digests_the_command_line_tool_giv
     }
 }
 
-/// Oracle: the refusal names the member the request must not state.
+/// Oracle: the members of the author's build the request states; a compiler is not one of them.
 #[test]
 fn a_request_that_names_a_compiler_is_refused_by_name() {
     let out = scratch("compiler");
     let request = format!(r#"{{"cxx": "/usr/bin/c++", "out": "{}"}}"#, out.display());
     let (why, code) = raise(&request).unwrap_err();
-    assert!(why.contains("names cxx"), "{why}");
-    assert!(why.contains("supplies itself"), "{why}");
+    assert!(why.contains(r#"the member "cxx" is not one of"#), "{why}");
     assert_eq!(code, "bad_request");
 }
 
-/// Oracle: the flag a response file carries is refused as the member is.
+/// Oracle: the raise crate's refusal of a response file that states what the library supplies, naming the file and the flag.
 #[test]
-fn a_response_file_that_names_a_compiler_is_refused_by_name() {
+fn a_response_file_that_names_a_compiler_is_refused_naming_the_file_and_the_flag() {
     let out = scratch("response");
     let file = out.join("request.rsp");
     std::fs::write(&file, "--cxx\n/usr/bin/c++\n").unwrap();
@@ -210,9 +210,44 @@ fn a_response_file_that_names_a_compiler_is_refused_by_name() {
         out.display()
     );
     let (why, code) = raise(&request).unwrap_err();
-    assert!(why.contains("names cxx"), "{why}");
-    assert!(why.contains("supplies itself"), "{why}");
+    assert!(
+        why.contains(&format!(
+            "response file {}: --cxx is supplied by the library",
+            file.display()
+        )),
+        "{why}"
+    );
     assert_eq!(code, "bad_request");
+}
+
+/// Oracle: the driver's refusal of a kernel it cannot find, which names the kernel `--out`: the name was taken as a kernel, not as
+/// the flag of the output folder.
+#[test]
+fn a_kernel_named_out_raises_as_a_kernel() {
+    let request = request(&scratch("named_out")).replace("physics::gear", "--out");
+    let (why, code) = raise(&request).unwrap_err();
+    assert!(why.contains("kernel --out is not defined"), "{why}");
+    assert_eq!(code, "tool_failed");
+}
+
+/// Oracle: the refusal names the library asked and the library that raises.
+#[test]
+fn the_cuda_library_refuses_a_raise_naming_the_library_that_raises() {
+    let table = aerie_replay::table_of(Target::Device);
+    let request = request(&scratch("device"));
+    // SAFETY: the request is valid for its length and the reply is the one `ask` prepares.
+    let answered = aerie_replay::ask(table, |reply| unsafe {
+        (table.raise)(request.as_ptr().cast(), request.len(), reply)
+    });
+    assert_ne!(answered.status, RX_OK);
+    assert!(
+        answered
+            .text
+            .contains("the library cuda does not raise C++ kernels: the cpu library raises them"),
+        "{}",
+        answered.text
+    );
+    assert_eq!(answered.code, "bad_request");
 }
 
 /// Oracle: the driver's own refusal, naming the kernel.
@@ -301,7 +336,7 @@ fn the_text_written_for_a_raised_kernel_raises_again_to_its_digest() {
 /// Oracle: the refusal names the kernel, and the call writes no text.
 #[test]
 fn a_barrier_outside_a_group_is_refused_by_name_with_no_text() {
-    let ir = "raptor.ir.dump/1\nn|Barrier|bool|()|None|()|()\nroot|#0\n";
+    let ir = "raptor.ir.dump/3\nn|Barrier|bool|()|None|()|()\nroot|#0\n";
     let why = author(ir, "stray").unwrap_err();
     assert!(why.starts_with("kernel stray"), "{why}");
 }

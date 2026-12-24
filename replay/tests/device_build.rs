@@ -4,6 +4,9 @@
 //! and a `compile` template that, with its `{defines}` place filled by one `-D<define>` element for each define and with the
 //! one pair `-ccbin {host_compiler}` the template adds after the device compiler left out, is the old argv element by element.
 //!
+//! The one other difference the rule allows: the new compile carries the include root of the IR's headers (`ADDED`), which
+//! the old command did not need. The test removes exactly those elements, in their stated place, before it compares.
+//!
 //! A line the old code refused (an unknown optimisation level) must be refused by the facts question too; for such a line what is
 //! compared is that both refuse, not their words, which are each side's own.
 #![allow(
@@ -12,7 +15,7 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
-use aether_writers::contract::{Contract, Json};
+use aether_contract::json::{Contract, Json};
 
 /// The recorded old behaviour, one JSON line for each combination: fixed reference data of the build rules, which no tool of this
 /// tree writes again.
@@ -26,7 +29,6 @@ fn texts(record: &Json, key: &str) -> Vec<String> {
 
 /// The `device_build` record the facts answer gives for the stated machine of a recorded line, or why it refused.
 fn asked(row: &Json) -> Result<Json, String> {
-    let dir = aerie_replay::merged_facts();
     let text = |key: &str| row.get(key).and_then(Json::str).unwrap_or("").to_string();
     let mut members = vec![
         format!("\"device_arch\":\"{}\"", text("arch")),
@@ -43,7 +45,7 @@ fn asked(row: &Json) -> Result<Json, String> {
     let state =
         aerie_replay::device_stated(&format!("{{{}}}", members.join(","))).map_err(String::from)?;
     let identity = "/usr/local/cuda/bin/nvcc || Cuda compilation tools || 0";
-    let answer = aerie_replay::answer_device(&dir, identity, &state).map_err(String::from)?;
+    let answer = aerie_replay::answer_device(identity, &state).map_err(String::from)?;
     let machine = Contract::parse(&answer).unwrap().0;
     Ok(machine.get("device_build").expect("a device_build").clone())
 }
@@ -61,6 +63,18 @@ fn without_host_compiler(argv: Vec<String>) -> Option<Vec<String>> {
         .get(1..3)
         .is_some_and(|w| w[0] == pair[0] && w[1] == pair[1]);
     (once && after_compiler).then(|| [&argv[..1], &argv[3..]].concat())
+}
+
+/// The elements the new command adds to the old one: the include root of the IR's headers, as the pair `-I {include:raptor}`,
+/// directly after the include root of eagle's headers. The recorded old command lacks them; nothing else differs.
+const ADDED: [&str; 2] = ["-I", "{include:raptor}"];
+
+/// The command without the elements `ADDED` names, or none unless they stand exactly once, directly after `{include:eagle}`.
+fn without_added(argv: &[String]) -> Option<Vec<String>> {
+    let added = argv.windows(2).filter(|w| w == &ADDED).count();
+    let at = argv.iter().position(|a| a == "{include:eagle}")? + 1;
+    let after_eagle = argv.get(at..at + 2).is_some_and(|w| w == ADDED);
+    (added == 1 && after_eagle).then(|| [&argv[..at], &argv[at + 2..]].concat())
 }
 
 #[test]
@@ -81,7 +95,7 @@ fn the_image_form_and_the_compile_of_every_recorded_combination_are_the_old_ones
                         _ => vec![flag],
                     })
                     .collect();
-                let argv = without_host_compiler(argv);
+                let argv = without_host_compiler(argv).and_then(|argv| without_added(&argv));
                 let form = build.get("image_format").and_then(Json::str);
                 argv.as_ref() == Some(&texts(&row, "argv"))
                     && form == row.get("image_format").and_then(Json::str)
@@ -111,11 +125,10 @@ fn the_image_form_and_the_compile_of_every_recorded_combination_are_the_old_ones
 
 #[test]
 fn a_driver_release_that_is_not_major_minor_is_refused_by_name() {
-    let dir = aerie_replay::merged_facts();
     let state =
         aerie_replay::device_stated(r#"{"device_release":"12.6","driver_release":"12"}"#).unwrap();
     let identity = "/usr/local/cuda/bin/nvcc || Cuda compilation tools || 0";
-    let why = aerie_replay::answer_device(&dir, identity, &state)
+    let why = aerie_replay::answer_device(identity, &state)
         .map_err(String::from)
         .unwrap_err();
     assert_eq!(

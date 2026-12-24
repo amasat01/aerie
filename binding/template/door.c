@@ -97,6 +97,7 @@
     X(eg_record_fork_end)                                                                          \
     X(eg_record_wait)                                                                              \
     X(eg_record_end)                                                                               \
+    X(eg_record_child_graph)                                                                       \
     X(eg_graph_launch)                                                                             \
     X(eg_graph_reverse)                                                                            \
     X(eg_graph_describe)                                                                           \
@@ -113,6 +114,7 @@
     X(eg_stream_new)                                                                               \
     X(eg_stream_free)                                                                              \
     X(eg_stream_sync)                                                                              \
+    X(eg_stream_blocked)                                                                           \
     X(eg_event_new)                                                                                \
     X(eg_event_free)                                                                               \
     X(eg_event_record)                                                                             \
@@ -121,9 +123,10 @@
     X(eg_sync)                                                                                     \
     X(eg_plane_new)                                                                                \
     X(eg_plane_dlpack)                                                                             \
-    X(eg_banded_pack)                                                                              \
-    X(eg_banded_unpack)                                                                            \
-    X(eg_banded_pack_scalar)                                                                       \
+    X(eg_emulated_layout)                                                                          \
+    X(eg_emulated_pack)                                                                            \
+    X(eg_emulated_unpack)                                                                          \
+    X(eg_emulated_pack_scalar)                                                                     \
     X(eg_plan_entry_figures)                                                                       \
     X(eg_plan_counters)                                                                            \
     X(eg_runner_reset)                                                                             \
@@ -148,21 +151,38 @@ typedef struct {
 /* An opened backend library, what backend_open answers: the one owner of the library record, so a
  * caller can neither forge one from an integer nor use one after backend_close. */
 typedef struct {
-    PyObject_HEAD ob_backend* lib; /* NULL once closed */
-    /* Doors made from it whose context is not freed: the library is not unloaded under them. */
-    Py_ssize_t live_doors;
-    /* Calls of the library running with the interpreter lock released (aerie_backend_enter), the
-     * gate of its closing as the recipes are of a context's: COUNT_CLOSED once closed, so a call
-     * and a close are each one compare-exchange and of the two one is refused. */
-    _Atomic Py_ssize_t calls;
+    PyObject_HEAD _Atomic(ob_backend*) lib; /* NULL once closed */
+    /* What runs code of the library or holds an address in it: each live Door, each DLPack export
+     * a Door handed out (until the binding's deleter has run the library's) and each call made with
+     * the interpreter lock released (aerie_backend_enter). The gate of its closing, as the recipes
+     * are of a context's: COUNT_CLOSED once closed, so a hold and a close are each one
+     * compare-exchange and of the two one is refused; no code of an unloaded library runs. */
+    _Atomic Py_ssize_t holders;
+    /* the backend's name, its manifest's: the loader's copy, valid for the process (ob_name) */
+    const char* name;
+    /* the word a user reads for the name, the loader's copy (ob_shown) */
+    const char* shown;
 } Backend;
 
 static PyTypeObject* backend_type = NULL;
 
+/* A list of counted references to host nodes' callables and to child graphs' owners (see the
+ * rules at Handle). */
+typedef struct {
+    PyObject** v;
+    Py_ssize_t n;
+} Keeps;
+
 typedef struct {
     PyObject_HEAD DoorFunctions fn;
     Backend* backend; /* strong reference: the library the functions of `fn` live in */
-    eg_ctx* ctx;      /* NULL once the context is freed */
+    /* NULL once the context is freed. Atomic: a call reads it on its own thread while ctx_free may
+     * run on another; the count below orders the two. */
+    _Atomic(eg_ctx*) ctx;
+    /* The calls using ctx (door_ready takes one, the method's return gives it back): ctx_free
+     * closes the count, which only succeeds at zero, before it takes the context away, so a call
+     * that is ready keeps a live context until it returns. COUNT_CLOSED once freed. */
+    _Atomic Py_ssize_t ctx_users;
     /* Held by the foreign-function handler from adopting a stream to putting the door's own back:
      * the stream scope and a plan's bindings belong to the context, so two calls must not
      * interleave on it. */
@@ -170,20 +190,28 @@ typedef struct {
     /* launch recipes registered on this Door; the context is not freed under them. Atomic: recipes
      * are made and freed from any thread, and the free methods read the count. */
     _Atomic Py_ssize_t recipes;
-    /* The exception a host node's Python callable raised (type, value, traceback), kept for the
-     * FAULT the door answers for it; all NULL when none is kept. The door runs calls on one context
+    /* The exception a host node's Python callable raised, kept for the FAULT the door answers for
+     * it; NULL when none is kept. The door runs calls on one context
      * one at a time but not the code between a call's callback and the raise that follows it, so
-     * another thread's failing call can reach the stash in between: kept_lock guards the three
-     * pointers, and kept_thread names the thread whose call stored them, which alone takes them
+     * another thread's failing call can reach the stash in between: kept_lock guards the pointer,
+     * and kept_thread names the thread whose call stored them, which alone takes them
      * back. */
     pthread_mutex_t kept_lock;
     unsigned long kept_thread;
-    PyObject *kept_type, *kept_value, *kept_traceback;
-    /* The host nodes the open recording has called (borrowed: the recording holds them), which the
-     * graph it ends in takes over for the garbage collector. */
-    struct HostNode** recorded;
-    Py_ssize_t n_recorded, cap_recorded;
+    PyObject* kept;
+    /* The callables of the host nodes the open recording has called, and the owners of the child
+     * graphs it has recorded, counted: the recording is one of the things through which the door
+     * can run a node, and the graph it ends in takes them over. Dropped at record_begin,
+     * record_abort, a record_end that FAULTs, ctx_free and the Door's end, each after the door's
+     * call that ends its use. */
+    Keeps recorded;
     int recording;
+    /* The thread that began the open recording: only it adds to the recording, ends it or aborts
+     * it (recording_owned), so a keep and its node always land in the same recording. */
+    unsigned long recording_thread;
+    /* The object whose critical section guards the Door's Python-side records (the open
+     * recording). Its own object, not the Door. */
+    PyObject* records;
 } Door;
 
 struct HostNode;
@@ -197,10 +225,11 @@ typedef enum {
     KIND_FFT,
     KIND_GEMM,
     KIND_HOST_NODE,
-    KIND_EVENT
+    KIND_EVENT,
+    KIND_STREAM /* ptr is a malloc'd uint64_t: the door's stream word, which may be any value */
 } Kind;
 static const char* const kind_names[]
-    = { "unit", "plane", "plan", "runner", "graph", "fft", "gemm", "host_node", "event" };
+    = { "unit", "plane", "plan", "runner", "graph", "fft", "gemm", "host_node", "event", "stream" };
 
 /* A handle the door made, with the Door that made it; ptr is NULL once the handle is freed.
  *
@@ -208,30 +237,47 @@ static const char* const kind_names[]
  * a free changes, ptr and node, are atomic and every access to them is an atomic load, store or
  * exchange. The invariant: the door's pointer leaves the handle through ONE exchange, in
  * handle_free, so a handle is released once however many threads free it, and the loser is refused
- * as freed. A plan serves launch recipes, and the count `recipes` orders them against its free: a
- * recipe takes the count before it uses the plan's pointer, and the free closes the count (which
- * only succeeds at zero) before it takes the pointer away, so a pointer read after the count is
- * taken is live until the recipe is dropped. Any other call on a handle that another thread frees
- * at the same moment reads the pointer without a data race but is not promised the plan outlives
- * it: the door runs the calls of one context one at a time, and freeing what a call uses is the
- * caller's error. The garbage collector sees the callables of the host nodes the handle owns: the
- * door keeps their references, so exactly one handle at a time answers for a node's (see
- * HostNode::gc_owner). */
+ * as freed. The count `users` orders every use of the pointer against the free: each call that
+ * reads it takes the count first (handle_ptr, given back when the method returns) and so does each
+ * launch recipe of a plan (until the recipe is dropped), and the free closes the count, which only
+ * succeeds at zero, before it takes the pointer away. So a pointer read after the count is taken
+ * stays live until the count is given back: a thread that frees a handle another thread's call is
+ * using is refused by name, and a call that starts after the free is refused as freed. A handle
+ * nobody frees is freed at its collection, through the same gate.
+ *
+ * THE RULE for a host node's callables: they belong to whoever can still make the door run them.
+ * The callables of a node are one Python object (Callables) that the door reaches only through a
+ * weak reference, and every handle through which the door can run the node (the node's own handle,
+ * a graph that recorded it, a runner or a runner's graph over such a graph) holds a counted
+ * reference to it in `keeps`, which the traverse shows to the garbage collector. So the collector
+ * frees a cycle through a node's callables exactly when nothing can start a run of it, and a call
+ * the door makes takes its own reference through the weak one (callables_hold) and gets none when
+ * the collector has already judged them garbage: it is then refused by name.
+ *
+ * The owners of a child graph (the objects that hold a graph another library captured, its reverse,
+ * and the memory they were captured over) follow the same rule through the same lists: the open
+ * recording keeps each with a counted reference from its record_child_graph call, the graph the
+ * recording ends in takes the list over in `keeps`, and the reference is dropped once, by
+ * keeps_drop when the recording ends without a graph, or with the graph handle at its collection,
+ * after the door has freed the graph, on whichever thread drops the handle. */
 typedef struct {
     PyObject_HEAD Door* door;
     _Atomic(void*) ptr;
     Kind kind;
-    _Atomic Py_ssize_t recipes; /* launch recipes that run this plan; it is not freed under them */
+    _Atomic Py_ssize_t
+        users; /* calls using ptr and launch recipes running the plan; COUNT_CLOSED once freed */
     _Atomic(struct HostNode*) node; /* a host node handle: the node's callables */
-    struct HostNode** owned;        /* the host nodes whose callables this handle answers for */
-    Py_ssize_t n_owned;
+    PyObject** keeps;   /* the callables of the nodes the door can run through this handle and the
+                           owners of its child graphs (counted) */
+    Py_ssize_t n_keeps; /* fixed once the handle is returned: set while it is made, read after */
 } Handle;
 
 static PyTypeObject* handle_type = NULL;
 
-static int handle_owns(Handle* h, struct HostNode* node);
-static int graph_takes(Handle* graph, struct HostNode* node);
-static void host_node_disown(struct HostNode* node);
+static PyObject* callables_hold(struct HostNode* node);
+static int keeps_add(Keeps* k, PyObject* callables);
+static int keeps_copy(Keeps* to, const Handle* from);
+static void keeps_drop(Keeps* k);
 /* NotWritten, BadRequest, Fault: the module's classes, indexed by status - 1. */
 static PyObject* door_errors[3];
 
@@ -260,58 +306,45 @@ static char* door_reason(Door* d)
     return text;
 }
 
-/* Takes back the exception this thread's failed host node stored on `d` (all NULL when there is
- * none, or when the stash holds another thread's). The caller owns the three references. */
-static void kept_take(Door* d, PyObject** type, PyObject** value, PyObject** traceback)
+/* Takes back the exception this thread's failed host node stored on `d`: NULL when there is none,
+ * or when the stash holds another thread's. The caller owns the reference. */
+static PyObject* kept_take(Door* d)
 {
-    *type = *value = *traceback = NULL;
+    PyObject* exception = NULL;
     pthread_mutex_lock(&d->kept_lock);
-    if (d->kept_type && d->kept_thread == PyThread_get_thread_ident()) {
-        *type        = d->kept_type;
-        *value       = d->kept_value;
-        *traceback   = d->kept_traceback;
-        d->kept_type = d->kept_value = d->kept_traceback = NULL;
+    if (d->kept && d->kept_thread == PyThread_get_thread_ident()) {
+        exception = d->kept;
+        d->kept   = NULL;
     }
     pthread_mutex_unlock(&d->kept_lock);
+    return exception;
 }
 
 /* Stores the exception being handled by this thread's failed host node on `d`, replacing what was
- * stored. The old references are dropped after the lock is released: dropping one may run code. */
+ * stored. The old reference is dropped after the lock is released: dropping it may run code. */
 static void kept_store(Door* d)
 {
-    PyObject *type, *value, *traceback;
-    /* PyErr_Fetch is deprecated from 3.12 and its replacement is not in the stable ABI of
-     * 3.12, the floor of this extension; the triple is restored unchanged by door_raise. */
-    PyErr_Fetch(&type, &value, &traceback);
+    PyObject* exception = PyErr_GetRaisedException();
     pthread_mutex_lock(&d->kept_lock);
-    PyObject* old_type      = d->kept_type;
-    PyObject* old_value     = d->kept_value;
-    PyObject* old_traceback = d->kept_traceback;
-    d->kept_type            = type;
-    d->kept_value           = value;
-    d->kept_traceback       = traceback;
-    d->kept_thread          = PyThread_get_thread_ident();
+    PyObject* old  = d->kept;
+    d->kept        = exception;
+    d->kept_thread = PyThread_get_thread_ident();
     pthread_mutex_unlock(&d->kept_lock);
-    Py_XDECREF(old_type);
-    Py_XDECREF(old_value);
-    Py_XDECREF(old_traceback);
+    Py_XDECREF(old);
 }
 
 /* Raises the exception of a non-OK status, carrying the reason the door stored in the context
  * (or, for the FAULT of a failed host node, the exception its callable raised). */
 static void door_raise(Door* d, eg_status st)
 {
-    PyObject *type, *value, *traceback;
-    kept_take(d, &type, &value, &traceback);
-    if (st == EG_FAULT && type) {
+    PyObject* exception = kept_take(d);
+    if (st == EG_FAULT && exception) {
         /* the FAULT is a host node's callable failing: the caller gets the callable's own exception
          */
-        PyErr_Restore(type, value, traceback);
+        PyErr_SetRaisedException(exception);
         return;
     }
-    Py_XDECREF(type);
-    Py_XDECREF(value);
-    Py_XDECREF(traceback);
+    Py_XDECREF(exception);
     PyThreadState* saved = PyEval_SaveThread();
     char* text           = door_reason(d);
     PyEval_RestoreThread(saved);
@@ -331,46 +364,33 @@ static int door_check(Door* d, eg_status st)
     return -1;
 }
 
+static int use_take(PyObject* holder, _Atomic Py_ssize_t* count);
+
+/* Takes a use of the Door's context for the method in progress (given back when it returns): 1,
+ * or 0 with "the context is freed" (or the memory error) raised. */
 static int door_ready(Door* d)
 {
-    if (d->ctx)
-        return 1;
-    PyErr_SetString(PyExc_ValueError, "the context is freed");
-    return 0;
+    int taken = use_take((PyObject*)d, &d->ctx_users);
+    if (taken == 0)
+        PyErr_SetString(PyExc_ValueError, "the context is freed");
+    return taken == 1;
 }
 
-/* Frees the context of the door, once: the library stays open until its last context is freed. */
+/* Frees the context of the door, once: the library stays open until its last context is freed.
+ * The caller has closed the context's count, or holds the last reference to the Door. */
 static void door_free_context(Door* d)
 {
-    if (!d->ctx)
-        return;
-    eg_ctx* ctx = d->ctx;
-    d->ctx      = NULL;
-    (void)WITHOUT_GIL(d->fn.eg_ctx_free(ctx));
-    d->backend->live_doors--;
+    eg_ctx* ctx = atomic_exchange(&d->ctx, NULL);
+    if (ctx)
+        (void)WITHOUT_GIL(d->fn.eg_ctx_free(ctx));
 }
 
 /* ---- handles ------------------------------------------------------------------------------- */
 
-/* Remembers a host node an open recording has called (once per call; handle_owns ignores repeats).
- */
-static int recorded_add(Door* d, struct HostNode* node)
-{
-    if (d->n_recorded == d->cap_recorded) {
-        Py_ssize_t cap       = d->cap_recorded ? 2 * d->cap_recorded : 8;
-        struct HostNode** at = realloc(d->recorded, (size_t)cap * sizeof *at);
-        if (!at) {
-            PyErr_NoMemory();
-            return -1;
-        }
-        d->recorded     = at;
-        d->cap_recorded = cap;
-    }
-    d->recorded[d->n_recorded++] = node;
-    return 0;
-}
-
-static PyObject* handle_make(Door* d, Kind kind, void* ptr)
+/* The handle of a pointer of the door, with `keeps` (filled before the collector can see the
+ * handle, so no thread traverses a list that is being grown); NULL with the memory error raised,
+ * `ptr` and `keeps` left to the caller. */
+static PyObject* handle_alloc(Door* d, Kind kind, void* ptr, Keeps keeps)
 {
     Handle* h = (Handle*)PyType_GenericAlloc(handle_type, 0);
     if (!h)
@@ -378,26 +398,76 @@ static PyObject* handle_make(Door* d, Kind kind, void* ptr)
     Py_INCREF((PyObject*)d);
     h->door = d;
     atomic_store(&h->ptr, ptr);
-    h->kind = kind;
+    h->kind    = kind;
+    h->keeps   = keeps.v;
+    h->n_keeps = keeps.n;
     return (PyObject*)h;
 }
 
-/* The door pointer of a live handle of the kind and of this Door; else -1 with a TypeError or a
- * ValueError. */
-static int handle_ptr(Door* d, PyObject* o, Kind kind, void** ptr)
+static eg_status handle_release(Door* d, Kind kind, void* ptr);
+
+/* The handle of a pointer of the door through which it can run host nodes or child graphs. It takes
+ * over `ptr` and `keeps` (the callables and owners it keeps), also when it fails: the door then
+ * frees the pointer first, and the keeps drop after it, so nothing the door still holds loses its
+ * owner. */
+static PyObject* handle_make_keeping(Door* d, Kind kind, void* ptr, Keeps keeps)
+{
+    PyObject* h = handle_alloc(d, kind, ptr, keeps);
+    if (!h) {
+        PyObject* raised = PyErr_GetRaisedException();
+        (void)handle_release(d, kind, ptr);
+        keeps_drop(&keeps);
+        PyErr_SetRaisedException(raised);
+    }
+    return h;
+}
+
+/* The handle of a pointer that runs no host node (check 9 refuses a graph, a runner or a host
+ * node made here); `ptr` is left to the caller when it fails. */
+static PyObject* handle_make(Door* d, Kind kind, void* ptr)
+{
+    return handle_alloc(d, kind, ptr, (Keeps){ NULL, 0 });
+}
+
+/* The refusal of a handle of another context or a freed one, in the door's own words for the
+ * same refusal (BadRequest), so a caller reads one sentence whichever side refused. */
+static void handle_refuse_dead(Kind kind)
+{
+    PyErr_Format(door_errors[EG_BAD_REQUEST - 1], "%s: freed by the caller", kind_names[kind]);
+}
+
+static int handle_use(Handle* h);
+
+/* The handle `o` as a handle of the kind and of this Door; else NULL with a TypeError (no handle of
+ * the kind) or BadRequest (another context's). */
+static Handle* handle_of(Door* d, PyObject* o, Kind kind)
 {
     if (!PyObject_TypeCheck(o, handle_type) || ((Handle*)o)->kind != kind) {
         PyErr_Format(PyExc_TypeError, "expected a %s handle", kind_names[kind]);
-        return -1;
+        return NULL;
     }
-    Handle* h = (Handle*)o;
-    if (h->door != d) {
-        PyErr_Format(PyExc_TypeError, "a %s handle of another Door", kind_names[kind]);
-        return -1;
+    if (((Handle*)o)->door != d) {
+        PyErr_Format(door_errors[EG_BAD_REQUEST - 1], "%s is not a live handle of this context",
+            kind_names[kind]);
+        return NULL;
     }
+    return (Handle*)o;
+}
+
+/* The door pointer of a live handle of the kind and of this Door, in use by this call until the
+ * method returns (see the uses below); else -1 with a TypeError (no handle of the kind) or
+ * BadRequest (another context's, or freed). */
+static int handle_ptr(Door* d, PyObject* o, Kind kind, void** ptr)
+{
+    Handle* h = handle_of(d, o, kind);
+    if (!h)
+        return -1;
+    /* the use first: once it is counted no free takes the pointer away */
+    if (handle_use(h) < 0)
+        return -1;
     void* live = atomic_load(&h->ptr);
     if (!live) {
-        PyErr_Format(PyExc_ValueError, "the %s handle is freed", kind_names[kind]);
+        handle_refuse_dead(kind);
         return -1;
     }
     *ptr = live;
@@ -434,6 +504,12 @@ static eg_status handle_release(Door* d, Kind kind, void* ptr)
         return WITHOUT_GIL(d->fn.eg_host_node_free(d->ctx, ptr));
     case KIND_EVENT:
         return WITHOUT_GIL(d->fn.eg_event_free(d->ctx, ptr));
+    case KIND_STREAM: {
+        eg_status st = WITHOUT_GIL(d->fn.eg_stream_free(d->ctx, *(uint64_t*)ptr));
+        if (st == EG_OK)
+            free(ptr);
+        return st;
+    }
     default:
         return WITHOUT_GIL(d->fn.eg_gemm_free(d->ctx, ptr));
     }
@@ -446,14 +522,22 @@ static eg_status handle_release(Door* d, Kind kind, void* ptr)
  * threads, one is refused. */
 #define COUNT_CLOSED (-1)
 
-/* Counts one more recipe on `count`; 0 with the refusal raised when it is closed. */
-static int count_take(_Atomic Py_ssize_t* count, const char* what)
+/* Counts one more on `count`: 1, or 0 when it is closed (nothing raised). */
+static int count_hold(_Atomic Py_ssize_t* count)
 {
     Py_ssize_t seen = atomic_load(count);
     while (seen != COUNT_CLOSED) {
         if (atomic_compare_exchange_weak(count, &seen, seen + 1))
             return 1;
     }
+    return 0;
+}
+
+/* Counts one more recipe on `count`; 0 with the refusal raised when it is closed. */
+static int count_take(_Atomic Py_ssize_t* count, const char* what)
+{
+    if (count_hold(count))
+        return 1;
     PyErr_Format(PyExc_ValueError, "the %s is freed; no launch recipe can use it", what);
     return 0;
 }
@@ -466,37 +550,123 @@ static int count_close(_Atomic Py_ssize_t* count)
     return atomic_compare_exchange_strong(count, &none, COUNT_CLOSED) || none == COUNT_CLOSED;
 }
 
+/* Counts one more holder of an open backend: 0, or -1 with "the backend is closed" raised. */
+static int backend_hold(Backend* b)
+{
+    if (count_hold(&b->holders))
+        return 0;
+    PyErr_SetString(PyExc_ValueError, "the backend is closed");
+    return -1;
+}
+
+static void backend_unhold(Backend* b)
+{
+    atomic_fetch_sub(&b->holders, 1);
+}
+
+/* ---- uses of handles by the call in progress ----------------------------------------------- */
+
+/* The uses this thread's door method in progress has taken, each a count it holds one on (a
+ * handle's or the Door's context's), given back when the method returns (USES_WRAP).
+ * Thread-local: a method's uses are its own thread's, and a host node's callable that calls the
+ * door again on the same thread nests its uses above the caller's mark. The first slots are
+ * inline, so a call allocates nothing; the overflow is freed when the outermost method returns.
+ * Each entry holds a strong reference to the count's holder: the holder outlives its use. */
+typedef struct {
+    PyObject* holder;
+    _Atomic Py_ssize_t* count;
+} Use;
+#define USES_INLINE 64
+static _Thread_local Use uses_inline[USES_INLINE];
+static _Thread_local Use* uses_heap;
+static _Thread_local size_t uses_count, uses_cap;
+
+static Use* uses_slot(size_t at)
+{
+    return at < USES_INLINE ? &uses_inline[at] : &uses_heap[at - USES_INLINE];
+}
+
+/* Takes a use on `count`, held by `holder`, for the method in progress: 1; 0 when the count is
+ * closed (nothing raised); -1 with the memory error raised. */
+static int use_take(PyObject* holder, _Atomic Py_ssize_t* count)
+{
+    if (uses_count >= USES_INLINE && uses_count - USES_INLINE == uses_cap) {
+        size_t cap = uses_cap ? 2 * uses_cap : USES_INLINE;
+        Use* grown = realloc(uses_heap, cap * sizeof *grown);
+        if (!grown) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        uses_heap = grown;
+        uses_cap  = cap;
+    }
+    if (!count_hold(count))
+        return 0;
+    *uses_slot(uses_count++) = (Use){ Py_NewRef(holder), count };
+    return 1;
+}
+
+/* Takes a use of `h` for the method in progress: 0, or -1 with the dead handle refused (a free
+ * closed its count) or the memory error raised. */
+static int handle_use(Handle* h)
+{
+    int taken = use_take((PyObject*)h, &h->users);
+    if (taken == 0)
+        handle_refuse_dead(h->kind);
+    return taken == 1 ? 0 : -1;
+}
+
+/* Gives back the uses taken since `mark`. */
+static void uses_release(size_t mark)
+{
+    while (uses_count > mark) {
+        Use* use = uses_slot(--uses_count);
+        atomic_fetch_sub(use->count, 1);
+        Py_DECREF(use->holder);
+    }
+    if (uses_count == 0 && uses_heap) {
+        free(uses_heap);
+        uses_heap = NULL;
+        uses_cap  = 0;
+    }
+}
+
+/* Closes a live handle to every use and takes its pointer away; the caller releases it through the
+ * door. NULL with the refusal raised when a call or a recipe uses it, or a free took it first. */
+static void* handle_close(Handle* h)
+{
+    if (!count_close(&h->users)) {
+        PyErr_Format(PyExc_ValueError,
+            "the %s is in use by a call or a launch recipe; free the recipe first or wait for the "
+            "call to return",
+            kind_names[h->kind]);
+        return NULL;
+    }
+    /* the one exchange that takes the pointer away: of two threads that free the handle, one gets
+     * it */
+    void* ptr = atomic_exchange(&h->ptr, NULL);
+    if (!ptr)
+        handle_refuse_dead(h->kind);
+    return ptr;
+}
+
 /* The free methods: free(handle) releases it; a second free of the same handle is refused. */
 static PyObject* handle_free(PyObject* self, PyObject* args, Kind kind)
 {
     Door* d = (Door*)self;
     PyObject* o;
+    Handle* h;
     void* ptr;
-    if (!PyArg_ParseTuple(args, "O", &o) || !door_ready(d) || handle_ptr(d, o, kind, &ptr) < 0)
+    if (!PyArg_ParseTuple(args, "O", &o) || !door_ready(d) || !(h = handle_of(d, o, kind))
+        || !(ptr = handle_close(h)))
         return NULL;
-    if (!count_close(&((Handle*)o)->recipes)) {
-        PyErr_SetString(PyExc_ValueError, "the plan serves a launch recipe; free the recipe first");
-        return NULL;
-    }
-    Handle* h = (Handle*)o;
-    /* the one exchange that takes the pointer away: of two threads that free the handle, one gets
-     * it */
-    ptr = atomic_exchange(&h->ptr, NULL);
-    if (!ptr) {
-        PyErr_Format(PyExc_ValueError, "the %s handle is freed", kind_names[kind]);
-        return NULL;
-    }
     if (door_check(d, handle_release(d, kind, ptr)) < 0) {
         /* the release was refused: the handle lives on */
         atomic_store(&h->ptr, ptr);
-        atomic_store(&h->recipes, 0);
+        atomic_store(&h->users, 0);
         return NULL;
     }
     atomic_store(&h->node, NULL);
-    /* the nodes that outlive this handle (another graph holds them) are shown by the next graph
-     * that records them, or by none */
-    while (h->n_owned)
-        host_node_disown(h->owned[0]);
     Py_RETURN_NONE;
 }
 
@@ -532,9 +702,81 @@ static PyObject* m_host_node_free(PyObject* self, PyObject* args)
 
 /* ---- argument conversion ------------------------------------------------------------------- */
 
-/* A sequence of integers as an array of `width` bytes (4 or 8) each; None or NULL: none. The
- * array is PyMem memory the caller frees. */
-static int seq_ints(PyObject* seq, size_t width, void** out, Py_ssize_t* n)
+/* The four checked conversions, the only places a Python integer becomes a C integer: each refuses
+ * a value outside its member's range with a ValueError naming the argument, so no value is cut to a
+ * narrower width (check 7 of the generator refuses any other integer read of the API here).
+ * Each answers 0, or -1 with the refusal raised. */
+static int arg_i64(PyObject* o, const char* name, int64_t* out)
+{
+    /* an int, or any object that states its integer value (__index__, as a NumPy integer does) */
+    PyObject* number = PyNumber_Index(o);
+    if (!number) {
+        PyErr_Clear();
+        PyObject* type = PyType_GetName(Py_TYPE(o));
+        PyErr_Format(PyExc_TypeError, "%s is a %U: an integer is expected", name, type);
+        Py_XDECREF(type);
+        return -1;
+    }
+    int overflow    = 0;
+    long long value = PyLong_AsLongLongAndOverflow(number, &overflow);
+    if (overflow)
+        PyErr_Format(PyExc_ValueError, "%s is %S, outside %lld to %lld", name, number,
+            (long long)INT64_MIN, (long long)INT64_MAX);
+    Py_DECREF(number);
+    if (overflow)
+        return -1;
+    if (value == -1 && PyErr_Occurred())
+        return -1;
+    *out = value;
+    return 0;
+}
+
+/* The 64-bit value within [low, high], else the refusal naming the argument. */
+static int arg_within(PyObject* o, const char* name, int64_t low, int64_t high, int64_t* out)
+{
+    if (arg_i64(o, name, out) < 0)
+        return -1;
+    if (*out < low || *out > high) {
+        PyErr_Format(PyExc_ValueError, "%s is %lld, outside %lld to %lld", name, (long long)*out,
+            (long long)low, (long long)high);
+        return -1;
+    }
+    return 0;
+}
+
+static int arg_i32(PyObject* o, const char* name, int32_t* out)
+{
+    int64_t value;
+    if (arg_within(o, name, INT32_MIN, INT32_MAX, &value) < 0)
+        return -1;
+    *out = (int32_t)value;
+    return 0;
+}
+
+static int arg_u32(PyObject* o, const char* name, uint32_t* out)
+{
+    int64_t value;
+    if (arg_within(o, name, 0, UINT32_MAX, &value) < 0)
+        return -1;
+    *out = (uint32_t)value;
+    return 0;
+}
+
+/* A count of bytes or elements: never negative. */
+static int arg_size(PyObject* o, const char* name, uint64_t* out)
+{
+    int64_t value;
+    if (arg_within(o, name, 0, INT64_MAX, &value) < 0)
+        return -1;
+    *out = (uint64_t)value;
+    return 0;
+}
+
+/* A sequence of integers as an array of `width` bytes (4 or 8) each, signed, or unsigned 32-bit
+ * words when `words` is set; None or NULL: none. `name` names the sequence in a refusal, an element
+ * as name[i]. The array is PyMem memory the caller frees. */
+static int seq_numbers(
+    PyObject* seq, const char* name, size_t width, int words, void** out, Py_ssize_t* n)
 {
     *out = NULL;
     *n   = 0;
@@ -551,18 +793,23 @@ static int seq_ints(PyObject* seq, size_t width, void** out, Py_ssize_t* n)
         return -1;
     }
     for (Py_ssize_t i = 0; i < *n; i++) {
-        long long x = PyLong_AsLongLong(PyTuple_GetItem(t, i));
-        if (x == -1 && PyErr_Occurred())
-            goto fail;
-        if (width == sizeof(int32_t)) {
-            int32_t narrow = (int32_t)x;
-            if ((long long)narrow != x) {
-                PyErr_SetString(PyExc_OverflowError, "an index does not fit 32 bits");
+        char element[64];
+        snprintf(element, sizeof element, "%s[%zd]", name, i);
+        if (words) {
+            uint32_t word;
+            if (arg_u32(PyTuple_GetItem(t, i), element, &word) < 0)
                 goto fail;
-            }
+            memcpy(v + (size_t)i * width, &word, width);
+        } else if (width == sizeof(int32_t)) {
+            int32_t narrow;
+            if (arg_i32(PyTuple_GetItem(t, i), element, &narrow) < 0)
+                goto fail;
             memcpy(v + (size_t)i * width, &narrow, width);
         } else {
-            memcpy(v + (size_t)i * width, &x, width);
+            int64_t wide;
+            if (arg_i64(PyTuple_GetItem(t, i), element, &wide) < 0)
+                goto fail;
+            memcpy(v + (size_t)i * width, &wide, width);
         }
     }
     Py_DECREF(t);
@@ -572,6 +819,19 @@ fail:
     Py_DECREF(t);
     PyMem_Free(v);
     return -1;
+}
+
+/* A sequence of signed integers of `width` bytes (4 or 8) each, as seq_numbers reads it. */
+static int seq_ints(PyObject* seq, const char* name, size_t width, void** out, Py_ssize_t* n)
+{
+    return seq_numbers(seq, name, width, 0, out, n);
+}
+
+/* A sequence of unsigned 32-bit words (an access or a role per element), as seq_numbers reads it.
+ */
+static int seq_words(PyObject* seq, const char* name, void** out, Py_ssize_t* n)
+{
+    return seq_numbers(seq, name, sizeof(uint32_t), 1, out, n);
 }
 
 /* A sequence of live handles of the kind as an array of door pointers (PyMem memory). */
@@ -625,7 +885,7 @@ static void bind_free(Bind* b)
     memset(b, 0, sizeof *b);
 }
 
-/* One uniform number as the door takes it: a bool is BOOL, an int INT (refused past 64 bits), a
+/* One uniform number as the door takes it: a bool is BOOL, an int INT (refused outside 64 bits), a
  * float REAL. Any other object is refused naming its type; `index` names the uniform. The one
  * place a uniform is converted: the door converts the number to the slot's type or refuses it. */
 static int uniform_number(PyObject* item, Py_ssize_t index, eg_value_kind* kind, eg_value* out)
@@ -636,14 +896,10 @@ static int uniform_number(PyObject* item, Py_ssize_t index, eg_value_kind* kind,
         return 0;
     }
     if (PyLong_Check(item)) {
-        int overflow    = 0;
-        long long whole = PyLong_AsLongLongAndOverflow(item, &overflow);
-        if (overflow) {
-            PyErr_Format(
-                PyExc_OverflowError, "uniform value %zd: the integer does not fit 64 bits", index);
-            return -1;
-        }
-        if (whole == -1 && PyErr_Occurred())
+        char name[48];
+        snprintf(name, sizeof name, "uniform value %zd", index);
+        int64_t whole;
+        if (arg_i64(item, name, &whole) < 0)
             return -1;
         *kind  = EG_VALUE_INT;
         out->i = whole;
@@ -694,9 +950,9 @@ static int bind_parse(
 {
     Py_ssize_t n_planes, n_slots, n_uslots, n_uvalues = 0;
     memset(b, 0, sizeof *b);
-    if (seq_ints(slots, sizeof(int32_t), &b->plane_slots, &n_slots) < 0
+    if (seq_ints(slots, "slots", sizeof(int32_t), &b->plane_slots, &n_slots) < 0
         || seq_handles(d, planes, KIND_PLANE, &b->planes, &n_planes) < 0
-        || seq_ints(uslots, sizeof(int32_t), &b->uniform_slots, &n_uslots) < 0)
+        || seq_ints(uslots, "uniform_slots", sizeof(int32_t), &b->uniform_slots, &n_uslots) < 0)
         goto fail;
     if (uvalues != NULL && uvalues != Py_None) {
         n_uvalues = PySequence_Size(uvalues);
@@ -747,16 +1003,24 @@ static PyObject* Door_new(PyTypeObject* type, PyObject* args, PyObject* kw)
     PyObject *backend, *device = Py_None;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "O|O", names, &backend, &device))
         return NULL;
-    ob_backend* lib = runtime_library(backend);
-    if (!lib)
+    ob_backend* lib;
+    if (aerie_backend_lib(backend, &lib) < 0)
         return NULL;
     Door* d = (Door*)PyType_GenericAlloc(type, 0);
     if (!d)
         return NULL;
-    d->backend = (Backend*)Py_NewRef(backend);
-    /* before any refusal: Door_dealloc destroys it */
+    /* before any refusal: Door_dealloc destroys them */
     pthread_mutex_init(&d->launch_lock, NULL);
     pthread_mutex_init(&d->kept_lock, NULL);
+    if (!(d->records = PyObject_CallNoArgs((PyObject*)&PyBaseObject_Type)))
+        goto fail;
+    /* the Door holds its backend open for as long as it lives: a close is refused meanwhile, so
+     * every function looked up below stays mapped */
+    if (backend_hold((Backend*)backend) < 0)
+        goto fail;
+    d->backend = (Backend*)Py_NewRef(backend);
+    if (!(lib = runtime_library(backend)))
+        goto fail;
 #define X(name)                                                                                    \
     d->fn.name = (__typeof__(&name))ob_runtime_symbol(lib, #name);                                 \
     if (!d->fn.name) {                                                                             \
@@ -768,18 +1032,17 @@ static PyObject* Door_new(PyTypeObject* type, PyObject* args, PyObject* kw)
     struct eg_ctx_settings settings
         = { .struct_size = sizeof settings, .abi_major = EG_DOOR_VERSION_MAJOR };
     if (device != Py_None) {
-        long ordinal = PyLong_AsLong(device);
-        if (ordinal == -1 && PyErr_Occurred())
+        if (arg_i32(device, "device", &settings.device) < 0)
             goto fail;
-        settings.flags  = EG_CTX_DEVICE;
-        settings.device = (int32_t)ordinal;
+        settings.flags = EG_CTX_DEVICE;
     }
-    eg_status st = d->fn.eg_ctx_new(&settings, &d->ctx);
-    if (!d->ctx) {
+    eg_ctx* made = NULL;
+    eg_status st = d->fn.eg_ctx_new(&settings, &made);
+    atomic_store(&d->ctx, made);
+    if (!made) {
         PyErr_SetString(door_errors[EG_FAULT - 1], "the door made no context (out of memory)");
         goto fail;
     }
-    d->backend->live_doors++;
     if (st != EG_OK) {
         door_raise(d, st);
         goto fail;
@@ -792,19 +1055,40 @@ fail:
 
 /* A context frees itself, and what is left of its handles, with its Door; in a forked child
  * that frees host memory only, which is the one call the door allows there. A Door never closes
- * the backend library: its handle belongs to the caller of backend_open. */
+ * the backend library: its handle belongs to the caller of backend_open; the Door's hold on it
+ * ends here, after its context is freed. */
+/* The Door owns counted references (the callables and owners an open recording keeps), so the
+ * collector sees them: a callable or owner that reaches its Door is a cycle it can free. */
+static int Door_traverse(PyObject* o, visitproc visit, void* arg)
+{
+    Door* d = (Door*)o;
+    Py_VISIT(Py_TYPE(o));
+    for (Py_ssize_t i = 0; i < d->recorded.n; i++)
+        Py_VISIT(d->recorded.v[i]);
+    return 0;
+}
+
+static int Door_clear(PyObject* o)
+{
+    keeps_drop(&((Door*)o)->recorded);
+    return 0;
+}
+
 static void Door_dealloc(PyObject* o)
 {
+    PyObject_GC_UnTrack(o);
     PyTypeObject* t = Py_TYPE(o);
     Door* d         = (Door*)o;
     door_free_context(d);
-    Py_XDECREF((PyObject*)d->backend);
+    if (d->backend) {
+        backend_unhold(d->backend);
+        Py_DECREF((PyObject*)d->backend);
+    }
     pthread_mutex_destroy(&d->launch_lock);
     pthread_mutex_destroy(&d->kept_lock);
-    free(d->recorded);
-    Py_XDECREF(d->kept_type);
-    Py_XDECREF(d->kept_value);
-    Py_XDECREF(d->kept_traceback);
+    keeps_drop(&d->recorded);
+    Py_XDECREF(d->kept);
+    Py_XDECREF(d->records);
     ((freefunc)PyType_GetSlot(t, Py_tp_free))(o);
     Py_DECREF((PyObject*)t);
 }
@@ -814,13 +1098,22 @@ static PyObject* m_ctx_free(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, ""))
         return NULL;
+    if (!count_close(&d->ctx_users)) {
+        PyErr_SetString(
+            PyExc_ValueError, "the context is in use by a call; free it after the call returns");
+        return NULL;
+    }
     if (!count_close(&d->recipes)) {
+        /* no call held the context, so none saw it closed but a call racing this refusal */
+        atomic_store(&d->ctx_users, 0);
         PyErr_SetString(PyExc_ValueError, "the context serves launch recipes; free them first");
         return NULL;
     }
     /* with a DLPack export outstanding the door only closes the context; the pointer is not used
      * again either way */
     door_free_context(d);
+    keeps_drop(&d->recorded);
+    d->recording = 0;
     Py_RETURN_NONE;
 }
 
@@ -843,7 +1136,8 @@ static PyObject* m_error(PyObject* self, PyObject* args)
     return res;
 }
 
-/* ctx_info(): the door's eg_ctx_info as a dict, member by member under the struct's own names.
+/* ctx_info(): the door's eg_ctx_info as a dict, member by member under the struct's own names;
+ * `platform` is the array framework's word for the context's arrays, the door's to state.
  * The weight_ members state the class key the dispatch weights were looked up by and the row
  * taken (-1: the built-in row); they are read-only facts of the context. */
 static PyObject* m_ctx_info(PyObject* self, PyObject* args)
@@ -854,12 +1148,12 @@ static PyObject* m_ctx_info(PyObject* self, PyObject* args)
         return NULL;
     if (door_check(d, WITHOUT_GIL(d->fn.eg_ctx_info(d->ctx, &info))) < 0)
         return NULL;
-    return Py_BuildValue("{s:I,s:i,s:K,s:i,s:i,s:L,s:i,s:i,s:i,s:i,s:i}", "abi_major",
+    return Py_BuildValue("{s:I,s:i,s:K,s:i,s:i,s:L,s:i,s:i,s:i,s:i,s:i,s:s}", "abi_major",
         info.abi_major, "device", info.device, "capabilities",
         (unsigned long long)info.capabilities, "host_threads", info.host_threads, "device_type",
         info.device_type, "stream", (long long)info.stream, "weight_vendor", info.weight_vendor,
         "weight_family", info.weight_family, "weight_model", info.weight_model, "weight_row",
-        info.weight_row, "member", info.member);
+        info.weight_row, "member", info.member, "platform", info.platform);
 }
 
 static PyObject* m_host_threads(PyObject* self, PyObject* args)
@@ -1083,7 +1377,8 @@ static PyObject* tuple_of_int64(const int64_t* values, int32_t count)
     return tuple;
 }
 
-/* array_layout(array): what the array's DLPack tensor states, without taking it: `data` (the
+/* array_layout(array[, stream]): what the array's DLPack tensor states, without taking it,
+ * the array asked to export itself with `stream` when one is given: `data` (the
  * address of the first element: the tensor's pointer plus its byte offset), `shape`,
  * `strides` in elements (None when the array is compact in C order), `dtype` as (code, bits,
  * lanes), `device` as (type, id) and `read_only` (False for a tensor from before DLPack 1.0,
@@ -1092,10 +1387,11 @@ static PyObject* m_array_layout(PyObject* self, PyObject* args)
 {
     (void)self;
     PyObject* array;
-    if (!PyArg_ParseTuple(args, "O", &array))
+    PyObject* stream = Py_None;
+    if (!PyArg_ParseTuple(args, "O|O", &array, &stream))
         return NULL;
     Offer offer;
-    if (offer_open(array, Py_None, &offer) < 0)
+    if (offer_open(array, stream, &offer) < 0)
         return NULL;
     const struct DLManagedTensorVersioned* tensor = offer.tensor;
     const DLTensor* t                             = &tensor->dl_tensor;
@@ -1136,9 +1432,9 @@ static PyObject* m_plan_new(PyObject* self, PyObject* args, PyObject* kw)
     Py_ssize_t n_base, n_count;
     if (handle_ptr(d, ounit, KIND_UNIT, &unit) < 0)
         return NULL;
-    if (seq_ints(obase, sizeof(int64_t), &base, &n_base) < 0)
+    if (seq_ints(obase, "base", sizeof(int64_t), &base, &n_base) < 0)
         return NULL;
-    if (seq_ints(ocount, sizeof(int64_t), &count, &n_count) < 0) {
+    if (seq_ints(ocount, "count", sizeof(int64_t), &count, &n_count) < 0) {
         PyMem_Free(base);
         return NULL;
     }
@@ -1192,6 +1488,231 @@ static PyObject* m_bind(PyObject* self, PyObject* args, PyObject* kw)
     Py_RETURN_NONE;
 }
 
+/* ---- the arrays of a bind, wrapped and bound in one crossing ------------------------------- */
+
+/* The arrays of one call: the arrays held, the planes made over them (the call's own reference to
+ * each), the slots and uniforms they are bound with, the number each states for the sample count,
+ * and the place they sit on. */
+typedef struct {
+    Bind bind;
+    PyObject* held;
+    Py_ssize_t n;
+    int64_t* leads;
+    int device_type;
+    int device_id;
+} ArrayBind;
+
+/* The call's own reference to each plane, dropped: what was bound is held by the plan. */
+static void arrays_close(Door* d, ArrayBind* a)
+{
+    for (Py_ssize_t i = 0; i < a->n && a->bind.planes; ++i)
+        if (a->bind.planes[i])
+            (void)WITHOUT_GIL(d->fn.eg_plane_free(d->ctx, a->bind.planes[i]));
+    bind_free(&a->bind);
+    PyMem_Free(a->leads);
+    Py_XDECREF(a->held);
+    *a = (ArrayBind){ 0 };
+}
+
+/* Wraps array `i` once (its export is read once, and its leading extent and place with it); the
+ * place of array 0 is the place of the bind. */
+static int arrays_wrap_one(Door* d, ArrayBind* a, PyObject* stream, Py_ssize_t i)
+{
+    Offer offer;
+    if (offer_open(PyTuple_GetItem(a->held, i), stream, &offer) < 0)
+        return -1;
+    const DLTensor* t = &offer.tensor->dl_tensor;
+    if (i == 0) {
+        a->device_type = (int)t->device.device_type;
+        a->device_id   = (int)t->device.device_id;
+    } else if ((int)t->device.device_type != a->device_type
+        || (int)t->device.device_id != a->device_id) {
+        PyErr_Format(PyExc_ValueError,
+            "the arrays of a bind sit on one place: array %zd is on (%d, %d), array 0 on (%d, %d)",
+            i, (int)t->device.device_type, (int)t->device.device_id, a->device_type, a->device_id);
+        offer_close(&offer, 0);
+        return -1;
+    }
+    a->leads[i]     = t->ndim > 0 ? t->shape[0] : -1;
+    eg_plane* plane = NULL;
+    const int taken
+        = door_check(d, WITHOUT_GIL(d->fn.eg_plane_wrap(d->ctx, offer.tensor, &plane))) == 0;
+    offer_close(&offer, taken);
+    if (!taken)
+        return -1;
+    a->bind.planes[i] = plane;
+    return 0;
+}
+
+/* Reads the call's sequences and wraps each array; 0, or -1 with the exception raised and
+ * nothing held. `slots` and `arrays` pair up. */
+static int arrays_open(Door* d, ArrayBind* a, PyObject* sequences[4], PyObject* stream)
+{
+    PyObject *slots = sequences[0], *arrays = sequences[1];
+    Bind* b = &a->bind;
+    Py_ssize_t n_slots, n_uslots, n_uvalues = 0;
+    *a      = (ArrayBind){ 0 };
+    a->held = PySequence_Tuple(arrays);
+    if (!a->held)
+        return -1;
+    a->n = PyTuple_Size(a->held);
+    if (seq_ints(slots, "slots", sizeof(int32_t), &b->plane_slots, &n_slots) < 0
+        || seq_ints(sequences[2], "uniform_slots", sizeof(int32_t), &b->uniform_slots, &n_uslots)
+            < 0)
+        goto fail;
+    if (sequences[3] != NULL && sequences[3] != Py_None
+        && (n_uvalues = PySequence_Size(sequences[3])) < 0)
+        goto fail;
+    if (n_slots != a->n || n_uslots != n_uvalues) {
+        PyErr_SetString(PyExc_ValueError, "slots and the values they name must have one length");
+        goto fail;
+    }
+    b->planes = PyMem_Calloc((size_t)a->n + 1, sizeof *b->planes);
+    a->leads  = PyMem_Calloc((size_t)a->n + 1, sizeof *a->leads);
+    if (!b->planes || !a->leads) {
+        PyErr_NoMemory();
+        goto fail;
+    }
+    if (bind_uniforms(sequences[3], b, n_uvalues) < 0)
+        goto fail;
+    for (Py_ssize_t i = 0; i < a->n; ++i)
+        if (arrays_wrap_one(d, a, stream, i) < 0)
+            goto fail;
+    b->desc = (struct eg_bind_desc){ .struct_size = sizeof b->desc,
+        .n_planes                                 = (int32_t)a->n,
+        .n_uniforms                               = (int32_t)n_uvalues,
+        .plane_slots                              = b->plane_slots,
+        .planes                                   = (eg_plane* const*)b->planes,
+        .uniform_slots                            = b->uniform_slots,
+        .uniform_kinds                            = b->uniform_kinds,
+        .uniform_values                           = b->uniform_values };
+    return 0;
+fail:
+    arrays_close(d, a);
+    return -1;
+}
+
+/* The sample count the arrays at `votes` state alike (the leading extent of each); 0 with `count`
+ * set, or -1 with a refusal raised when none is named, one is not an array of the bind, or two
+ * differ. */
+static int arrays_count(const ArrayBind* a, PyObject* votes, int64_t* count)
+{
+    void* at        = NULL;
+    Py_ssize_t m    = 0;
+    const char* why = "n_samples is -1: name the arrays that vote on the sample count";
+    if (votes == NULL || votes == Py_None) {
+        PyErr_SetString(PyExc_ValueError, why);
+        return -1;
+    }
+    if (seq_ints(votes, "votes", sizeof(int32_t), &at, &m) < 0)
+        return -1;
+    int status = 0;
+    if (m == 0) {
+        PyErr_SetString(PyExc_ValueError, why);
+        status = -1;
+    }
+    for (Py_ssize_t k = 0; k < m && status == 0; ++k) {
+        const int32_t index = ((const int32_t*)at)[k];
+        if (index < 0 || index >= a->n) {
+            PyErr_Format(PyExc_ValueError, "votes: array %d of %zd", (int)index, a->n);
+            status = -1;
+        } else if (k == 0) {
+            *count = a->leads[index];
+        } else if (a->leads[index] != *count) {
+            PyErr_Format(PyExc_ValueError,
+                "the arrays of a bind state different sample counts: array %d has %lld, array %d "
+                "has "
+                "%lld",
+                (int)((const int32_t*)at)[0], (long long)*count, (int)index,
+                (long long)a->leads[index]);
+            status = -1;
+        }
+    }
+    PyMem_Free(at);
+    return status;
+}
+
+/* The plan's sample count: `n_samples` as given, or -1 for the count the arrays at `votes` state
+ * (votes beside a given count are refused: they would be ignored). */
+static int plan_count(const ArrayBind* a, long long n_samples, PyObject* votes, int64_t* count)
+{
+    *count = n_samples;
+    if (n_samples == -1)
+        return arrays_count(a, votes, count);
+    if (votes != NULL && votes != Py_None) {
+        PyErr_SetString(PyExc_ValueError,
+            "votes name the arrays that state the count: give n_samples -1 with them");
+        return -1;
+    }
+    return 0;
+}
+
+/* bind_arrays(plan, slots, arrays, uniform_slots=None, uniform_values=None, stream=None): wraps
+ * each array once and binds them (and the uniforms) in one crossing; the plan holds the planes.
+ * Answers the place the arrays sit on, (device type, device id). */
+static PyObject* m_bind_arrays(PyObject* self, PyObject* args, PyObject* kw)
+{
+    static char* names[]
+        = { "plan", "slots", "arrays", "uniform_slots", "uniform_values", "stream", NULL };
+    Door* d = (Door*)self;
+    PyObject *oplan, *stream = Py_None, *sequences[4] = { NULL, NULL, NULL, NULL };
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OOO|OOO", names, &oplan, &sequences[0],
+            &sequences[1], &sequences[2], &sequences[3], &stream)
+        || !door_ready(d))
+        return NULL;
+    void* plan;
+    ArrayBind a;
+    PyObject* res = NULL;
+    if (handle_ptr(d, oplan, KIND_PLAN, &plan) == 0 && arrays_open(d, &a, sequences, stream) == 0) {
+        if (door_check(d, WITHOUT_GIL(d->fn.eg_bind(d->ctx, plan, &a.bind.desc))) == 0)
+            res = Py_BuildValue("(ii)", a.device_type, a.device_id);
+        arrays_close(d, &a);
+    }
+    return res;
+}
+
+/* plan_bind(unit, structure, policy, n_samples, slots, arrays, uniform_slots=None,
+ * uniform_values=None, stream=None, votes=None): a plan over the unit with the arrays bound, in one
+ * crossing. `n_samples` is the plan's count, or -1: the count the arrays at `votes` state. Answers
+ * (plan, n_samples, device type, device id). */
+static PyObject* m_plan_bind(PyObject* self, PyObject* args, PyObject* kw)
+{
+    static char* names[] = { "unit", "structure", "policy", "n_samples", "slots", "arrays",
+        "uniform_slots", "uniform_values", "stream", "votes", NULL };
+    Door* d              = (Door*)self;
+    PyObject *ounit, *stream = Py_None, *votes = NULL, *sequences[4] = { NULL, NULL, NULL, NULL };
+    int structure, policy;
+    long long n_samples;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OiiLOO|OOOO", names, &ounit, &structure, &policy,
+            &n_samples, &sequences[0], &sequences[1], &sequences[2], &sequences[3], &stream, &votes)
+        || !door_ready(d))
+        return NULL;
+    void* unit;
+    ArrayBind a;
+    PyObject* res = NULL;
+    if (handle_ptr(d, ounit, KIND_UNIT, &unit) < 0 || arrays_open(d, &a, sequences, stream) < 0)
+        return NULL;
+    int64_t count;
+    if (plan_count(&a, n_samples, votes, &count) == 0) {
+        eg_plan* plan            = NULL;
+        struct eg_plan_desc desc = { .struct_size = sizeof desc,
+            .unit                                 = unit,
+            .structure                            = structure,
+            .policy                               = policy,
+            .n_samples                            = count };
+        if (door_check(d, WITHOUT_GIL(d->fn.eg_plan_new(d->ctx, &desc, &plan))) == 0) {
+            PyObject* handle = NULL;
+            if (door_check(d, WITHOUT_GIL(d->fn.eg_bind(d->ctx, plan, &a.bind.desc))) == 0
+                && (handle = handle_make(d, KIND_PLAN, plan)) != NULL)
+                res = Py_BuildValue("(NLii)", handle, (long long)count, a.device_type, a.device_id);
+            if (!handle)
+                (void)WITHOUT_GIL(d->fn.eg_plan_free(d->ctx, plan));
+        }
+    }
+    arrays_close(d, &a);
+    return res;
+}
+
 /* unbind(plan, slots): drops the planes of the named slots; every refusal is the door's. */
 static PyObject* m_unbind(PyObject* self, PyObject* args)
 {
@@ -1207,7 +1728,7 @@ static PyObject* m_unbind(PyObject* self, PyObject* args)
     void* slots;
     Py_ssize_t n;
     if (handle_ptr(d, oplan, KIND_PLAN, &plan) < 0
-        || seq_ints(oslots, sizeof(int32_t), &slots, &n) < 0)
+        || seq_ints(oslots, "slots", sizeof(int32_t), &slots, &n) < 0)
         return NULL;
     int bad = door_check(d, WITHOUT_GIL(d->fn.eg_plan_unbind(d->ctx, plan, (int32_t)n, slots))) < 0;
     PyMem_Free(slots);
@@ -1226,7 +1747,7 @@ static PyObject* m_clear(PyObject* self, PyObject* args)
     void* slots;
     Py_ssize_t n;
     if (handle_ptr(d, oplan, KIND_PLAN, &plan) < 0
-        || seq_ints(oslots, sizeof(int32_t), &slots, &n) < 0)
+        || seq_ints(oslots, "slots", sizeof(int32_t), &slots, &n) < 0)
         return NULL;
     int bad = door_check(d, WITHOUT_GIL(d->fn.eg_clear(d->ctx, plan, (int32_t)n, slots))) < 0;
     PyMem_Free(slots);
@@ -1239,16 +1760,13 @@ static PyObject* m_set_count(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
     PyObject* oplan;
-    unsigned long count;
+    PyObject* ocount;
+    uint32_t count;
     void* plan;
-    if (!PyArg_ParseTuple(args, "Ok", &oplan, &count) || !door_ready(d)
-        || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
+    if (!PyArg_ParseTuple(args, "OO", &oplan, &ocount) || arg_u32(ocount, "count", &count) < 0
+        || !door_ready(d) || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
         return NULL;
-    if (count > UINT32_MAX) {
-        PyErr_SetString(PyExc_OverflowError, "a count does not fit 32 bits");
-        return NULL;
-    }
-    if (door_check(d, WITHOUT_GIL(d->fn.eg_set_count(d->ctx, plan, (uint32_t)count))) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_set_count(d->ctx, plan, count))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -1275,17 +1793,13 @@ static PyObject* m_launch_block(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     PyObject* oplan;
     void* plan;
-    unsigned long block;
+    PyObject* oblock;
+    uint32_t block;
     uint64_t tiles = 0;
-    if (!PyArg_ParseTuple(args, "Ok", &oplan, &block) || !door_ready(d)
-        || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
+    if (!PyArg_ParseTuple(args, "OO", &oplan, &oblock) || arg_u32(oblock, "block", &block) < 0
+        || !door_ready(d) || handle_ptr(d, oplan, KIND_PLAN, &plan) < 0)
         return NULL;
-    if (block > UINT32_MAX) {
-        PyErr_SetString(PyExc_OverflowError, "block does not fit 32 bits");
-        return NULL;
-    }
-    if (door_check(d, WITHOUT_GIL(d->fn.eg_launch_block(d->ctx, plan, (uint32_t)block, &tiles)))
-        < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_launch_block(d->ctx, plan, block, &tiles))) < 0)
         return NULL;
     return PyLong_FromUnsignedLongLong(tiles);
 }
@@ -1361,43 +1875,54 @@ static PyObject* m_plan_device_capacity(PyObject* self, PyObject* args)
  * steps=None): the fields of eg_runner_desc, a field left out being its zero. `steps` is a sequence
  * of (graph, before_plan) pairs, passed as given: the door checks their order and the
  * recorded-runner rules. */
-static int seq_steps(Door* d, PyObject* osteps, struct eg_step_graph** out, Py_ssize_t* n)
+static int seq_steps(
+    Door* d, PyObject* osteps, struct eg_step_graph** out, Py_ssize_t* n, PyObject*** graphs)
 {
-    *out = NULL;
-    *n   = 0;
+    *out    = NULL;
+    *n      = 0;
+    *graphs = NULL;
     if (osteps == NULL || osteps == Py_None)
         return 0;
     Py_ssize_t count = PySequence_Size(osteps);
     if (count < 0)
         return -1;
     struct eg_step_graph* steps = PyMem_Malloc(((size_t)count + 1) * sizeof *steps);
-    if (steps == NULL) {
+    PyObject** held             = PyMem_Calloc((size_t)count + 1, sizeof *held);
+    if (steps == NULL || held == NULL) {
+        PyMem_Free(steps);
+        PyMem_Free(held);
         PyErr_NoMemory();
         return -1;
     }
     for (Py_ssize_t i = 0; i < count; i++) {
         PyObject* pair = PySequence_GetItem(osteps, i);
         void* graph    = NULL;
-        long before    = 0;
+        int32_t before = 0;
         int ok         = pair != NULL && PyTuple_Check(pair) && PyTuple_Size(pair) == 2;
         if (pair != NULL && !ok)
             PyErr_SetString(PyExc_TypeError, "each step is a (graph, before_plan) pair");
         ok = ok && handle_ptr(d, PyTuple_GetItem(pair, 0), KIND_GRAPH, &graph) == 0;
+        ok = ok && arg_i32(PyTuple_GetItem(pair, 1), "before_plan", &before) == 0;
         if (ok) {
-            before = PyLong_AsLong(PyTuple_GetItem(pair, 1));
-            ok     = !(before == -1 && PyErr_Occurred());
+            held[i] = PyTuple_GetItem(pair, 0);
+            Py_INCREF(
+                held[i]); /* this one read of the sequence is the only one: see m_runner_new */
         }
         Py_XDECREF(pair);
         if (!ok) {
+            for (Py_ssize_t j = 0; j < i; j++)
+                Py_DECREF(held[j]);
             PyMem_Free(steps);
+            PyMem_Free(held);
             return -1;
         }
         steps[i] = (struct eg_step_graph){
             .struct_size = sizeof steps[i], .graph = graph, .before_plan = (int32_t)before
         };
     }
-    *out = steps;
-    *n   = count;
+    *out    = steps;
+    *n      = count;
+    *graphs = held;
     return 0;
 }
 
@@ -1407,26 +1932,29 @@ static PyObject* m_runner_new(PyObject* self, PyObject* args, PyObject* kw)
         "every", "window", "memory_budget", "reorder_theta", "steps_reverse", "events",
         "on_no_event", "steps", NULL };
     Door* d              = (Door*)self;
-    PyObject *oplans, *oroles = NULL, *ounits = NULL, *osteps = NULL;
-    unsigned int flags = 0;
+    PyObject *oplans, *oroles = NULL, *ounits = NULL, *osteps = NULL, *oflags = NULL,
+                      *obudget = NULL;
+    uint32_t flags             = 0;
     long long max_steps, every = 0, window = 0;
-    unsigned long long budget = 0;
-    double theta              = 0.0;
+    uint64_t budget   = 0;
+    double theta      = 0.0;
     int steps_reverse = 0, events = 0, on_no_event = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "OL|IOOLLKdiiiO", names, &oplans, &max_steps, &flags,
-            &oroles, &ounits, &every, &window, &budget, &theta, &steps_reverse, &events,
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OL|OOOLLOdiiiO", names, &oplans, &max_steps,
+            &oflags, &oroles, &ounits, &every, &window, &obudget, &theta, &steps_reverse, &events,
             &on_no_event, &osteps)
-        || !door_ready(d))
+        || (oflags && arg_u32(oflags, "flags", &flags) < 0)
+        || (obudget && arg_size(obudget, "memory_budget", &budget) < 0) || !door_ready(d))
         return NULL;
     void **plans = NULL, **units = NULL;
     struct eg_step_graph* steps = NULL;
     void* roles                 = NULL;
     Py_ssize_t n_plans, n_units, n_roles, n_steps;
-    PyObject* res = NULL;
+    PyObject** step_handles = NULL;
+    PyObject* res           = NULL;
     if (seq_handles(d, oplans, KIND_PLAN, &plans, &n_plans) < 0
         || seq_handles(d, ounits, KIND_UNIT, &units, &n_units) < 0
-        || seq_ints(oroles, sizeof(int32_t), &roles, &n_roles) < 0
-        || seq_steps(d, osteps, &steps, &n_steps) < 0)
+        || seq_ints(oroles, "derived_roles", sizeof(int32_t), &roles, &n_roles) < 0
+        || seq_steps(d, osteps, &steps, &n_steps, &step_handles) < 0)
         goto done;
     if (n_roles != n_units) {
         PyErr_SetString(PyExc_ValueError, "derived_roles and derived_units must have one length");
@@ -1450,9 +1978,24 @@ static PyObject* m_runner_new(PyObject* self, PyObject* args, PyObject* kw)
         .step_graphs                            = steps,
         .n_step_graphs                          = (int32_t)n_steps };
     eg_runner* runner          = NULL;
-    if (door_check(d, WITHOUT_GIL(d->fn.eg_runner_new(d->ctx, &desc, &runner))) == 0)
-        res = handle_make(d, KIND_RUNNER, runner);
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_runner_new(d->ctx, &desc, &runner))) == 0) {
+        /* the runner can run the nodes of its step graphs: it keeps their callables, taken from the
+         * handles the one read of `steps` validated */
+        Keeps keeps = { NULL, 0 };
+        int bad     = 0;
+        for (Py_ssize_t i = 0; !bad && i < n_steps; i++)
+            bad = keeps_copy(&keeps, (Handle*)step_handles[i]) < 0;
+        if (bad) {
+            keeps_drop(&keeps);
+            WITHOUT_GIL(d->fn.eg_runner_free(d->ctx, runner));
+        } else {
+            res = handle_make_keeping(d, KIND_RUNNER, runner, keeps);
+        }
+    }
 done:
+    for (Py_ssize_t i = 0; step_handles && i < n_steps; i++)
+        Py_DECREF(step_handles[i]);
+    PyMem_Free(step_handles);
     PyMem_Free(plans);
     PyMem_Free(units);
     PyMem_Free(roles);
@@ -1540,7 +2083,13 @@ static PyObject* m_runner_graph(PyObject* self, PyObject* args)
         return NULL;
     if (door_check(d, WITHOUT_GIL(d->fn.eg_runner_graph(d->ctx, runner, &graph))) < 0)
         return NULL;
-    return handle_make(d, KIND_GRAPH, graph);
+    /* one run of the runner replays its step graphs' nodes: the graph keeps what the runner does */
+    Keeps keeps = { NULL, 0 };
+    if (keeps_copy(&keeps, (Handle*)orunner) < 0) {
+        WITHOUT_GIL(d->fn.eg_graph_free(d->ctx, graph));
+        return NULL;
+    }
+    return handle_make_keeping(d, KIND_GRAPH, graph, keeps);
 }
 
 /* A pair (slots, planes) as the cotangent or gradient binding of a reverse. */
@@ -1579,18 +2128,18 @@ static PyObject* m_reverse(PyObject* self, PyObject* args)
 
 /* ---- graph operations and recording -------------------------------------------------------- */
 
-/* reduce(source, out, op, policy, comp=None, flags=0, index=None): index receives the lane of a min
- * or max. */
+/* reduce(source, out, op, policy, comp=None, flags=0, index=None): index receives the sample of a
+ * min or max. */
 static PyObject* m_reduce(PyObject* self, PyObject* args, PyObject* kw)
 {
     static char* names[] = { "source", "out", "op", "policy", "comp", "flags", "index", NULL };
     Door* d              = (Door*)self;
-    PyObject *osource, *oout, *ocomp = Py_None, *oindex = Py_None;
+    PyObject *osource, *oout, *ocomp = Py_None, *oindex = Py_None, *oflags = NULL;
     int op, policy;
-    unsigned int flags = 0;
+    uint32_t flags = 0;
     if (!PyArg_ParseTupleAndKeywords(
-            args, kw, "OOii|OIO", names, &osource, &oout, &op, &policy, &ocomp, &flags, &oindex)
-        || !door_ready(d))
+            args, kw, "OOii|OOO", names, &osource, &oout, &op, &policy, &ocomp, &oflags, &oindex)
+        || (oflags && arg_u32(oflags, "flags", &flags) < 0) || !door_ready(d))
         return NULL;
     void *source, *out, *comp, *index;
     if (handle_ptr(d, osource, KIND_PLANE, &source) < 0 || handle_ptr(d, oout, KIND_PLANE, &out) < 0
@@ -1611,17 +2160,17 @@ static PyObject* m_reduce(PyObject* self, PyObject* args, PyObject* kw)
 }
 
 /* scan(source, out, op, flags=0, index=None): the running sum, minimum or maximum of source into
- * out; index receives the running winner's lane of a min or max. */
+ * out; index receives the running winner's sample of a min or max. */
 static PyObject* m_scan(PyObject* self, PyObject* args, PyObject* kw)
 {
     static char* names[] = { "source", "out", "op", "flags", "index", NULL };
     Door* d              = (Door*)self;
-    PyObject *osource, *oout, *oindex = Py_None;
+    PyObject *osource, *oout, *oindex = Py_None, *oflags = NULL;
     int op;
-    unsigned int flags = 0;
+    uint32_t flags = 0;
     if (!PyArg_ParseTupleAndKeywords(
-            args, kw, "OOi|IO", names, &osource, &oout, &op, &flags, &oindex)
-        || !door_ready(d))
+            args, kw, "OOi|OO", names, &osource, &oout, &op, &oflags, &oindex)
+        || (oflags && arg_u32(oflags, "flags", &flags) < 0) || !door_ready(d))
         return NULL;
     void *source, *out, *index;
     if (handle_ptr(d, osource, KIND_PLANE, &source) < 0 || handle_ptr(d, oout, KIND_PLANE, &out) < 0
@@ -1638,7 +2187,7 @@ static PyObject* m_scan(PyObject* self, PyObject* args, PyObject* kw)
     Py_RETURN_NONE;
 }
 
-/* compact(keep, kept, count): the ascending lanes a bool plane keeps into kept, and their number
+/* compact(keep, kept, count): the ascending samples a bool plane keeps into kept, and their number
  * into count. */
 static PyObject* m_compact(PyObject* self, PyObject* args)
 {
@@ -1657,8 +2206,8 @@ static PyObject* m_compact(PyObject* self, PyObject* args)
     Py_RETURN_NONE;
 }
 
-/* order_by_key(keys, order, starts, bound): the stable permutation of the lanes by integer key into
- * order, and the first place of each key into starts. */
+/* order_by_key(keys, order, starts, bound): the stable permutation of the samples by integer key
+ * into order, and the first place of each key into starts. */
 static PyObject* m_order_by_key(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
@@ -1735,15 +2284,31 @@ static PyObject* m_copy(PyObject* self, PyObject* args)
     Py_RETURN_NONE;
 }
 
+/* 1 when no recording is open or the calling thread began it; else 0 with the refusal of `call`
+ * raised. A recording is one thread's, open until its end or abort has returned from the door and
+ * its keeps have moved or dropped: another thread's node could otherwise land in a recording begun
+ * after the one that kept its owner had ended. Read in the records section. */
+static int recording_owned(Door* d, const char* call)
+{
+    if (!d->recording || d->recording_thread == PyThread_get_thread_ident())
+        return 1;
+    PyErr_Format(PyExc_RuntimeError,
+        "%s: a recording is ended, aborted and added to by the thread that began it", call);
+    return 0;
+}
+
 static PyObject* m_record_abort(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
-    if (!PyArg_ParseTuple(args, "") || !door_ready(d))
+    if (!PyArg_ParseTuple(args, "") || !door_ready(d) || !recording_owned(d, "record_abort"))
         return NULL;
-    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_abort(d->ctx))) < 0)
+    /* whatever the door answers: a recording a failed record_end closed door-side is refused here
+     * as not open, and the binding's own record of it ends all the same */
+    int refused = door_check(d, WITHOUT_GIL(d->fn.eg_record_abort(d->ctx))) < 0;
+    keeps_drop(&d->recorded);
+    d->recording = 0;
+    if (refused)
         return NULL;
-    d->recording  = 0;
-    d->n_recorded = 0;
     Py_RETURN_NONE;
 }
 
@@ -1752,10 +2317,19 @@ static PyObject* m_record_begin(PyObject* self, PyObject* args)
     Door* d = (Door*)self;
     if (!PyArg_ParseTuple(args, "") || !door_ready(d))
         return NULL;
+    /* A recording stays open until its end or abort has returned from the door: another thread's
+     * begin in that span would open a recording whose state the returning call then clears. It is
+     * refused as the door refuses a second recording, so threads that take turns on one door retry
+     * on the one refusal they know. */
+    if (d->recording && d->recording_thread != PyThread_get_thread_ident()) {
+        PyErr_SetString(door_errors[EG_BAD_REQUEST - 1], "eg_record_begin: already recording");
+        return NULL;
+    }
     if (door_check(d, WITHOUT_GIL(d->fn.eg_record_begin(d->ctx))) < 0)
         return NULL;
-    d->recording  = 1;
-    d->n_recorded = 0;
+    d->recording        = 1;
+    d->recording_thread = PyThread_get_thread_ident();
+    keeps_drop(&d->recorded);
     Py_RETURN_NONE;
 }
 
@@ -1907,21 +2481,32 @@ static int seq_plane_pairs(Door* d, PyObject* seq, void*** a, void*** b, Py_ssiz
     return rc;
 }
 
-/* The handle of the graph a recording ended in. It shows the callables of the host nodes the
- * recording called to the garbage collector, unless another handle already does. */
+/* The handle of the graph a recording ended in. It takes over the callables of every host node the
+ * recording called, since the door can run them through it. */
 static PyObject* graph_made(Door* d, eg_graph* graph)
 {
-    PyObject* handle = handle_make(d, KIND_GRAPH, graph);
-    int bad          = handle == NULL;
-    for (Py_ssize_t i = 0; !bad && i < d->n_recorded; i++)
-        bad = graph_takes((Handle*)handle, d->recorded[i]) < 0;
-    d->recording  = 0;
-    d->n_recorded = 0;
-    if (bad) {
-        Py_CLEAR(handle);
-        WITHOUT_GIL(d->fn.eg_graph_free(d->ctx, graph));
-    }
+    Keeps keeps      = d->recorded;
+    d->recorded      = (Keeps){ NULL, 0 };
+    PyObject* handle = handle_make_keeping(d, KIND_GRAPH, graph, keeps);
+    d->recording     = 0; /* only once the keeps have moved to the graph or dropped */
     return handle;
+}
+
+/* What record_end answers for the door's status `st`: the graph, or the refusal raised. A refusal
+ * leaves the recording open; a FAULT has ended it with no graph, so its keeps drop (after the door
+ * ended its use of them, and with the reason already taken). */
+static PyObject* record_end_answer(Door* d, eg_status st, eg_graph* graph)
+{
+    if (st == EG_OK)
+        return graph_made(d, graph);
+    door_raise(d, st);
+    if (st == EG_FAULT) {
+        PyObject* raised = PyErr_GetRaisedException();
+        keeps_drop(&d->recorded);
+        d->recording = 0;
+        PyErr_SetRaisedException(raised);
+    }
+    return NULL;
 }
 
 /* record_end(diff=None, constants=()): the graph that replays the recording. diff is a sequence of
@@ -1933,7 +2518,8 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
     eg_graph* graph      = NULL;
     PyObject* odiff      = Py_None;
     PyObject* oconstants = Py_None;
-    if (!PyArg_ParseTuple(args, "|OO", &odiff, &oconstants) || !door_ready(d))
+    if (!PyArg_ParseTuple(args, "|OO", &odiff, &oconstants) || !door_ready(d)
+        || !recording_owned(d, "record_end"))
         return NULL;
     if (odiff == Py_None && oconstants != Py_None) {
         PyErr_SetString(PyExc_TypeError,
@@ -1941,9 +2527,8 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
         return NULL;
     }
     if (odiff == Py_None) {
-        if (door_check(d, WITHOUT_GIL(d->fn.eg_record_end(d->ctx, NULL, &graph))) < 0)
-            return NULL;
-        return graph_made(d, graph);
+        eg_status st = WITHOUT_GIL(d->fn.eg_record_end(d->ctx, NULL, &graph));
+        return record_end_answer(d, st, graph);
     }
     PyObject* t = PySequence_Tuple(odiff);
     if (!t)
@@ -1965,17 +2550,16 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
         return PyErr_NoMemory();
     }
     for (Py_ssize_t i = 0; i < n_constants; i++) {
-        long ordinal = PyLong_AsLong(PyTuple_GetItem(tc, i));
-        if ((ordinal == -1 && PyErr_Occurred()) || ordinal < INT32_MIN || ordinal > INT32_MAX) {
-            if (!PyErr_Occurred())
-                PyErr_SetString(PyExc_OverflowError, "a launch ordinal does not fit 32 bits");
+        char name[48];
+        snprintf(name, sizeof name, "constants[%zd]", i);
+        if (arg_i32(PyTuple_GetItem(tc, i), name, &constants[i]) < 0)
             goto fail;
-        }
-        constants[i] = (int32_t)ordinal;
     }
     for (Py_ssize_t i = 0; i < n; i++) {
-        PyObject* pair = PySequence_Tuple(PyTuple_GetItem(t, i));
-        long ordinal   = -1;
+        PyObject* pair  = PySequence_Tuple(PyTuple_GetItem(t, i));
+        int32_t ordinal = -1;
+        char name[48];
+        snprintf(name, sizeof name, "diff[%zd]", i);
         if (!pair)
             goto fail;
         if (PyTuple_Size(pair) != 2) {
@@ -1983,14 +2567,11 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
             Py_DECREF(pair);
             goto fail;
         }
-        ordinal = PyLong_AsLong(PyTuple_GetItem(pair, 0));
-        if ((ordinal == -1 && PyErr_Occurred()) || ordinal < INT32_MIN || ordinal > INT32_MAX) {
-            if (!PyErr_Occurred())
-                PyErr_SetString(PyExc_OverflowError, "a launch ordinal does not fit 32 bits");
+        if (arg_i32(PyTuple_GetItem(pair, 0), name, &ordinal) < 0) {
             Py_DECREF(pair);
             goto fail;
         }
-        vjp[i] = (struct eg_node_vjp){ .struct_size = sizeof vjp[i], .launch = (int32_t)ordinal };
+        vjp[i] = (struct eg_node_vjp){ .struct_size = sizeof vjp[i], .launch = ordinal };
         void* unit;
         int bad = handle_ptr(d, PyTuple_GetItem(pair, 1), KIND_UNIT, &unit) < 0;
         Py_DECREF(pair);
@@ -2004,12 +2585,12 @@ static PyObject* m_record_end(PyObject* self, PyObject* args)
         .vjps                                       = vjp,
         .n_constants                                = (int32_t)n_constants,
         .constants                                  = constants };
-    int bad = door_check(d, WITHOUT_GIL(d->fn.eg_record_end(d->ctx, &desc, &graph))) < 0;
+    eg_status st                   = WITHOUT_GIL(d->fn.eg_record_end(d->ctx, &desc, &graph));
     PyMem_Free(vjp);
     PyMem_Free(constants);
     Py_DECREF(t);
     Py_DECREF(tc);
-    return bad ? NULL : graph_made(d, graph);
+    return record_end_answer(d, st, graph);
 fail:
     PyMem_Free(vjp);
     PyMem_Free(constants);
@@ -2044,15 +2625,10 @@ static int seq_value_grads(
             PyErr_SetString(PyExc_TypeError, "expected a (launch, slot, plane) triple");
             rc = -1;
         } else {
-            long launch = PyLong_AsLong(PyTuple_GetItem(triple, 0));
-            long slot   = PyLong_AsLong(PyTuple_GetItem(triple, 1));
-            if (PyErr_Occurred()
-                || handle_ptr(d, PyTuple_GetItem(triple, 2), KIND_PLANE, &(*planes)[i]) < 0) {
+            if (arg_i32(PyTuple_GetItem(triple, 0), "launch", &(*launches)[i]) < 0
+                || arg_i32(PyTuple_GetItem(triple, 1), "slot", &(*slots)[i]) < 0
+                || handle_ptr(d, PyTuple_GetItem(triple, 2), KIND_PLANE, &(*planes)[i]) < 0)
                 rc = -1;
-            } else {
-                (*launches)[i] = (int32_t)launch;
-                (*slots)[i]    = (int32_t)slot;
-            }
         }
         Py_XDECREF(triple);
     }
@@ -2232,7 +2808,7 @@ static PyObject* node_dict(const PlaneList* known, const struct eg_graph_node* n
             "has_baseline", n->has_baseline ? Py_True : Py_False, "max_iters",
             (long long)n->max_iters, "cell_index", (long long)n->cell_index, "n_plans", n->n_plans,
             "launch", n->launch, "plane_names", names, "plane_dtype", dtype, "plane_ndim", ndim,
-            "plane_shape", shape, "side", n->side, "lanes", (long long)n->lanes);
+            "plane_shape", shape, "side", n->side, "n_samples", (long long)n->n_samples);
     Py_XDECREF(unit);
     Py_XDECREF(planes);
     Py_XDECREF(access);
@@ -2462,13 +3038,24 @@ static PyObject* m_device_props(PyObject* self, PyObject* args)
         p.ridge_flops_per_byte_sp, "ridge_flops_per_byte_dp", p.ridge_flops_per_byte_dp);
 }
 
+/* stream_use(stream): puts the context's work on `stream`: a stream handle stream_new made, or the
+ * number of a raw stream of the device the caller made and keeps (0: the context's own stream). */
 static PyObject* m_stream_use(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
-    unsigned long long stream;
-    if (!PyArg_ParseTuple(args, "K", &stream) || !door_ready(d))
+    PyObject* o;
+    uint64_t word;
+    void* box;
+    if (!PyArg_ParseTuple(args, "O", &o) || !door_ready(d))
         return NULL;
-    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_use(d->ctx, stream))) < 0)
+    if (PyObject_TypeCheck(o, handle_type)) {
+        if (handle_ptr(d, o, KIND_STREAM, &box) < 0)
+            return NULL;
+        word = *(uint64_t*)box;
+    } else if (arg_size(o, "stream", &word) < 0) {
+        return NULL;
+    }
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_use(d->ctx, word))) < 0)
         return NULL;
     Py_RETURN_NONE;
 }
@@ -2478,34 +3065,54 @@ static PyObject* m_stream_new(PyObject* self, PyObject* args)
 {
     Door* d            = (Door*)self;
     const char* device = NULL;
-    uint64_t stream    = 0;
     if (!PyArg_ParseTuple(args, "|z", &device) || !door_ready(d))
         return NULL;
-    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_new(d->ctx, device, &stream))) < 0)
+    uint64_t* box = malloc(sizeof *box);
+    if (!box)
+        return PyErr_NoMemory();
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_new(d->ctx, device, box))) < 0) {
+        free(box);
         return NULL;
-    return PyLong_FromUnsignedLongLong((unsigned long long)stream);
+    }
+    PyObject* handle = handle_make(d, KIND_STREAM, box);
+    if (!handle) {
+        (void)WITHOUT_GIL(d->fn.eg_stream_free(d->ctx, *box));
+        free(box);
+    }
+    return handle;
 }
 
 static PyObject* m_stream_free(PyObject* self, PyObject* args)
 {
-    Door* d = (Door*)self;
-    unsigned long long stream;
-    if (!PyArg_ParseTuple(args, "K", &stream) || !door_ready(d))
-        return NULL;
-    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_free(d->ctx, stream))) < 0)
-        return NULL;
-    Py_RETURN_NONE;
+    return handle_free(self, args, KIND_STREAM);
 }
 
 static PyObject* m_stream_sync(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
-    unsigned long long stream;
-    if (!PyArg_ParseTuple(args, "K", &stream) || !door_ready(d))
+    PyObject* o;
+    void* box;
+    if (!PyArg_ParseTuple(args, "O", &o) || !door_ready(d)
+        || handle_ptr(d, o, KIND_STREAM, &box) < 0)
         return NULL;
-    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_sync(d->ctx, stream))) < 0)
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_sync(d->ctx, *(uint64_t*)box))) < 0)
         return NULL;
     Py_RETURN_NONE;
+}
+
+/* stream_blocked(): what a stream capture on the context's device means for the calling thread's
+ * stream at this moment, as one of the EG_STREAM_FREE, EG_STREAM_BLOCKED, EG_STREAM_CAPTURED and
+ * EG_STREAM_BESIDE_CAPTURE constants. Asking queues nothing; a host context answers
+ * EG_STREAM_FREE. */
+static PyObject* m_stream_blocked(PyObject* self, PyObject* args)
+{
+    Door* d         = (Door*)self;
+    int32_t blocked = 0;
+    if (!PyArg_ParseTuple(args, "") || !door_ready(d))
+        return NULL;
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_stream_blocked(d->ctx, &blocked))) < 0)
+        return NULL;
+    return PyLong_FromLong(blocked);
 }
 
 static PyObject* m_sync(PyObject* self, PyObject* args)
@@ -2578,7 +3185,7 @@ static PyObject* m_event_elapsed(PyObject* self, PyObject* args)
     return PyFloat_FromDouble(ms);
 }
 
-/* ---- planes the door makes, banded cells, figures and reset -------------------------------- */
+/* ---- planes the door makes, emulated cells, figures and reset -------------------------------- */
 
 /* plane_new(shape, dtype_code, dtype_bits, kind=EG_MEM_HOST, flags=0, device=EG_DEVICE_DEFAULT): a
  * plane the door owns on the member `device` names; the dtype is the DLPack code (kDLInt 0, kDLUInt
@@ -2587,16 +3194,17 @@ static PyObject* m_plane_new(PyObject* self, PyObject* args, PyObject* kw)
 {
     static char* names[] = { "shape", "dtype_code", "dtype_bits", "kind", "flags", "device", NULL };
     Door* d              = (Door*)self;
-    PyObject* oshape;
-    unsigned int code, bits, flags = 0;
+    PyObject *oshape, *ocode, *obits, *oflags = NULL;
+    uint32_t code, bits, flags = 0;
     int kind = EG_MEM_HOST, device = EG_DEVICE_DEFAULT;
     if (!PyArg_ParseTupleAndKeywords(
-            args, kw, "OII|iIi", names, &oshape, &code, &bits, &kind, &flags, &device)
-        || !door_ready(d))
+            args, kw, "OOO|iOi", names, &oshape, &ocode, &obits, &kind, &oflags, &device)
+        || arg_u32(ocode, "dtype_code", &code) < 0 || arg_u32(obits, "dtype_bits", &bits) < 0
+        || (oflags && arg_u32(oflags, "flags", &flags) < 0) || !door_ready(d))
         return NULL;
     void* shape;
     Py_ssize_t ndim;
-    if (seq_ints(oshape, sizeof(int64_t), &shape, &ndim) < 0)
+    if (seq_ints(oshape, "shape", sizeof(int64_t), &shape, &ndim) < 0)
         return NULL;
     struct eg_plane_desc desc = { .struct_size = sizeof desc,
         .flags                                 = flags,
@@ -2633,21 +3241,32 @@ static void export_drop(struct DLManagedTensorVersioned* tensor)
 typedef struct {
     struct DLManagedTensorVersioned form; /* first: the deleter's argument is the record */
     struct DLManagedTensorVersioned* tensor;
+    Backend* backend; /* held, with a strong reference: the library of tensor's deleter */
 } ExportRecord;
 
+/* The library's deleter runs first, in its library, which the record's hold keeps mapped; the
+ * hold ends after it returns. */
 static void export_record_release(struct DLManagedTensorVersioned* form)
 {
     ExportRecord* record = (ExportRecord*)form;
     export_drop(record->tensor);
+    PyGILState_STATE held = PyGILState_Ensure();
+    backend_unhold(record->backend);
+    Py_DECREF((PyObject*)record->backend);
+    PyGILState_Release(held);
     free(record);
 }
 
-/* The record over `tensor`, which it takes: released here when no record is made. */
-static struct DLManagedTensorVersioned* export_record(struct DLManagedTensorVersioned* tensor)
+/* The record over `tensor`, an export of a context of `d`, which it takes: released here when no
+ * record is made. The record holds the Door's backend until its deleter has run. */
+static struct DLManagedTensorVersioned* export_record(
+    Door* d, struct DLManagedTensorVersioned* tensor)
 {
     ExportRecord* record = malloc(sizeof *record);
-    if (!record) {
-        PyErr_NoMemory();
+    if (!record || backend_hold(d->backend) < 0) {
+        if (!record)
+            PyErr_NoMemory();
+        free(record);
         export_drop(tensor);
         return NULL;
     }
@@ -2655,6 +3274,7 @@ static struct DLManagedTensorVersioned* export_record(struct DLManagedTensorVers
     record->form.manager_ctx = record;
     record->form.deleter     = export_record_release;
     record->tensor           = tensor;
+    record->backend          = (Backend*)Py_NewRef((PyObject*)d->backend);
     return &record->form;
 }
 
@@ -2748,7 +3368,7 @@ static PyObject* m_plane_dlpack(PyObject* self, PyObject* args, PyObject* kw)
     struct DLManagedTensorVersioned* tensor = NULL;
     if (door_check(d, WITHOUT_GIL(d->fn.eg_plane_dlpack(d->ctx, plane, &tensor))) < 0)
         return NULL;
-    if (!(tensor = export_record(tensor)))
+    if (!(tensor = export_record(d, tensor)))
         return NULL;
     if (!versioned)
         return legacy_capsule(tensor);
@@ -2760,58 +3380,149 @@ static PyObject* m_plane_dlpack(PyObject* self, PyObject* args, PyObject* kw)
 
 /* ---- host nodes ---------------------------------------------------------------------------- */
 
-/* A host node's callables, handed to the door as the node's `user`. The door runs them on the
- * thread that called it, which takes the interpreter lock for their span, and drops the node, so
- * runs `release`, on any thread, outside its own lock. Plain malloc memory: `release` may run
- * where PyMem is not usable until the lock is taken. */
-typedef struct HostNode {
-    PyObject* fn;     /* fn(views); NULL once the garbage collector cleared the node */
-    PyObject* vjp;    /* vjp(primals, adjoints_in, adjoints_out), or NULL */
-    PyObject* name;   /* the node's name, for the refusal of a stale view */
-    Door* door;       /* where a failure of a callable is kept; not owned */
-    Handle* gc_owner; /* the one handle that shows fn and vjp to the garbage collector, or NULL */
-} HostNode;
+/* A host node's callables, one Python object the collector can see: `fn(views)` and, when given,
+ * `vjp(primals, adjoints_in, adjoints_out)`. The door reaches it only through a weak reference
+ * (HostNode::weak); the handles through which it can run the node hold it in `keeps` (the rule at
+ * Handle). The collector clears the members of an unreachable one, and `release` clears them when
+ * the door drops the node. Nothing reads `fn` or `vjp` of one it does not hold a counted reference
+ * to (check 9 of the generator keeps the reads to the functions below). */
+typedef struct {
+    PyObject_HEAD PyObject* fn;
+    PyObject* vjp;
+    PyObject* weaklist;
+} Callables;
 
-/* Makes `h` the handle that shows the callables of `node` to the garbage collector, when none is.
- * A callable that reaches back to the handle (a graph's function over the graph) is then a cycle
- * the collector sees; with two handles showing one reference it would count it twice. */
-static int handle_owns(Handle* h, HostNode* node)
+static PyTypeObject* callables_type = NULL;
+
+static int Callables_traverse(PyObject* o, visitproc visit, void* arg)
 {
-    if (node->gc_owner)
-        return 0;
-    HostNode** grown = realloc(h->owned, (size_t)(h->n_owned + 1) * sizeof *grown);
-    if (!grown) {
-        PyErr_NoMemory();
-        return -1;
-    }
-    h->owned               = grown;
-    h->owned[h->n_owned++] = node;
-    node->gc_owner         = h;
+    Callables* c = (Callables*)o;
+    Py_VISIT(Py_TYPE(o));
+    Py_VISIT(c->fn);
+    Py_VISIT(c->vjp);
     return 0;
 }
 
-/* A recorded graph outlives the node handle that made the node (a caller frees that at once), so
- * it answers for the node from now on, unless another graph already does. */
-static int graph_takes(Handle* graph, HostNode* node)
+/* The members are dropped after both are taken out: dropping one may run Python code. */
+static int Callables_clear(PyObject* o)
 {
-    if (node->gc_owner && node->gc_owner->kind == KIND_HOST_NODE)
-        host_node_disown(node);
-    return handle_owns(graph, node);
+    Callables* c  = (Callables*)o;
+    PyObject* fn  = c->fn;
+    PyObject* vjp = c->vjp;
+    c->fn         = NULL;
+    c->vjp        = NULL;
+    Py_XDECREF(fn);
+    Py_XDECREF(vjp);
+    return 0;
 }
 
-/* Takes `node` out of the handle that shows it, if any (the node is freed, or the handle goes). */
-static void host_node_disown(HostNode* node)
+static void Callables_dealloc(PyObject* o)
 {
-    Handle* h = node->gc_owner;
-    if (!h)
-        return;
-    for (Py_ssize_t i = 0; i < h->n_owned; i++) {
-        if (h->owned[i] == node) {
-            h->owned[i] = h->owned[--h->n_owned];
-            break;
+    PyTypeObject* t = Py_TYPE(o);
+    PyObject_GC_UnTrack(o);
+    PyObject_ClearWeakRefs(o);
+    Callables_clear(o);
+    ((freefunc)PyType_GetSlot(t, Py_tp_free))(o);
+    Py_DECREF((PyObject*)t);
+}
+
+static PyMemberDef callables_members[] = {
+    { "__weaklistoffset__", Py_T_PYSSIZET, offsetof(Callables, weaklist), Py_READONLY, NULL },
+    { NULL, 0, 0, 0, NULL },
+};
+static PyType_Slot callables_slots[]
+    = { { Py_tp_dealloc, (void*)Callables_dealloc }, { Py_tp_traverse, (void*)Callables_traverse },
+          { Py_tp_clear, (void*)Callables_clear }, { Py_tp_members, callables_members }, { 0, 0 } };
+static PyType_Spec callables_spec = { "_aerie.Callables", sizeof(Callables), 0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION
+        | Py_TPFLAGS_HAVE_GC,
+    callables_slots };
+
+/* The callables of a node made of `fn` and `vjp` (borrowed; vjp may be NULL), or NULL with the
+ * exception set. */
+static PyObject* callables_make(PyObject* fn, PyObject* vjp)
+{
+    Callables* c = (Callables*)PyType_GenericAlloc(callables_type, 0);
+    if (!c)
+        return NULL;
+    Py_INCREF(fn);
+    c->fn = fn;
+    Py_XINCREF(vjp);
+    c->vjp = vjp;
+    return (PyObject*)c;
+}
+
+/* What the door holds of a host node, handed to it as the node's `user`. The door runs the
+ * callables on the thread that called it, which takes the interpreter lock for their span, and
+ * drops the node, so runs `release`, on any thread. Plain malloc memory: `release` may run where
+ * PyMem is not usable until the lock is taken. */
+typedef struct HostNode {
+    PyObject* weak; /* a weak reference to the node's Callables: the door owns none of them */
+    PyObject* name; /* the node's name, for the refusal of a stale view */
+    Door* door;     /* where a failure of a callable is kept, during a call on it; not owned */
+} HostNode;
+
+/* A counted reference to the node's callables, or NULL when the collector has already judged
+ * them garbage (or the door released the node): the weak reference is cleared first, so no thread
+ * takes a reference to an object the collector is clearing. The caller holds the interpreter
+ * state. */
+static PyObject* callables_hold(HostNode* node)
+{
+    /* calling a weak reference answers the referent with a reference taken for the caller, or None
+     */
+    PyObject* held = PyObject_CallNoArgs(node->weak);
+    if (!held) {
+        PyErr_Clear();
+        return NULL;
+    }
+    if (held == Py_None) {
+        Py_DECREF(held);
+        return NULL;
+    }
+    return held;
+}
+
+/* Adds the counted reference `callables` (taken over, also when it is refused) to `k`, once. */
+static int keeps_add(Keeps* k, PyObject* callables)
+{
+    for (Py_ssize_t i = 0; i < k->n; i++) {
+        if (k->v[i] == callables) {
+            Py_DECREF(callables);
+            return 0;
         }
     }
-    node->gc_owner = NULL;
+    PyObject** grown = realloc(k->v, (size_t)(k->n + 1) * sizeof *grown);
+    if (!grown) {
+        Py_DECREF(callables);
+        PyErr_NoMemory();
+        return -1;
+    }
+    k->v         = grown;
+    k->v[k->n++] = callables;
+    return 0;
+}
+
+/* The runner or graph `to` can run what the handle `from` can: it keeps the same callables. */
+static int keeps_copy(Keeps* to, const Handle* from)
+{
+    for (Py_ssize_t i = 0; i < from->n_keeps; i++) {
+        Py_INCREF(from->keeps[i]);
+        if (keeps_add(to, from->keeps[i]) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Drops every reference of `k`; the list is empty after. */
+static void keeps_drop(Keeps* k)
+{
+    PyObject** v = k->v;
+    Py_ssize_t n = k->n;
+    k->v         = NULL;
+    k->n         = 0;
+    for (Py_ssize_t i = 0; i < n; i++)
+        Py_DECREF(v[i]);
+    free(v);
 }
 
 /* A borrowed DLPack tensor of a plane, as the object a callable receives. It owns no memory and
@@ -2948,25 +3659,28 @@ static PyObject* host_view_list(
 }
 
 /* Calls the node's callable (`vjp` selects the reverse's, else the forward's) with `lists` (each a
- * list of n borrowed tensors, or NULL entries) as views, under the interpreter lock; the views are
- * invalidated afterwards. Zero when it returned; else 1, with the exception it raised kept on the
- * node's Door for the FAULT the door answers. The callable is read only once the lock is held: the
- * garbage collector clears it under the lock, on another thread, when the node's cycle is freed. */
+ * list of n borrowed tensors, or NULL entries) as views, under the interpreter lock its caller
+ * took; the views are invalidated afterwards. Zero when it returned; else 1, with the exception it
+ * raised kept on the node's Door for the FAULT the door answers. The callables are held for the
+ * call through the weak reference (callables_hold): a collector that judged them garbage cleared
+ * it first, and the call is refused by name instead of running what is being cleared. */
 static int32_t host_call_python(HostNode* node, int vjp, int32_t n,
     struct DLManagedTensorVersioned* const* const* lists, int n_lists)
 {
-    PyGILState_STATE gil = PyGILState_Ensure();
-    PyObject* callable   = vjp ? node->vjp : node->fn;
+    PyObject* held     = callables_hold(node);
+    PyObject* callable = held ? (vjp ? ((Callables*)held)->vjp : ((Callables*)held)->fn) : NULL;
     if (!callable) {
+        Py_XDECREF(held);
         PyErr_Format(PyExc_RuntimeError,
             "host node '%U': its callables were released by the garbage collector with the cycle "
             "they were part of",
             node->name);
         kept_store(node->door);
-        PyGILState_Release(gil);
         return 1;
     }
+    /* the call's own reference: the callables may be cleared while the callable runs */
     Py_INCREF(callable);
+    Py_DECREF(held);
     PyObject* made      = PyList_New(0);
     PyObject* call_args = PyTuple_New(n_lists);
     for (int i = 0; made && call_args && i < n_lists; i++) {
@@ -2988,15 +3702,18 @@ static int32_t host_call_python(HostNode* node, int vjp, int32_t n,
     }
     Py_XDECREF(result);
     Py_DECREF(callable);
-    PyGILState_Release(gil);
     return status;
 }
 
+/* The door's callbacks of a host node run on whatever thread calls the door: each takes the
+ * interpreter lock in its first statement, before anything of the node is read. */
 static int32_t host_fn_trampoline(
     void* user, int32_t n, struct DLManagedTensorVersioned* const* planes)
 {
-    HostNode* node = user;
-    return host_call_python(node, 0, n, &planes, 1);
+    PyGILState_STATE gil = PyGILState_Ensure();
+    int32_t status       = host_call_python(user, 0, n, &planes, 1);
+    PyGILState_Release(gil);
+    return status;
 }
 
 static int32_t host_vjp_trampoline(void* user, int32_t n,
@@ -3004,20 +3721,26 @@ static int32_t host_vjp_trampoline(void* user, int32_t n,
     struct DLManagedTensorVersioned* const* adjoints_in,
     struct DLManagedTensorVersioned* const* adjoints_out)
 {
-    HostNode* node                                         = user;
+    PyGILState_STATE gil                                   = PyGILState_Ensure();
     struct DLManagedTensorVersioned* const* const lists[3] = { primals, adjoints_in, adjoints_out };
-    return host_call_python(node, 1, n, lists, 3);
+    int32_t status                                         = host_call_python(user, 1, n, lists, 3);
+    PyGILState_Release(gil);
+    return status;
 }
 
-/* Drops the node's references to its callables, once, when the door drops its last reference to
- * the node: at a free, or at the end of the last graph that recorded it, on whatever thread. */
+/* Drops the node, once, when the door drops its last reference to it: at a free, or at the end of
+ * the last graph that recorded it, on whatever thread. The door can never run it again, so its
+ * callables are released here, whoever still holds the object. */
 static void host_release_trampoline(void* user)
 {
-    HostNode* node       = user;
     PyGILState_STATE gil = PyGILState_Ensure();
-    host_node_disown(node);
-    Py_XDECREF(node->fn);
-    Py_XDECREF(node->vjp);
+    HostNode* node       = user;
+    PyObject* held       = callables_hold(node);
+    if (held) {
+        Callables_clear(held);
+        Py_DECREF(held);
+    }
+    Py_DECREF(node->weak);
     Py_DECREF(node->name);
     PyGILState_Release(gil);
     free(node);
@@ -3033,51 +3756,71 @@ static PyObject* m_host_node(PyObject* self, PyObject* args, PyObject* kw)
     static char* names[] = { "name", "fn", "vjp", "flags", NULL };
     Door* d              = (Door*)self;
     const char* text;
-    PyObject *fn, *vjp = Py_None;
-    unsigned int flags = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|OI", names, &text, &fn, &vjp, &flags)
-        || !door_ready(d))
+    PyObject *fn, *vjp = Py_None, *oflags = NULL;
+    uint32_t flags = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sO|OO", names, &text, &fn, &vjp, &oflags)
+        || (oflags && arg_u32(oflags, "flags", &flags) < 0) || !door_ready(d))
         return NULL;
     if (!PyCallable_Check(fn) || (vjp != Py_None && !PyCallable_Check(vjp))) {
         PyErr_SetString(PyExc_TypeError, "host_node: fn and vjp must be callable");
         return NULL;
     }
-    PyObject* name = PyUnicode_FromString(text);
-    HostNode* node = name ? calloc(1, sizeof *node) : NULL;
-    if (name && !node) {
-        Py_DECREF(name);
-        return PyErr_NoMemory();
-    }
-    if (!node)
+    PyObject* name      = PyUnicode_FromString(text);
+    PyObject* callables = name ? callables_make(fn, vjp == Py_None ? NULL : vjp) : NULL;
+    PyObject* weak      = callables ? PyWeakref_NewRef(callables, NULL) : NULL;
+    HostNode* node      = weak ? calloc(1, sizeof *node) : NULL;
+    if (weak && !node)
+        PyErr_NoMemory();
+    if (!node) {
+        Py_XDECREF(weak);
+        Py_XDECREF(callables);
+        Py_XDECREF(name);
         return NULL;
-    node->fn                      = fn;
-    node->vjp                     = vjp == Py_None ? NULL : vjp;
+    }
+    node->weak                    = weak;
     node->name                    = name;
     node->door                    = d;
     struct eg_host_node_desc desc = { .struct_size = sizeof desc,
         .flags                                     = flags,
         .name                                      = text,
         .fn                                        = host_fn_trampoline,
-        .vjp                                       = node->vjp ? host_vjp_trampoline : NULL,
+        .vjp                                       = vjp != Py_None ? host_vjp_trampoline : NULL,
         .user                                      = node,
         .release                                   = host_release_trampoline };
     eg_host_node* made            = NULL;
     if (door_check(d, WITHOUT_GIL(d->fn.eg_host_node_new(d->ctx, &desc, &made))) < 0) {
+        Py_DECREF(weak);
+        Py_DECREF(callables);
         Py_DECREF(name);
         free(node);
         return NULL;
     }
-    Py_INCREF(node->fn);
-    Py_XINCREF(node->vjp);
-    PyObject* handle = handle_make(d, KIND_HOST_NODE, made);
-    if (handle) {
-        atomic_store(&((Handle*)handle)->node, node);
-        if (handle_owns((Handle*)handle, node) < 0)
-            Py_CLEAR(handle);
-    }
-    if (!handle)
+    /* the node's own handle keeps the callables (the reference of `callables` is given to it) */
+    Keeps keeps = { NULL, 0 };
+    if (keeps_add(&keeps, callables) < 0) {
         WITHOUT_GIL(d->fn.eg_host_node_free(d->ctx, made));
+        return NULL;
+    }
+    PyObject* handle = handle_make_keeping(d, KIND_HOST_NODE, made, keeps);
+    if (handle)
+        atomic_store(&((Handle*)handle)->node, node);
     return handle;
+}
+
+/* The open recording keeps the callables of the node it has just called: the recording is one of
+ * the things through which the door can run the node, so it holds them until the graph it ends in
+ * takes them. 0, or -1 with the refusal raised. */
+static int host_call_records(Door* d, Handle* node_handle)
+{
+    HostNode* node = atomic_load(&node_handle->node);
+    PyObject* held = node ? callables_hold(node) : NULL;
+    if (!held) {
+        PyErr_SetString(PyExc_RuntimeError,
+            "host_call: the callables of the node were released before the recording could keep "
+            "them");
+        return -1;
+    }
+    return keeps_add(&d->recorded, held);
 }
 
 /* host_call(node, planes, access): runs the node now, or records it inside a recording; `access`
@@ -3095,18 +3838,23 @@ static PyObject* m_host_call(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "OOO", &onode, &oplanes, &oaccess) || !door_ready(d)
         || handle_ptr(d, onode, KIND_HOST_NODE, &node) < 0
         || seq_handles(d, oplanes, KIND_PLANE, &planes, &n_planes) < 0
-        || seq_ints(oaccess, sizeof(uint32_t), &access, &n_access) < 0)
+        || seq_ints(oaccess, "access", sizeof(uint32_t), &access, &n_access) < 0)
         goto done;
     if (n_planes != n_access) {
         PyErr_SetString(PyExc_ValueError, "host_call: planes and access differ in length");
         goto done;
     }
+    /* The recording keeps the callables BEFORE the door call: the call runs without the section,
+     * and another thread's record_end in that span would take the list without them. When the call
+     * is refused the keep stays until the recording ends (a graph keeping a callable it cannot run
+     * is harmless). */
+    if (!recording_owned(d, "host_call")
+        || (d->recording && host_call_records(d, (Handle*)onode) < 0))
+        goto done;
     if (door_check(d,
             WITHOUT_GIL(d->fn.eg_host_call(d->ctx, node, (int32_t)n_planes,
                 (eg_plane* const*)planes, (const uint32_t*)access)))
         == 0) {
-        if (d->recording && recorded_add(d, atomic_load(&((Handle*)onode)->node)) < 0)
-            goto done;
         Py_INCREF(Py_None);
         res = Py_None;
     }
@@ -3116,74 +3864,192 @@ done:
     return res;
 }
 
-/* The bytes of a banded conversion's input: n 8-byte items, aligned as the door reads them. On a
- * refusal an exception is set and the buffer is not held. */
-static int banded_input(PyObject* obj, Py_buffer* view, const char* name)
+/* record_child_graph(name, graph, planes, access, owner, *, vjp=0, vjp_planes=(), vjp_of=(),
+ * vjp_role=(), vjp_owner=None, flags=0): records `graph`, a driver graph another library captured,
+ * as one child node of the open recording, with `vjp` its reverse; `access` has one entry per
+ * plane, `vjp_of` and `vjp_role` one per vjp plane. owner, and vjp_owner (given exactly when vjp
+ * is), are kept by the recording, then by its graph (the rule at Handle). Only the thread that
+ * began the recording adds to it. None, or the refusal raised. */
+static PyObject* m_record_child_graph(PyObject* self, PyObject* args, PyObject* kw)
+{
+    static char* names[] = { "name", "graph", "planes", "access", "owner", "vjp", "vjp_planes",
+        "vjp_of", "vjp_role", "vjp_owner", "flags", NULL };
+    Door* d              = (Door*)self;
+    const char* name;
+    PyObject *ograph, *oplanes, *oaccess, *owner, *ovjp = NULL, *ovjp_planes = NULL;
+    PyObject *ovjp_of = NULL, *ovjp_role = NULL, *vjp_owner = Py_None, *oflags = NULL;
+    uint64_t graph, vjp = 0;
+    uint32_t flags = 0;
+    void **planes = NULL, **vjp_planes = NULL;
+    void *access = NULL, *vjp_of = NULL, *vjp_role = NULL;
+    Py_ssize_t n_planes = 0, n_access = 0, n_vjp_planes = 0, n_vjp_of = 0, n_vjp_role = 0;
+    PyObject* res = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "sOOOO|$OOOOOO", names, &name, &ograph, &oplanes,
+            &oaccess, &owner, &ovjp, &ovjp_planes, &ovjp_of, &ovjp_role, &vjp_owner, &oflags)
+        || arg_size(ograph, "graph", &graph) < 0 || (ovjp && arg_size(ovjp, "vjp", &vjp) < 0)
+        || (oflags && arg_u32(oflags, "flags", &flags) < 0))
+        goto done;
+    if (owner == Py_None) {
+        PyErr_SetString(
+            PyExc_TypeError, "record_child_graph: owner is the object that keeps the graph alive");
+        goto done;
+    }
+    if ((vjp != 0) != (vjp_owner != Py_None)) {
+        PyErr_SetString(PyExc_TypeError,
+            vjp ? "record_child_graph: vjp_owner is the object that keeps the vjp graph alive"
+                : "record_child_graph: vjp_owner without vjp; pass it with the vjp graph it keeps "
+                  "alive");
+        goto done;
+    }
+    if (!door_ready(d) || seq_handles(d, oplanes, KIND_PLANE, &planes, &n_planes) < 0
+        || seq_handles(d, ovjp_planes, KIND_PLANE, &vjp_planes, &n_vjp_planes) < 0
+        || seq_words(oaccess, "access", &access, &n_access) < 0
+        || seq_ints(ovjp_of, "vjp_of", sizeof(int32_t), &vjp_of, &n_vjp_of) < 0
+        || seq_words(ovjp_role, "vjp_role", &vjp_role, &n_vjp_role) < 0)
+        goto done;
+    if (n_planes != n_access) {
+        PyErr_SetString(PyExc_ValueError, "record_child_graph: planes and access differ in length");
+        goto done;
+    }
+    if (n_vjp_planes != n_vjp_of || n_vjp_planes != n_vjp_role) {
+        PyErr_SetString(PyExc_ValueError,
+            "record_child_graph: vjp_planes, vjp_of and vjp_role differ in length");
+        goto done;
+    }
+    if (!d->recording) {
+        PyErr_SetString(PyExc_RuntimeError, "record_child_graph: no recording is open");
+        goto done;
+    }
+    if (!recording_owned(d, "record_child_graph"))
+        goto done;
+    /* The recording keeps both owners BEFORE the door call, as host_call keeps a node's callables:
+     * the call runs without the section, and another thread's record_end in that span would take
+     * the list without them. When the call is refused the keeps stay until the recording ends. */
+    if (keeps_add(&d->recorded, Py_NewRef(owner)) < 0
+        || (vjp_owner != Py_None && keeps_add(&d->recorded, Py_NewRef(vjp_owner)) < 0))
+        goto done;
+    struct eg_child_graph_desc desc = { .struct_size = sizeof desc,
+        .flags                                       = flags,
+        .graph                                       = graph,
+        .vjp                                         = vjp,
+        .name                                        = name,
+        .planes                                      = (eg_plane* const*)planes,
+        .access                                      = (const uint32_t*)access,
+        .vjp_planes                                  = (eg_plane* const*)vjp_planes,
+        .vjp_of                                      = (const int32_t*)vjp_of,
+        .vjp_role                                    = (const uint32_t*)vjp_role,
+        .n_planes                                    = (int32_t)n_planes,
+        .n_vjp_planes                                = (int32_t)n_vjp_planes };
+    if (door_check(d, WITHOUT_GIL(d->fn.eg_record_child_graph(d->ctx, &desc))) == 0)
+        res = Py_NewRef(Py_None);
+done:
+    PyMem_Free(planes);
+    PyMem_Free(vjp_planes);
+    PyMem_Free(access);
+    PyMem_Free(vjp_of);
+    PyMem_Free(vjp_role);
+    return res;
+}
+
+/* The bytes of an emulated conversion's input: whole items of `item` bytes, aligned as the door
+ * reads them. On a refusal an exception is set and the buffer is not held. */
+static int emulated_input(PyObject* obj, Py_buffer* view, const char* name, uint32_t item)
 {
     if (PyObject_GetBuffer(obj, view, PyBUF_SIMPLE) < 0)
         return -1;
-    if (view->len % 8 != 0 || (uintptr_t)view->buf % 8 != 0) {
+    if (view->len % item != 0 || (uintptr_t)view->buf % 8 != 0) {
         PyErr_Format(PyExc_ValueError,
-            "%s: the input is whole 8-byte items at an 8-byte aligned address; got %zd bytes", name,
-            view->len);
+            "%s: the input is whole %u-byte items at an 8-byte aligned address; got %zd bytes",
+            name, (unsigned)item, view->len);
         PyBuffer_Release(view);
         return -1;
     }
     return 0;
 }
 
-/* banded_pack(values): the bytes of the 8-byte banded cells of the float64 values, given as the
- * bytes of an array of float64 (any object with the buffer protocol). */
-static PyObject* m_banded_pack(PyObject* self, PyObject* args)
+/* The bytes of one emulated real and of one emulated partial sum, as the door states them. */
+static int emulated_layout(Door* d, uint32_t* cell, uint32_t* partial)
+{
+    return door_check(d, WITHOUT_GIL(d->fn.eg_emulated_layout(d->ctx, cell, partial)));
+}
+
+/* emulated_layout(): (the bytes of one emulated real, the bytes of one emulated partial sum). */
+static PyObject* m_emulated_layout(PyObject* self, PyObject* args)
+{
+    Door* d       = (Door*)self;
+    uint32_t cell = 0, partial = 0;
+    (void)args;
+    if (!door_ready(d) || emulated_layout(d, &cell, &partial) < 0)
+        return NULL;
+    return Py_BuildValue("(II)", (unsigned)cell, (unsigned)partial);
+}
+
+/* emulated_pack(values): the bytes of the emulated cells of the float64 values, given as the
+ * bytes of an array of float64 (any object with the buffer protocol). The result holds
+ * cell-bytes per value, as the door states it. */
+static PyObject* m_emulated_pack(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
     PyObject* source;
     Py_buffer view;
+    uint32_t cell = 0, partial = 0;
     if (!PyArg_ParseTuple(args, "O", &source) || !door_ready(d)
-        || banded_input(source, &view, "banded_pack") < 0)
+        || emulated_layout(d, &cell, &partial) < 0
+        || emulated_input(source, &view, "emulated_pack", 8) < 0)
         return NULL;
-    PyObject* res = PyBytes_FromStringAndSize(NULL, view.len);
+    uint64_t n         = (uint64_t)(view.len / 8);
+    uint64_t out_bytes = n * cell;
+    PyObject* res      = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)out_bytes);
     if (res
         && door_check(d,
-               WITHOUT_GIL(d->fn.eg_banded_pack(d->ctx, (const double*)view.buf,
-                   (uint64_t*)PyBytes_AsString(res), (uint64_t)(view.len / 8))))
+               WITHOUT_GIL(d->fn.eg_emulated_pack(
+                   d->ctx, (const double*)view.buf, n, PyBytes_AsString(res), out_bytes)))
             < 0)
         Py_CLEAR(res);
     PyBuffer_Release(&view);
     return res;
 }
 
-/* banded_unpack(cells): the bytes of the float64 of each banded cell, given as the bytes of an
- * array of uint64 (any object with the buffer protocol). */
-static PyObject* m_banded_unpack(PyObject* self, PyObject* args)
+/* emulated_unpack(cells): the bytes of the float64 of each emulated cell, given as the bytes of
+ * an array of cells (any object with the buffer protocol). */
+static PyObject* m_emulated_unpack(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
     PyObject* source;
     Py_buffer view;
+    uint32_t cell = 0, partial = 0;
     if (!PyArg_ParseTuple(args, "O", &source) || !door_ready(d)
-        || banded_input(source, &view, "banded_unpack") < 0)
+        || emulated_layout(d, &cell, &partial) < 0
+        || emulated_input(source, &view, "emulated_unpack", cell) < 0)
         return NULL;
-    PyObject* res = PyBytes_FromStringAndSize(NULL, view.len);
+    uint64_t n    = (uint64_t)view.len / cell;
+    PyObject* res = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(n * 8));
     if (res
         && door_check(d,
-               WITHOUT_GIL(d->fn.eg_banded_unpack(d->ctx, (const uint64_t*)view.buf,
-                   (double*)PyBytes_AsString(res), (uint64_t)(view.len / 8))))
+               WITHOUT_GIL(d->fn.eg_emulated_unpack(
+                   d->ctx, view.buf, (uint64_t)view.len, (double*)PyBytes_AsString(res), n)))
             < 0)
         Py_CLEAR(res);
     PyBuffer_Release(&view);
     return res;
 }
 
-static PyObject* m_banded_pack_scalar(PyObject* self, PyObject* args)
+/* emulated_pack_scalar(x): the bytes of the emulated cell of one float64 value. */
+static PyObject* m_emulated_pack_scalar(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
     double x;
-    uint64_t cell = 0;
-    if (!PyArg_ParseTuple(args, "d", &x) || !door_ready(d))
+    uint32_t cell = 0, partial = 0;
+    if (!PyArg_ParseTuple(args, "d", &x) || !door_ready(d)
+        || emulated_layout(d, &cell, &partial) < 0)
         return NULL;
-    if (door_check(d, WITHOUT_GIL(d->fn.eg_banded_pack_scalar(d->ctx, x, &cell))) < 0)
-        return NULL;
-    return PyLong_FromUnsignedLongLong(cell);
+    PyObject* res = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)cell);
+    if (res
+        && door_check(d,
+               WITHOUT_GIL(d->fn.eg_emulated_pack_scalar(d->ctx, x, PyBytes_AsString(res), cell)))
+            < 0)
+        Py_CLEAR(res);
+    return res;
 }
 
 /* plan_entry_figures(plan): what the driver reported for the plan's device function. */
@@ -3295,17 +4161,18 @@ static PyObject* m_fft_new(PyObject* self, PyObject* args, PyObject* kw)
     static char* names[] = { "kind", "norm", "dtype_bits", "shape", "axes", "flags", NULL };
     Door* d              = (Door*)self;
     int kind, norm;
-    unsigned int bits, flags = 0;
-    PyObject *oshape, *oaxes;
+    uint32_t bits, flags = 0;
+    PyObject *oshape, *oaxes, *obits, *oflags = NULL;
     if (!PyArg_ParseTupleAndKeywords(
-            args, kw, "iiIOO|I", names, &kind, &norm, &bits, &oshape, &oaxes, &flags)
-        || !door_ready(d))
+            args, kw, "iiOOO|O", names, &kind, &norm, &obits, &oshape, &oaxes, &oflags)
+        || arg_u32(obits, "dtype_bits", &bits) < 0
+        || (oflags && arg_u32(oflags, "flags", &flags) < 0) || !door_ready(d))
         return NULL;
     void *shape, *axes;
     Py_ssize_t ndim, n_axes;
-    if (seq_ints(oshape, sizeof(int64_t), &shape, &ndim) < 0)
+    if (seq_ints(oshape, "shape", sizeof(int64_t), &shape, &ndim) < 0)
         return NULL;
-    if (seq_ints(oaxes, sizeof(int32_t), &axes, &n_axes) < 0) {
+    if (seq_ints(oaxes, "axes", sizeof(int32_t), &axes, &n_axes) < 0) {
         PyMem_Free(shape);
         return NULL;
     }
@@ -3356,7 +4223,7 @@ static int gemm_extents(PyObject* shape, int64_t* rows, int64_t* cols)
 {
     void* v;
     Py_ssize_t n;
-    if (seq_ints(shape, sizeof(int64_t), &v, &n) < 0)
+    if (seq_ints(shape, "shape", sizeof(int64_t), &v, &n) < 0)
         return -1;
     if (n != 2) {
         PyMem_Free(v);
@@ -3375,10 +4242,11 @@ static PyObject* m_gemm_new(PyObject* self, PyObject* args, PyObject* kw)
 {
     static char* names[] = { "a_shape", "b_shape", "c_shape", "dtype_bits", "flags", NULL };
     Door* d              = (Door*)self;
-    PyObject *oa, *ob, *oc;
-    unsigned int bits, flags = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kw, "OOOI|I", names, &oa, &ob, &oc, &bits, &flags)
-        || !door_ready(d))
+    PyObject *oa, *ob, *oc, *obits, *oflags = NULL;
+    uint32_t bits, flags = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kw, "OOOO|O", names, &oa, &ob, &oc, &obits, &oflags)
+        || arg_u32(obits, "dtype_bits", &bits) < 0
+        || (oflags && arg_u32(oflags, "flags", &flags) < 0) || !door_ready(d))
         return NULL;
     struct eg_gemm_desc desc = { .struct_size = sizeof desc, .flags = flags, .dtype_bits = bits };
     if (gemm_extents(oa, &desc.a_rows, &desc.a_cols) < 0
@@ -3416,15 +4284,16 @@ static PyObject* m_gemm_free(PyObject* self, PyObject* args)
 
 /* A framework that runs compiled programs (XLA, through jax) calls one handler of this module for
  * every kernel. A recipe states what one call runs: the plan of the kernel and which slot each of
- * the call's buffers binds. The call names its recipe by number, so a lowered program holds no
- * address. The handler runs on the framework's thread without the interpreter lock: it calls no
- * Python API, and it uses the Door, the plan and the arrays below only while the recipe stands,
- * which the references taken at registration and the locks below guarantee. */
+ * the call's buffers binds. The call names its recipe by number, and a number names a FAMILY: the
+ * members are the recipes of one convention, one per card, so a lowered program holds no address
+ * and no card. The handler runs on the framework's thread without the interpreter lock: it calls
+ * no Python API, and it uses the Door, the plan and the arrays below only while the member
+ * stands, which the references taken at registration and the locks below guarantee. */
 
 typedef struct {
     Door* door;        /* strong reference */
     Handle* plan;      /* strong reference; the door's plan is not freed under the recipe */
-    int64_t number;    /* what the call's attribute names: the caller's key, or one made here */
+    int32_t device;    /* eg_ctx_info.device: the card the member runs on, -1 on a host */
     eg_plan* plan_ptr; /* the door pointer of the plan, read once under the interpreter lock */
     int32_t n_args;    /* operands come first among the buffers, then the results */
     int32_t n_buffers; /* operands and results */
@@ -3445,25 +4314,44 @@ typedef struct {
     int32_t n_bound; /* slots the call bound to the framework's buffers, unbound at its end */
 } Recipe;
 
-/* The table holds the live recipes, each under its number. A number made here is never given
- * twice, so a freed one is refused, never answered by another recipe; a number the caller chose
- * (its key) is free again once its recipe is freed. A call holds the read lock for its whole run,
- * so a recipe is freed only when no call is running it. The table is searched in order: a process
- * holds a handful of recipes. */
+/* The members of one number: one convention, one library, at most one member per card. A host
+ * family has its one member at 0; a device family holds the member of card k at members[k]. The
+ * array is grown only under the write lock, so a call, which holds the read lock, never sees it
+ * move. */
+typedef struct {
+    int64_t number;       /* what the call's attribute names: the caller's key, or one made here */
+    Backend* backend;     /* the library the members run on; each member's Door holds it alive */
+    int32_t device_type;  /* DLPack device type of the members' planes */
+    Recipe** members;     /* by card; NULL where the family has none */
+    int32_t capacity;     /* length of members */
+    int32_t member_count; /* members present; the family is freed with its last */
+} Family;
+
+/* The table holds the live families, each under its number. A number made here is never given
+ * twice, so a freed one is refused, never answered by another family; a number the caller chose
+ * (its key) is free again once its family is freed. A call holds the read lock for its whole run,
+ * so a member is freed only when no call is running it. The table is searched in order: a process
+ * holds a handful of families. */
 static pthread_rwlock_t recipe_lock = PTHREAD_RWLOCK_INITIALIZER;
-static Recipe** recipe_table        = NULL;
+static Family** recipe_table        = NULL;
 static size_t recipe_count          = 0;
 static size_t recipe_capacity       = 0;
 static int64_t recipe_next          = 0; /* the next number made here */
 
-/* The live recipe of a number, or NULL; the caller holds the lock. */
-static Recipe* recipe_find(int64_t number)
+/* The live family of a number, or NULL; the caller holds the lock. */
+static Family* recipe_find(int64_t number)
 {
     for (size_t i = 0; i < recipe_count; ++i) {
         if (recipe_table[i]->number == number)
             return recipe_table[i];
     }
     return NULL;
+}
+
+/* Where a member of card `device` stands in its family: a host family has one place. */
+static int32_t member_place(int32_t device_type, int32_t device)
+{
+    return device_type == kDLCPU ? 0 : device;
 }
 
 /* Takes the table for writing, without the interpreter lock: the calls that hold the read lock
@@ -3598,23 +4486,16 @@ static XLA_FFI_Error* wrap_buffer(const XLA_FFI_Api* api, Recipe* r, int32_t i, 
 
 /* Gives the door the framework's stream on a device (the call must not wait for it: the framework
  * orders what follows on that stream), and nothing on a host. */
-static XLA_FFI_Error* adopt_stream(const XLA_FFI_CallFrame* frame, Recipe* r, int32_t* device_id)
+static XLA_FFI_Error* adopt_stream(const XLA_FFI_CallFrame* frame, Recipe* r)
 {
-    *device_id = 0;
     if (r->device_type == kDLCPU)
         return NULL;
     const XLA_FFI_Api* api = frame->api;
-    XLA_FFI_DeviceOrdinal_Get_Args ords
-        = { .struct_size = XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE, .ctx = frame->ctx };
-    XLA_FFI_Error* error = api->XLA_FFI_DeviceOrdinal_Get(&ords);
-    if (error)
-        return error;
     XLA_FFI_Stream_Get_Args stream
         = { .struct_size = XLA_FFI_Stream_Get_Args_STRUCT_SIZE, .ctx = frame->ctx };
-    error = api->XLA_FFI_Stream_Get(&stream);
+    XLA_FFI_Error* error = api->XLA_FFI_Stream_Get(&stream);
     if (error)
         return error;
-    *device_id   = ords.device_ordinal;
     Door* d      = r->door;
     eg_status st = d->fn.eg_stream_use(d->ctx, (uint64_t)(uintptr_t)stream.stream);
     return st == EG_OK ? NULL : door_failure(api, d, st);
@@ -3715,16 +4596,16 @@ static XLA_FFI_Error* gather_buffers(const XLA_FFI_CallFrame* frame, Recipe* r)
     return NULL;
 }
 
-/* One call of a recipe, from adopting the stream to putting it back. */
-static XLA_FFI_Error* run_recipe(XLA_FFI_CallFrame* frame, Recipe* r)
+/* One call of a member, from adopting the stream to putting it back; device_id is the card the
+ * framework reports, which the planes name. */
+static XLA_FFI_Error* run_recipe(XLA_FFI_CallFrame* frame, Recipe* r, int32_t device_id)
 {
     const XLA_FFI_Api* api = frame->api;
     Door* d                = r->door;
     pthread_mutex_lock(&d->launch_lock);
-    int32_t device_id    = 0;
     XLA_FFI_Error* error = gather_buffers(frame, r);
     if (!error)
-        error = adopt_stream(frame, r, &device_id);
+        error = adopt_stream(frame, r);
     int adopted = !error && r->device_type != kDLCPU;
     for (int32_t i = 0; !error && i < r->n_buffers; ++i)
         if (r->slots[i] >= 0)
@@ -3778,8 +4659,53 @@ static XLA_FFI_Error* answer_metadata(const XLA_FFI_Api* api, XLA_FFI_Metadata_E
     return NULL;
 }
 
-/* The handler the framework registers as a call target: looks the recipe up and runs it. */
-static XLA_FFI_Error* launch_target_handler(XLA_FFI_CallFrame* frame)
+/* The refusal of a call on a card the family has no member on, naming the cards it has. */
+static XLA_FFI_Error* no_member(const XLA_FFI_Api* api, const Family* f, int32_t device)
+{
+    char cards[96] = "";
+    size_t at      = 0;
+    for (int32_t k = 0; k < f->capacity && at + 12 < sizeof cards; ++k)
+        if (f->members[k])
+            at += (size_t)snprintf(
+                cards + at, sizeof cards - at, at ? ", %d" : "%d", (int)f->members[k]->device);
+    return call_refused(api, XLA_FFI_Error_Code_NOT_FOUND,
+        "launch recipe %lld has no member for device %d: it was prepared for devices %s; lower the "
+        "function again in this process",
+        (long long)f->number, (int)device, cards);
+}
+
+/* How a context's kind is said in a refusal: a host context or a device context. */
+static const char* context_kind(int32_t device_type)
+{
+    return device_type == kDLCPU ? "a host" : "a device";
+}
+
+/* One call of a family: a call on a host runs only a host family and a call on a device only a
+ * device family, before any buffer is read (the framework hands the handler no word for its
+ * platform, so each platform is registered with the handler of its kind). A host family runs its
+ * one member and asks no card; a device family asks the framework for its card FIRST and runs the
+ * member of that card, which is the one prepared for it, whatever card was current when the
+ * program was lowered. The caller holds the read lock. */
+static XLA_FFI_Error* run_family(XLA_FFI_CallFrame* frame, Family* f, int on_device)
+{
+    if ((f->device_type != kDLCPU) != on_device)
+        return call_refused(frame->api, XLA_FFI_Error_Code_INVALID_ARGUMENT,
+            "launch recipe %lld runs on %s; a call on %s cannot run it", (long long)f->number,
+            context_kind(f->device_type), on_device ? "a device" : "a host");
+    if (f->device_type == kDLCPU)
+        return f->members[0] ? run_recipe(frame, f->members[0], 0) : no_member(frame->api, f, -1);
+    XLA_FFI_DeviceOrdinal_Get_Args ords
+        = { .struct_size = XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE, .ctx = frame->ctx };
+    XLA_FFI_Error* error = frame->api->XLA_FFI_DeviceOrdinal_Get(&ords);
+    if (error)
+        return error;
+    int32_t device = ords.device_ordinal;
+    Recipe* member = device >= 0 && device < f->capacity ? f->members[device] : NULL;
+    return member ? run_recipe(frame, member, device) : no_member(frame->api, f, device);
+}
+
+/* The handler the framework registers as a call target: looks the family up and runs its member. */
+static XLA_FFI_Error* launch_target_handler(XLA_FFI_CallFrame* frame, int on_device)
 {
     if (frame->extension_start && frame->extension_start->type == XLA_FFI_Extension_Metadata)
         return answer_metadata(frame->api, (XLA_FFI_Metadata_Extension*)frame->extension_start);
@@ -3788,44 +4714,37 @@ static XLA_FFI_Error* launch_target_handler(XLA_FFI_CallFrame* frame)
     if (error)
         return error;
     pthread_rwlock_rdlock(&recipe_lock);
-    Recipe* r = recipe_find(number);
-    error     = r ? run_recipe(frame, r)
-                  : call_refused(frame->api, XLA_FFI_Error_Code_NOT_FOUND,
-                        "launch recipe %lld is not registered (it was freed, or never made)",
-                        (long long)number);
+    Family* family = recipe_find(number);
+    error          = family ? run_family(frame, family, on_device)
+                            : call_refused(frame->api, XLA_FFI_Error_Code_NOT_FOUND,
+                                  "launch recipe %lld is not registered (it was freed, or never "
+                                  "made)",
+                                  (long long)number);
     pthread_rwlock_unlock(&recipe_lock);
     return error;
 }
 
-/* launch_target(): the handler as the capsule a framework registers as a foreign-function
- * target (the name is the one XLA reads). */
+static XLA_FFI_Error* launch_target_host(XLA_FFI_CallFrame* frame)
+{
+    return launch_target_handler(frame, 0);
+}
+
+static XLA_FFI_Error* launch_target_device(XLA_FFI_CallFrame* frame)
+{
+    return launch_target_handler(frame, 1);
+}
+
+/* launch_target(on_device): the handler of a host platform (false) or of a device platform
+ * (true) as the capsule a framework registers as a foreign-function target (the name is the one
+ * XLA reads). */
 static PyObject* m_launch_target(PyObject* self, PyObject* args)
 {
     (void)self;
-    (void)args;
-    return PyCapsule_New((void*)launch_target_handler, "xla._CUSTOM_CALL_TARGET", NULL);
-}
-
-/* launch_platform(device_type): the name the framework calls the handler's platform by, for
- * memory of the DLPack device type a door's context states. The handler owns this: the name
- * decides which of its two paths (host memory, or device memory on the framework's stream) a
- * registration reaches. 0 is a host context's own word for host memory. Another device type is
- * ValueError: the handler has no path for it. */
-static PyObject* m_launch_platform(PyObject* self, PyObject* args)
-{
-    (void)self;
-    int device_type = 0;
-    if (!PyArg_ParseTuple(args, "i", &device_type))
+    int on_device;
+    if (!PyArg_ParseTuple(args, "p:launch_target", &on_device))
         return NULL;
-    // a host context states no device type (0): its planes are host memory
-    if (device_type == 0 || device_type == kDLCPU)
-        return PyUnicode_FromString("cpu");
-    if (device_type == kDLCUDA)
-        return PyUnicode_FromString("CUDA");
-    PyErr_Format(PyExc_ValueError,
-        "launch_platform: the launch handler serves no memory of DLPack device type %d",
-        device_type);
-    return NULL;
+    return PyCapsule_New((void*)(on_device ? launch_target_device : launch_target_host),
+        "xla._CUSTOM_CALL_TARGET", NULL);
 }
 
 /* The slot a Python value names: an int, or None (-1) where `allow_none`. */
@@ -3835,13 +4754,9 @@ static int slot_index(PyObject* item, int allow_none, int32_t* out)
         *out = -1;
         return 0;
     }
-    long value = PyLong_AsLong(item);
-    if (value == -1 && PyErr_Occurred())
+    int64_t value;
+    if (arg_within(item, "a slot index", 0, INT32_MAX, &value) < 0)
         return -1;
-    if (value < 0 || value > INT32_MAX) {
-        PyErr_SetString(PyExc_ValueError, "a slot index is a non-negative 32-bit integer");
-        return -1;
-    }
     *out = (int32_t)value;
     return 0;
 }
@@ -3890,7 +4805,7 @@ static Recipe* recipe_new(Door* d, Handle* plan, int32_t n_args, int32_t n_rets,
         recipe_release_memory(r);
         return NULL;
     }
-    if (!count_take(&plan->recipes, "plan")) {
+    if (!count_take(&plan->users, "plan")) {
         d->recipes--;
         recipe_release_memory(r);
         return NULL;
@@ -3902,7 +4817,7 @@ static Recipe* recipe_new(Door* d, Handle* plan, int32_t n_args, int32_t n_rets,
 
 static void recipe_destroy(Recipe* r)
 {
-    r->plan->recipes--;
+    r->plan->users--;
     r->door->recipes--;
     Py_DECREF((PyObject*)r->plan);
     Py_DECREF((PyObject*)r->door);
@@ -3926,6 +4841,14 @@ static int recipe_aliases(Recipe* r, PyObject* aliases)
         if (r->slots[from] >= 0) {
             PyErr_SetString(PyExc_ValueError, "an aliased operand takes no slot: give None");
             return -1;
+        }
+        /* each alias moves its operand once: a second move of the same operand would carry one
+         * value into two results */
+        for (int32_t seen = 0; seen < k; ++seen) {
+            if (r->alias_from[seen] == from) {
+                PyErr_Format(PyExc_ValueError, "operand %d is aliased twice", from);
+                return -1;
+            }
         }
         for (int32_t z = 0; z < r->n_clear; ++z) {
             if (r->clear[z] == r->slots[r->n_args + to]) {
@@ -3986,40 +4909,131 @@ static Recipe* recipe_parse(
     return r;
 }
 
-/* Puts the recipe in the table under the caller's key, or under a number made here when there is
- * no key; 0 with an exception set when the key is taken or memory is out. */
-static int recipe_register(Recipe* r, const long long* key)
+/* Whether two members state one convention: the same buffers, slots, cleared results and aliases.
+ */
+static int same_convention(const Recipe* a, const Recipe* b)
 {
-    recipe_write_lock();
-    int stored = 1;
-    if (key && recipe_find(*key)) {
-        pthread_rwlock_unlock(&recipe_lock);
-        PyErr_Format(PyExc_ValueError, "launch recipe key %lld is registered already", *key);
+    return a->n_args == b->n_args && a->n_buffers == b->n_buffers && a->n_clear == b->n_clear
+        && a->n_alias == b->n_alias
+        && memcmp(a->slots, b->slots, (size_t)a->n_buffers * sizeof *a->slots) == 0
+        && memcmp(a->clear, b->clear, (size_t)a->n_clear * sizeof *a->clear) == 0
+        && memcmp(a->alias_from, b->alias_from, (size_t)a->n_alias * sizeof *a->alias_from) == 0
+        && memcmp(a->alias_to, b->alias_to, (size_t)a->n_alias * sizeof *a->alias_to) == 0;
+}
+
+/* Any member of the family: all of them state the family's convention. */
+static const Recipe* family_member(const Family* f)
+{
+    for (int32_t k = 0; k < f->capacity; ++k)
+        if (f->members[k])
+            return f->members[k];
+    return NULL;
+}
+
+/* The members array of `f` grown to hold place `at`; 0 when memory is out. Under the write lock. */
+static int family_room(Family* f, int32_t at)
+{
+    if (at < f->capacity)
+        return 1;
+    int32_t capacity = at + 1 > 8 ? at + 1 : 8;
+    Recipe** grown   = (Recipe**)realloc((void*)f->members, (size_t)capacity * sizeof *grown);
+    if (!grown)
+        return 0;
+    for (int32_t k = f->capacity; k < capacity; ++k)
+        grown[k] = NULL;
+    f->members  = grown;
+    f->capacity = capacity;
+    return 1;
+}
+
+/* Why a member may not join family `f` with a place `at`, as an exception set, or 0 when it may:
+ * another library, another kind of context (a family holds one device type, and a host family
+ * only its one member), another convention, a card that has a member already. The caller holds the
+ * write lock and releases it. */
+static int refuse_join(const Family* f, const Recipe* r, int32_t at)
+{
+    const Recipe* first = family_member(f);
+    if (r->door->backend != f->backend) {
+        PyErr_Format(PyExc_ValueError,
+            "launch recipe %lld runs on library %s; a door of library %s cannot join it",
+            (long long)f->number, f->backend->name, r->door->backend->name);
+    } else if (r->device_type != f->device_type) {
+        PyErr_Format(PyExc_ValueError, "launch recipe %lld runs on %s; a door of %s cannot join it",
+            (long long)f->number, context_kind(f->device_type), context_kind(r->device_type));
+    } else if (first && !same_convention(first, r)) {
+        PyErr_Format(PyExc_ValueError,
+            "launch recipe %lld binds other slots: a member binds the slots, cleared results and "
+            "aliases of the first",
+            (long long)f->number);
+    } else if (at < f->capacity && f->members[at]) {
+        PyErr_Format(PyExc_ValueError, "launch recipe %lld has a member on device %d already",
+            (long long)f->number, (int)r->device);
+    } else {
         return 0;
     }
-    if (recipe_count == recipe_capacity) {
+    return 1;
+}
+
+/* A family of the number `key`, or of one made here when there is none, that holds `r` at `at`;
+ * NULL with the write lock held and nothing changed when memory is out. */
+static Family* family_make(const long long* key, Recipe* r)
+{
+    Family* f = calloc(1, sizeof *f);
+    if (f && recipe_count == recipe_capacity) {
         size_t capacity = recipe_capacity ? 2 * recipe_capacity : 16;
-        Recipe** grown  = (Recipe**)realloc((void*)recipe_table, capacity * sizeof *grown);
-        stored          = grown != NULL;
-        if (stored) {
+        Family** grown  = (Family**)realloc((void*)recipe_table, capacity * sizeof *grown);
+        if (grown) {
             recipe_table    = grown;
             recipe_capacity = capacity;
+        } else {
+            free(f);
+            f = NULL;
         }
     }
-    if (stored) {
-        if (key) {
-            r->number = *key;
-        } else {
-            while (recipe_find(recipe_next))
-                ++recipe_next;
-            r->number = recipe_next++;
+    if (!f)
+        return NULL;
+    if (key) {
+        f->number = *key;
+    } else {
+        while (recipe_find(recipe_next))
+            ++recipe_next;
+        f->number = recipe_next++;
+    }
+    f->backend                   = r->door->backend;
+    f->device_type               = r->device_type;
+    recipe_table[recipe_count++] = f;
+    return f;
+}
+
+/* Puts the member in the family of the caller's key, which a key no family holds makes, or in a
+ * new family under a number made here when there is no key; answers the number, or -1 with an
+ * exception set when the key's family refuses it or memory is out. */
+static long long recipe_register(Recipe* r, const long long* key)
+{
+    recipe_write_lock();
+    int32_t at       = member_place(r->device_type, r->device);
+    Family* f        = key ? recipe_find(*key) : NULL;
+    int refused      = f && refuse_join(f, r, at);
+    int stored       = 0;
+    long long number = -1;
+    if (!refused) {
+        int made = f == NULL;
+        f        = made ? family_make(key, r) : f;
+        stored   = f && family_room(f, at);
+        if (stored) {
+            f->members[at] = r;
+            f->member_count++;
+            number = f->number;
+        } else if (made && f) {
+            recipe_table[--recipe_count] = NULL;
+            free(f->members);
+            free(f);
         }
-        recipe_table[recipe_count++] = r;
     }
     pthread_rwlock_unlock(&recipe_lock);
-    if (!stored)
+    if (!refused && !stored)
         PyErr_NoMemory();
-    return stored;
+    return number;
 }
 
 /* launch_recipe(plan, operands, results, zero=(), aliases=(), key=None): registers what one foreign
@@ -4048,30 +5062,30 @@ static PyObject* m_launch_recipe(PyObject* self, PyObject* args, PyObject* kw)
     if (door_check(d, WITHOUT_GIL(d->fn.eg_ctx_info(d->ctx, &info))) < 0)
         return NULL;
     if (key_object != Py_None) {
-        key = PyLong_AsLongLong(key_object);
-        if (key == -1 && PyErr_Occurred())
+        int64_t wide;
+        if (arg_within(key_object, "key", 0, INT64_MAX, &wide) < 0)
             return NULL;
-        if (key < 0) {
-            PyErr_SetString(PyExc_ValueError, "launch_recipe: a key is a non-negative integer");
-            return NULL;
-        }
+        key = wide;
     }
     Recipe* r = recipe_parse(d, (Handle*)oplan, operands, results, zero, aliases);
     if (!r)
         return NULL;
     /* the recipe holds the plan's count now, so the plan is not freed: the pointer is read after
      * the take */
-    r->plan_ptr    = atomic_load(&((Handle*)oplan)->ptr);
-    r->device_type = info.device_type != 0 ? info.device_type : kDLCPU;
-    if (!recipe_register(r, key_object != Py_None ? &key : NULL)) {
+    r->plan_ptr      = atomic_load(&((Handle*)oplan)->ptr);
+    r->device_type   = info.device_type != 0 ? info.device_type : kDLCPU;
+    r->device        = r->device_type == kDLCPU ? -1 : info.device;
+    long long number = recipe_register(r, key_object != Py_None ? &key : NULL);
+    if (number < 0) {
         recipe_destroy(r);
         return NULL;
     }
-    return PyLong_FromLongLong(r->number);
+    return PyLong_FromLongLong(number);
 }
 
-/* launch_recipe_free(number): drops a recipe of this Door, after the calls running it; its plan
- * may be freed again. A number is never reused. */
+/* launch_recipe_free(number): drops this Door's member of the family, after the calls running it;
+ * its plan may be freed again. The family and its number go with its last member, and a number
+ * is never reused. */
 static PyObject* m_launch_recipe_free(PyObject* self, PyObject* args)
 {
     Door* d = (Door*)self;
@@ -4079,21 +5093,32 @@ static PyObject* m_launch_recipe_free(PyObject* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "L", &number))
         return NULL;
     recipe_write_lock();
-    Recipe* r = recipe_find(number);
-    if (r && r->door == d) {
+    Family* f = recipe_find(number);
+    Recipe* r = NULL;
+    for (int32_t k = 0; f && !r && k < f->capacity; ++k)
+        if (f->members[k] && f->members[k]->door == d) {
+            r             = f->members[k];
+            f->members[k] = NULL;
+        }
+    Family* dead = NULL;
+    if (r && --f->member_count == 0) {
         size_t at = 0;
-        while (recipe_table[at] != r)
+        while (recipe_table[at] != f)
             ++at;
         recipe_table[at] = recipe_table[--recipe_count];
+        dead             = f;
     }
     pthread_rwlock_unlock(&recipe_lock);
     if (!r) {
-        PyErr_Format(PyExc_ValueError, "launch recipe %lld is not registered", number);
+        if (f)
+            PyErr_Format(PyExc_ValueError, "launch recipe %lld has no member on this door", number);
+        else
+            PyErr_Format(PyExc_ValueError, "launch recipe %lld is not registered", number);
         return NULL;
     }
-    if (r->door != d) {
-        PyErr_Format(PyExc_ValueError, "launch recipe %lld belongs to another Door", number);
-        return NULL;
+    if (dead) {
+        free(dead->members);
+        free(dead);
     }
     recipe_destroy(r);
     Py_RETURN_NONE;
@@ -4102,95 +5127,134 @@ static PyObject* m_launch_recipe_free(PyObject* self, PyObject* args)
 /* ---- the types and the module -------------------------------------------------------------- */
 
 
-static PyMethodDef door_methods[] = {
-    { "ctx_free", m_ctx_free, METH_VARARGS, NULL },
-    { "error", m_error, METH_VARARGS, NULL },
-    { "ctx_info", m_ctx_info, METH_VARARGS, NULL },
-    { "host_threads", m_host_threads, METH_VARARGS, NULL },
-    { "unit_load", KEYWORD_CALL(m_unit_load), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "unit_free", m_unit_free, METH_VARARGS, NULL },
-    { "unit_made_slots", m_unit_made_slots, METH_VARARGS, NULL },
-    { "unit_slot_names", m_unit_slot_names, METH_VARARGS, NULL },
-    { "plane_wrap", KEYWORD_CALL(m_plane_wrap), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "plane_free", m_plane_free, METH_VARARGS, NULL },
-    { "array_layout", m_array_layout, METH_VARARGS, NULL },
-    { "plan_new", KEYWORD_CALL(m_plan_new), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "plan_free", m_plan_free, METH_VARARGS, NULL },
-    { "bind", KEYWORD_CALL(m_bind), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "unbind", m_unbind, METH_VARARGS, NULL },
-    { "clear", m_clear, METH_VARARGS, NULL },
-    { "set_count", m_set_count, METH_VARARGS, NULL },
-    { "launch", m_launch, METH_VARARGS, NULL },
-    { "launch_block", m_launch_block, METH_VARARGS, NULL },
-    { "plan_partitions", m_plan_partitions, METH_VARARGS, NULL },
-    { "plan_tiles", m_plan_tiles, METH_VARARGS, NULL },
-    { "plan_device_capacity", m_plan_device_capacity, METH_VARARGS, NULL },
-    { "launch_recipe", KEYWORD_CALL(m_launch_recipe), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "launch_recipe_free", m_launch_recipe_free, METH_VARARGS, NULL },
-    { "runner_new", KEYWORD_CALL(m_runner_new), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "runner_free", m_runner_free, METH_VARARGS, NULL },
-    { "run", m_run, METH_VARARGS, NULL },
-    { "run_events", m_run_events, METH_VARARGS, NULL },
-    { "runner_graph", m_runner_graph, METH_VARARGS, NULL },
-    { "reverse", m_reverse, METH_VARARGS, NULL },
-    { "reduce", KEYWORD_CALL(m_reduce), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "scan", KEYWORD_CALL(m_scan), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "compact", m_compact, METH_VARARGS, NULL },
-    { "order_by_key", m_order_by_key, METH_VARARGS, NULL },
-    { "reorder", m_reorder, METH_VARARGS, NULL },
-    { "copy", m_copy, METH_VARARGS, NULL },
-    { "record_begin", m_record_begin, METH_VARARGS, NULL },
-    { "record_abort", m_record_abort, METH_VARARGS, NULL },
-    { "record_cond_begin", KEYWORD_CALL(m_record_cond_begin), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "record_cond_arm", m_record_cond_arm, METH_VARARGS, NULL },
-    { "record_cond_end", m_record_cond_end, METH_VARARGS, NULL },
-    { "record_fork_begin", m_record_fork_begin, METH_VARARGS, NULL },
-    { "record_fork_branch", m_record_fork_branch, METH_VARARGS, NULL },
-    { "record_fork_end", m_record_fork_end, METH_VARARGS, NULL },
-    { "record_wait", m_record_wait, METH_VARARGS, NULL },
-    { "record_end", m_record_end, METH_VARARGS, NULL },
-    { "graph_launch", m_graph_launch, METH_VARARGS, NULL },
-    { "graph_reverse", KEYWORD_CALL(m_graph_reverse), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "graph_describe", m_graph_describe, METH_VARARGS, NULL },
-    { "graph_member_nodes", m_graph_member_nodes, METH_VARARGS, NULL },
-    { "graph_node_toggleable", m_graph_node_toggleable, METH_VARARGS, NULL },
-    { "graph_node_enabled", m_graph_node_enabled, METH_VARARGS, NULL },
-    { "graph_node_enable", m_graph_node_enable, METH_VARARGS, NULL },
-    { "graph_host_table", m_graph_host_table, METH_VARARGS, NULL },
-    { "graph_driver_graph", m_graph_driver_graph, METH_VARARGS, NULL },
-    { "host_node", KEYWORD_CALL(m_host_node), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "host_node_free", m_host_node_free, METH_VARARGS, NULL },
-    { "host_call", m_host_call, METH_VARARGS, NULL },
-    { "graph_free", m_graph_free, METH_VARARGS, NULL },
-    { "device_count", m_device_count, METH_VARARGS, NULL },
-    { "device_props", m_device_props, METH_VARARGS, NULL },
-    { "stream_use", m_stream_use, METH_VARARGS, NULL },
-    { "stream_new", m_stream_new, METH_VARARGS, NULL },
-    { "stream_free", m_stream_free, METH_VARARGS, NULL },
-    { "stream_sync", m_stream_sync, METH_VARARGS, NULL },
-    { "event_new", m_event_new, METH_VARARGS, NULL },
-    { "event_free", m_event_free, METH_VARARGS, NULL },
-    { "event_record", m_event_record, METH_VARARGS, NULL },
-    { "event_wait", m_event_wait, METH_VARARGS, NULL },
-    { "event_elapsed", m_event_elapsed, METH_VARARGS, NULL },
-    { "sync", m_sync, METH_VARARGS, NULL },
-    { "plane_new", KEYWORD_CALL(m_plane_new), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "plane_dlpack", KEYWORD_CALL(m_plane_dlpack), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "banded_pack", m_banded_pack, METH_VARARGS, NULL },
-    { "banded_unpack", m_banded_unpack, METH_VARARGS, NULL },
-    { "banded_pack_scalar", m_banded_pack_scalar, METH_VARARGS, NULL },
-    { "plan_entry_figures", m_plan_entry_figures, METH_VARARGS, NULL },
-    { "plan_counters", m_plan_counters, METH_VARARGS, NULL },
-    { "runner_reset", m_runner_reset, METH_VARARGS, NULL },
-    { "runner_figures", m_runner_figures, METH_VARARGS, NULL },
-    { "fft_new", KEYWORD_CALL(m_fft_new), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "fft_run", m_fft_run, METH_VARARGS, NULL },
-    { "fft_free", m_fft_free, METH_VARARGS, NULL },
-    { "gemm_new", KEYWORD_CALL(m_gemm_new), METH_VARARGS | METH_KEYWORDS, NULL },
-    { "gemm_run", m_gemm_run, METH_VARARGS, NULL },
-    { "gemm_free", m_gemm_free, METH_VARARGS, NULL },
-    { NULL, NULL, 0, NULL },
-};
+/* Every method of a Door, A taking positional arguments, K keywords too. Each is called through a
+ * wrapper that runs the body in the section of the Door's records and gives back, when it returns,
+ * the uses the body took (door_ready, handle_ptr). The section protects those records: the open
+ * recording (recording, recorded). It is suspended while a door call runs without the
+ * interpreter state, so two threads' door calls on one context wait in the door's own lock, never
+ * in this one. */
+#define DOOR_METHODS(A, K)                                                                         \
+    A(ctx_free)                                                                                    \
+    A(error)                                                                                       \
+    A(ctx_info)                                                                                    \
+    A(host_threads)                                                                                \
+    K(unit_load)                                                                                   \
+    A(unit_free)                                                                                   \
+    A(unit_made_slots)                                                                             \
+    A(unit_slot_names)                                                                             \
+    K(plane_wrap)                                                                                  \
+    A(plane_free)                                                                                  \
+    A(array_layout)                                                                                \
+    K(plan_new)                                                                                    \
+    A(plan_free)                                                                                   \
+    K(bind)                                                                                        \
+    K(bind_arrays)                                                                                 \
+    K(plan_bind)                                                                                   \
+    A(unbind)                                                                                      \
+    A(clear)                                                                                       \
+    A(set_count)                                                                                   \
+    A(launch)                                                                                      \
+    A(launch_block)                                                                                \
+    A(plan_partitions)                                                                             \
+    A(plan_tiles)                                                                                  \
+    A(plan_device_capacity)                                                                        \
+    K(launch_recipe)                                                                               \
+    A(launch_recipe_free)                                                                          \
+    K(runner_new)                                                                                  \
+    A(runner_free)                                                                                 \
+    A(run)                                                                                         \
+    A(run_events)                                                                                  \
+    A(runner_graph)                                                                                \
+    A(reverse)                                                                                     \
+    K(reduce)                                                                                      \
+    K(scan)                                                                                        \
+    A(compact)                                                                                     \
+    A(order_by_key)                                                                                \
+    A(reorder)                                                                                     \
+    A(copy)                                                                                        \
+    A(record_begin)                                                                                \
+    A(record_abort)                                                                                \
+    K(record_cond_begin)                                                                           \
+    A(record_cond_arm)                                                                             \
+    A(record_cond_end)                                                                             \
+    A(record_fork_begin)                                                                           \
+    A(record_fork_branch)                                                                          \
+    A(record_fork_end)                                                                             \
+    A(record_wait)                                                                                 \
+    A(record_end)                                                                                  \
+    K(record_child_graph)                                                                          \
+    A(graph_launch)                                                                                \
+    K(graph_reverse)                                                                               \
+    A(graph_describe)                                                                              \
+    A(graph_member_nodes)                                                                          \
+    A(graph_node_toggleable)                                                                       \
+    A(graph_node_enabled)                                                                          \
+    A(graph_node_enable)                                                                           \
+    A(graph_host_table)                                                                            \
+    A(graph_driver_graph)                                                                          \
+    K(host_node)                                                                                   \
+    A(host_node_free)                                                                              \
+    A(host_call)                                                                                   \
+    A(graph_free)                                                                                  \
+    A(device_count)                                                                                \
+    A(device_props)                                                                                \
+    A(stream_use)                                                                                  \
+    A(stream_new)                                                                                  \
+    A(stream_free)                                                                                 \
+    A(stream_sync)                                                                                 \
+    A(stream_blocked)                                                                              \
+    A(event_new)                                                                                   \
+    A(event_free)                                                                                  \
+    A(event_record)                                                                                \
+    A(event_wait)                                                                                  \
+    A(event_elapsed)                                                                               \
+    A(sync)                                                                                        \
+    K(plane_new)                                                                                   \
+    K(plane_dlpack)                                                                                \
+    A(emulated_layout)                                                                             \
+    A(emulated_pack)                                                                               \
+    A(emulated_unpack)                                                                             \
+    A(emulated_pack_scalar)                                                                        \
+    A(plan_entry_figures)                                                                          \
+    A(plan_counters)                                                                               \
+    A(runner_reset)                                                                                \
+    A(runner_figures)                                                                              \
+    K(fft_new)                                                                                     \
+    A(fft_run)                                                                                     \
+    A(fft_free)                                                                                    \
+    K(gemm_new)                                                                                    \
+    A(gemm_run)                                                                                    \
+    A(gemm_free)
+
+#define USES_WRAP_A(name)                                                                          \
+    static PyObject* used_##name(PyObject* self, PyObject* args)                                   \
+    {                                                                                              \
+        size_t mark = uses_count;                                                                  \
+        PyObject* res;                                                                             \
+        SECTION_BEGIN(((Door*)self)->records) res = m_##name(self, args);                          \
+        SECTION_END                                                                                \
+        uses_release(mark);                                                                        \
+        return res;                                                                                \
+    }
+#define USES_WRAP_K(name)                                                                          \
+    static PyObject* used_##name(PyObject* self, PyObject* args, PyObject* kw)                     \
+    {                                                                                              \
+        size_t mark = uses_count;                                                                  \
+        PyObject* res;                                                                             \
+        SECTION_BEGIN(((Door*)self)->records) res = m_##name(self, args, kw);                      \
+        SECTION_END                                                                                \
+        uses_release(mark);                                                                        \
+        return res;                                                                                \
+    }
+DOOR_METHODS(USES_WRAP_A, USES_WRAP_K)
+#undef USES_WRAP_A
+#undef USES_WRAP_K
+
+#define METHOD_A(name) { #name, used_##name, METH_VARARGS, NULL },
+#define METHOD_K(name) { #name, KEYWORD_CALL(used_##name), METH_VARARGS | METH_KEYWORDS, NULL },
+static PyMethodDef door_methods[] = { DOOR_METHODS(METHOD_A, METHOD_K){ NULL, NULL, 0, NULL } };
+#undef METHOD_A
+#undef METHOD_K
 
 /* What a handle is: its kind as a word, and whether it is still live. */
 static PyObject* Handle_kind(PyObject* self, void* closure)
@@ -4211,58 +5275,108 @@ static PyGetSetDef handle_getset[] = {
     { NULL, NULL, NULL, NULL, NULL },
 };
 
-/* The callables of the host nodes the handle answers for: a cycle through them (a graph's
- * function that reaches the graph) is collectable. */
+/* The callables the handle keeps: a cycle through them (a graph's function that reaches the graph)
+ * is collectable once nothing that can run them is reachable. Read-only: `keeps` is fixed once the
+ * handle is returned. A cycle is broken by the Callables, whose clear drops the callables; the
+ * handle clears nothing. */
 static int Handle_traverse(PyObject* o, visitproc visit, void* arg)
 {
     Handle* h = (Handle*)o;
     Py_VISIT(Py_TYPE(o));
-    for (Py_ssize_t i = 0; i < h->n_owned; i++) {
-        Py_VISIT(h->owned[i]->fn);
-        Py_VISIT(h->owned[i]->vjp);
-    }
+    Py_VISIT((PyObject*)h->door); /* the Door owns the recording's keeps: a cycle through it */
+    for (Py_ssize_t i = 0; i < h->n_keeps; i++)
+        Py_VISIT(h->keeps[i]);
     return 0;
 }
 
-/* Drops the callables of a cycle: the nodes stay in the door until it frees them, and answer by
- * name if something replays them. */
-static int Handle_clear(PyObject* o)
-{
-    Handle* h = (Handle*)o;
-    for (Py_ssize_t i = 0; i < h->n_owned; i++) {
-        Py_CLEAR(h->owned[i]->fn);
-        Py_CLEAR(h->owned[i]->vjp);
-    }
-    return 0;
-}
-
-/* A handle left alone releases nothing: the door frees it with its context. */
+/* A handle nobody freed is freed at its collection, as its free would free it: no call uses it (a
+ * use holds a reference) and no recipe runs it (a recipe holds one too). A refusal of the door
+ * leaves the handle to the context, which frees what is left of its handles. */
 static void Handle_dealloc(PyObject* o)
 {
     PyTypeObject* t = Py_TYPE(o);
     PyObject_GC_UnTrack(o);
     Handle* h = (Handle*)o;
-    while (h->n_owned)
-        host_node_disown(h->owned[0]);
-    free(h->owned);
+    Door* d   = h->door;
+    /* a use of the context for the release, as a method takes one: a freed context freed the
+     * handle's door object with it */
+    if (count_hold(&d->ctx_users)) {
+        void* ptr = count_close(&h->users) ? atomic_exchange(&h->ptr, NULL) : NULL;
+        if (ptr) {
+            PyObject* raised = PyErr_GetRaisedException();
+            (void)handle_release(d, h->kind, ptr);
+            PyErr_SetRaisedException(raised);
+        }
+        atomic_fetch_sub(&d->ctx_users, 1);
+    }
+    for (Py_ssize_t i = 0; i < h->n_keeps; i++)
+        Py_DECREF(h->keeps[i]);
+    free(h->keeps);
     Py_DECREF((PyObject*)((Handle*)o)->door);
     ((freefunc)PyType_GetSlot(t, Py_tp_free))(o);
     Py_DECREF((PyObject*)t);
 }
 
-static PyType_Slot door_slots[] = { { Py_tp_new, (void*)Door_new },
-    { Py_tp_dealloc, (void*)Door_dealloc }, { Py_tp_methods, door_methods }, { 0, 0 } };
-static PyType_Spec door_spec
-    = { "_aerie.Door", sizeof(Door), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE, door_slots };
+/* Door.backend: the backend as a user reads it ("embedded-c"). */
+static PyObject* Door_backend(PyObject* self, void* closure)
+{
+    (void)closure;
+    return PyUnicode_FromString(((Door*)self)->backend->shown);
+}
+
+/* Door.machine_name: the name its manifest states, which files and symbols are named by. */
+static PyObject* Door_machine_name(PyObject* self, void* closure)
+{
+    (void)closure;
+    return PyUnicode_FromString(((Door*)self)->backend->name);
+}
+
+/* Door.stream: the context's stream as the door states it (eg_ctx_info.stream; -1 on a host). */
+static PyObject* Door_stream(PyObject* self, void* closure)
+{
+    (void)closure;
+    Door* d                 = (Door*)self;
+    struct eg_ctx_info info = { .struct_size = sizeof info };
+    size_t mark             = uses_count;
+    int read = door_ready(d) && door_check(d, WITHOUT_GIL(d->fn.eg_ctx_info(d->ctx, &info))) == 0;
+    uses_release(mark);
+    return read ? PyLong_FromLongLong((long long)info.stream) : NULL;
+}
+
+/* Door.recording: whether a recording is open on the context (record_begin opens it, record_end
+ * and record_abort close it), read in the section that guards the open recording. */
+static PyObject* Door_recording(PyObject* self, void* closure)
+{
+    (void)closure;
+    Door* d = (Door*)self;
+    int recording;
+    SECTION_BEGIN(d->records) recording = d->recording;
+    SECTION_END
+    return PyBool_FromLong(recording);
+}
+
+static PyGetSetDef door_getset[] = {
+    { "backend", Door_backend, NULL, NULL, NULL },
+    { "machine_name", Door_machine_name, NULL, NULL, NULL },
+    { "stream", Door_stream, NULL, NULL, NULL },
+    { "recording", Door_recording, NULL, NULL, NULL },
+    { NULL, NULL, NULL, NULL, NULL },
+};
+
+static PyType_Slot door_slots[]
+    = { { Py_tp_new, (void*)Door_new }, { Py_tp_dealloc, (void*)Door_dealloc },
+          { Py_tp_traverse, (void*)Door_traverse }, { Py_tp_clear, (void*)Door_clear },
+          { Py_tp_methods, door_methods }, { Py_tp_getset, door_getset }, { 0, 0 } };
+static PyType_Spec door_spec = { "_aerie.Door", sizeof(Door), 0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_HAVE_GC, door_slots };
 static void Backend_dealloc(PyObject* o);
 static PyType_Slot backend_slots[] = { { Py_tp_dealloc, (void*)Backend_dealloc }, { 0, 0 } };
 static PyType_Spec backend_spec    = { "_aerie.Backend", sizeof(Backend), 0,
     Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
     backend_slots };
-static PyType_Slot handle_slots[]
-    = { { Py_tp_dealloc, (void*)Handle_dealloc }, { Py_tp_traverse, (void*)Handle_traverse },
-          { Py_tp_clear, (void*)Handle_clear }, { Py_tp_getset, handle_getset }, { 0, 0 } };
-static PyType_Spec handle_spec = { "_aerie.Handle", sizeof(Handle), 0,
+static PyType_Slot handle_slots[]  = { { Py_tp_dealloc, (void*)Handle_dealloc },
+    { Py_tp_traverse, (void*)Handle_traverse }, { Py_tp_getset, handle_getset }, { 0, 0 } };
+static PyType_Spec handle_spec     = { "_aerie.Handle", sizeof(Handle), 0,
     Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION
         | Py_TPFLAGS_HAVE_GC,
     handle_slots };
@@ -4536,11 +5650,14 @@ static void Backend_dealloc(PyObject* o)
     Py_DECREF((PyObject*)t);
 }
 
-PyObject* aerie_backend_new(ob_backend* lib)
+PyObject* aerie_backend_new(ob_backend* lib, const char* name, const char* shown)
 {
     Backend* b = (Backend*)PyType_GenericAlloc(backend_type, 0);
-    if (b)
-        b->lib = lib;
+    if (b) {
+        b->lib   = lib;
+        b->name  = name;
+        b->shown = shown;
+    }
     return (PyObject*)b;
 }
 
@@ -4554,7 +5671,7 @@ int aerie_backend_lib(PyObject* o, ob_backend** lib)
         Py_XDECREF(name);
         return -1;
     }
-    *lib = ((Backend*)o)->lib;
+    *lib = atomic_load(&((Backend*)o)->lib);
     if (!*lib) {
         PyErr_SetString(PyExc_ValueError, "the backend is closed");
         return -1;
@@ -4564,212 +5681,67 @@ int aerie_backend_lib(PyObject* o, ob_backend** lib)
 
 int aerie_backend_enter(PyObject* o, ob_backend** lib)
 {
-    if (aerie_backend_lib(o, lib) < 0)
+    if (aerie_backend_lib(o, lib) < 0 || backend_hold((Backend*)o) < 0)
         return -1;
-    _Atomic Py_ssize_t* calls = &((Backend*)o)->calls;
-    Py_ssize_t seen           = atomic_load(calls);
-    while (seen != COUNT_CLOSED) {
-        if (atomic_compare_exchange_weak(calls, &seen, seen + 1))
-            return 0;
-    }
-    PyErr_SetString(PyExc_ValueError, "the backend is closed");
-    return -1;
+    return 0;
 }
 
 void aerie_backend_leave(PyObject* o)
 {
-    atomic_fetch_sub(&((Backend*)o)->calls, 1);
+    backend_unhold((Backend*)o);
 }
 
-/* Takes out of the table of doors the doors made from `b`, with their keys, as a list of Doors;
- * NULL with the refusal raised when one serves launch recipes or a door made outside the table
- * (Door(backend)) still holds a context, either of which keeps the library from being unloaded.
- * Nothing is taken out when it refuses. */
-static PyObject* backend_take_doors(Backend* b)
+/* Empties the table of doors of the doors made from `b`: the table's references are dropped
+ * outside its lock, since dropping a Door frees its context. 0, or -1 with the error raised. */
+static int backend_forget_doors(Backend* b)
 {
     PyObject* mine = PyList_New(0);
     PyObject* keys = PyList_New(0);
     PyObject *key, *door;
-    Py_ssize_t at = 0, with_context = 0;
-    int refused = 0;
+    Py_ssize_t at = 0;
+    int rc        = mine && keys ? 0 : -1;
     doors_acquire();
-    while (mine && keys && doors_by_place && PyDict_Next(doors_by_place, &at, &key, &door)) {
-        if (PyTuple_GetItem(key, 0) != (PyObject*)b)
-            continue;
-        refused |= atomic_load(&((Door*)door)->recipes) > 0;
-        with_context += ((Door*)door)->ctx != NULL;
-        if (PyList_Append(mine, door) < 0 || PyList_Append(keys, key) < 0)
-            Py_CLEAR(mine);
+    while (rc == 0 && doors_by_place && PyDict_Next(doors_by_place, &at, &key, &door)) {
+        if (PyTuple_GetItem(key, 0) == (PyObject*)b
+            && (PyList_Append(mine, door) < 0 || PyList_Append(keys, key) < 0))
+            rc = -1;
     }
-    if (mine && keys && !refused && with_context == b->live_doors) {
-        for (Py_ssize_t i = 0; i < PyList_Size(keys); i++)
-            if (PyDict_DelItem(doors_by_place, PyList_GetItem(keys, i)) < 0)
-                Py_CLEAR(mine);
-    } else if (mine && keys) {
-        if (refused)
-            PyErr_SetString(
-                PyExc_ValueError, "the backend's context serves launch recipes; free them first");
-        else
-            PyErr_Format(PyExc_ValueError,
-                "the backend still has %zd open contexts made outside door_at; free them first",
-                b->live_doors - with_context);
-        Py_CLEAR(mine);
-    }
+    for (Py_ssize_t i = 0; rc == 0 && i < PyList_Size(keys); i++)
+        rc = PyDict_DelItem(doors_by_place, PyList_GetItem(keys, i));
     pthread_mutex_unlock(&doors_lock);
     Py_XDECREF(keys);
-    return mine;
+    Py_XDECREF(mine);
+    return rc;
 }
 
-/* The library of an open backend, for backend_close: frees the contexts of its doors, which the
- * unloaded library could not free, and marks the backend closed. -1 with the refusal raised when
- * it is no backend, is closed already, or a context of it is in use. */
+/* The library of an open backend, for backend_close: empties its door cache, then closes it unless
+ * a Door, an export or a call still holds it. -1 with the refusal raised when it is no backend, is
+ * closed already, or is held. */
 int aerie_backend_take(PyObject* o, ob_backend** lib)
 {
-    if (aerie_backend_lib(o, lib) < 0)
+    if (aerie_backend_lib(o, lib) < 0 || backend_forget_doors((Backend*)o) < 0)
         return -1;
-    Backend* b = (Backend*)o;
-    if (!count_close(&b->calls)) {
-        PyErr_SetString(PyExc_ValueError, "the backend is in use by a call; wait for it to return");
+    Backend* b      = (Backend*)o;
+    Py_ssize_t held = 0;
+    if (!atomic_compare_exchange_strong(&b->holders, &held, COUNT_CLOSED)) {
+        if (held == COUNT_CLOSED)
+            PyErr_SetString(PyExc_ValueError, "the backend is closed");
+        else
+            PyErr_Format(PyExc_ValueError,
+                "the backend is in use: %zd doors, DLPack exports or calls hold it; drop them "
+                "before closing it",
+                held);
         return -1;
     }
-    PyObject* doors = backend_take_doors(b);
-    if (!doors) {
-        atomic_store(&b->calls, 0); /* refused: the backend stays open */
-        return -1;
-    }
-    for (Py_ssize_t i = 0; i < PyList_Size(doors); i++) {
-        Door* d = (Door*)PyList_GetItem(doors, i);
-        (void)count_close(&d->recipes);
-        door_free_context(d);
-    }
-    Py_DECREF(doors);
-    ((Backend*)o)->lib = NULL;
+    *lib = atomic_exchange(&b->lib, NULL);
     return 0;
 }
 
-static PyMethodDef module_functions[] = { { "launch_target", m_launch_target, METH_NOARGS, NULL },
-    { "launch_platform", m_launch_platform, METH_VARARGS, NULL },
+static PyMethodDef module_functions[] = { { "launch_target", m_launch_target, METH_VARARGS, NULL },
     { "library_info", m_library_info, METH_VARARGS, NULL },
     { "door_at", m_door_at, METH_VARARGS, NULL },
     { "door_serving", m_door_serving, METH_VARARGS, NULL },
     { "doors_made", m_doors_made, METH_VARARGS, NULL }, { NULL, NULL, 0, NULL } };
-
-/* The door's enums and flag bits, under the header's own names. */
-#define DOOR_CONSTANTS(X)                                                                          \
-    X(EG_STRUCTURE_HOST_TEAM)                                                                      \
-    X(EG_STRUCTURE_HOST_SERIAL)                                                                    \
-    X(EG_STRUCTURE_DEVICE)                                                                         \
-    X(EG_REDUCE_COMPENSATED)                                                                       \
-    X(EG_REDUCE_FIXED)                                                                             \
-    X(EG_REDUCE_SUM)                                                                               \
-    X(EG_REDUCE_MAX)                                                                               \
-    X(EG_REDUCE_MIN)                                                                               \
-    X(EG_REDUCE_ALL)                                                                               \
-    X(EG_REDUCE_ANY)                                                                               \
-    X(EG_SCAN_SUM)                                                                                 \
-    X(EG_SCAN_MIN)                                                                                 \
-    X(EG_SCAN_MAX)                                                                                 \
-    X(EG_SCAN_EXCLUSIVE)                                                                           \
-    X(EG_REDUCE_PAIR)                                                                              \
-    X(EG_STREAM_DRIVER_DEFAULT)                                                                    \
-    X(EG_STEPS_REVERSE_PER_STEP)                                                                   \
-    X(EG_STEPS_REVERSE_FUSED)                                                                      \
-    X(EG_STEPS_REVERSE_AUTO)                                                                       \
-    X(EG_EVENTS_STEP)                                                                              \
-    X(EG_EVENTS_REFINE)                                                                            \
-    X(EG_EVENT_PENDING)                                                                            \
-    X(EG_EVENT_REFINED)                                                                            \
-    X(EG_EVENT_AT_STEP)                                                                            \
-    X(EG_EVENT_NONE)                                                                               \
-    X(EG_EVENT_GRAZE)                                                                              \
-    X(EG_EVENT_TWO)                                                                                \
-    X(EG_NO_EVENT_REFUSE)                                                                          \
-    X(EG_NO_EVENT_ZERO)                                                                            \
-    X(EG_DERIVED_TAPE)                                                                             \
-    X(EG_DERIVED_TAPE_FUSED)                                                                       \
-    X(EG_DERIVED_STEP_VJP)                                                                         \
-    X(EG_DERIVED_FUSED_VJP)                                                                        \
-    X(EG_DERIVED_REFINE_ENTRY)                                                                     \
-    X(EG_DERIVED_REFINE_NEWTON)                                                                    \
-    X(EG_DERIVED_REFINE_VJP)                                                                       \
-    X(EG_DERIVED_STATE_GUARD)                                                                      \
-    X(EG_DERIVED_STATE_GUARD_VJP)                                                                  \
-    X(EG_MODE_HOST)                                                                                \
-    X(EG_MODE_BAND)                                                                                \
-    X(EG_MODE_FUSED_ONE)                                                                           \
-    X(EG_MODE_PERSIST)                                                                             \
-    X(EG_COND_IF)                                                                                  \
-    X(EG_COND_IF_ELSE)                                                                             \
-    X(EG_COND_WHILE)                                                                               \
-    X(EG_COND_SWITCH)                                                                              \
-    X(EG_COND_NEGATE)                                                                              \
-    X(EG_REVERSE_STRICT)                                                                           \
-    X(EG_HOST_NODE_NOT_BITWISE)                                                                    \
-    X(EG_RECORD_DIFF)                                                                              \
-    X(EG_DESCRIBE_RECORDING)                                                                       \
-    X(EG_GNODE_LAUNCH)                                                                             \
-    X(EG_GNODE_RUN)                                                                                \
-    X(EG_GNODE_REDUCE)                                                                             \
-    X(EG_GNODE_COPY)                                                                               \
-    X(EG_GNODE_FFT)                                                                                \
-    X(EG_GNODE_GEMM)                                                                               \
-    X(EG_GNODE_COND)                                                                               \
-    X(EG_GNODE_ARM)                                                                                \
-    X(EG_GNODE_FORK)                                                                               \
-    X(EG_GNODE_BRANCH)                                                                             \
-    X(EG_GNODE_JOIN)                                                                               \
-    X(EG_GNODE_WAIT)                                                                               \
-    X(EG_GNODE_SCAN)                                                                               \
-    X(EG_GNODE_COMPACT)                                                                            \
-    X(EG_GNODE_ORDER)                                                                              \
-    X(EG_GNODE_REORDER)                                                                            \
-    X(EG_GNODE_HOST)                                                                               \
-    X(EG_GSIDE_NONE)                                                                               \
-    X(EG_GSIDE_DEVICE)                                                                             \
-    X(EG_GSIDE_HOST)                                                                               \
-    X(EG_ACCESS_READ)                                                                              \
-    X(EG_ACCESS_WRITE)                                                                             \
-    X(EG_GEDGE_RAW)                                                                                \
-    X(EG_GEDGE_WAR)                                                                                \
-    X(EG_GEDGE_WAW)                                                                                \
-    X(EG_GEDGE_WAIT)                                                                               \
-    X(EG_GEDGE_JOIN)                                                                               \
-    X(EG_GEDGE_ORDER)                                                                              \
-    X(EG_RUN_RECORD)                                                                               \
-    X(EG_RUN_REORDER)                                                                              \
-    X(EG_RUN_SLOT_FILL)                                                                            \
-    X(EG_REPORT_DONE)                                                                              \
-    X(EG_REPORT_EXACT_STEPS)                                                                       \
-    X(EG_REPORT_SLOT_FILL)                                                                         \
-    X(EG_REPORT_DISPATCH)                                                                          \
-    X(EG_DISPATCH_POLICY_SEGMENTED)                                                                \
-    X(EG_DISPATCH_POLICY_UNPRICED)                                                                 \
-    X(EG_CAP_HOST)                                                                                 \
-    X(EG_CAP_DEVICE)                                                                               \
-    X(EG_CAP_COND_IF_ELSE)                                                                         \
-    X(EG_CAP_COND_SWITCH)                                                                          \
-    X(EG_MEM_HOST)                                                                                 \
-    X(EG_MEM_PINNED)                                                                               \
-    X(EG_MEM_DEVICE)                                                                               \
-    X(EG_PLANE_ZERO)                                                                               \
-    X(EG_DEVICE_DEFAULT)                                                                           \
-    X(EG_UNIT_CHECKED)                                                                             \
-    X(EG_ENTRY_CHECKED)                                                                            \
-    X(EG_ENTRY_DEVICE)                                                                             \
-    X(EG_ENTRY_PERSIST)                                                                            \
-    X(EG_FFT_C2C)                                                                                  \
-    X(EG_FFT_R2C)                                                                                  \
-    X(EG_FFT_C2R)                                                                                  \
-    X(EG_FFT_NORM_BACKWARD)                                                                        \
-    X(EG_FFT_NORM_FORWARD)                                                                         \
-    X(EG_FFT_NORM_ORTHO)                                                                           \
-    X(EG_FFT_INVERSE)                                                                              \
-    X(EG_FFT_ADJOINT)                                                                              \
-    X(EG_ENTRY_GEMM)                                                                               \
-    X(EG_GEMM_TRANS_A)                                                                             \
-    X(EG_GEMM_TRANS_B)                                                                             \
-    X(EG_GEMM_TRANS_C)                                                                             \
-    X(EG_GEMM_ACCUMULATE)
 
 /* Adds the Door and Handle types, the door's constants and the digest width to the module; the
  * exception classes must be in it already (aerie_add_errors). */
@@ -4792,7 +5764,8 @@ int aerie_add_door(PyObject* module)
     }
     host_view_type = (PyTypeObject*)PyType_FromSpec(&host_view_spec);
     backend_type   = (PyTypeObject*)PyType_FromSpec(&backend_spec);
-    if (!host_view_type || !backend_type)
+    callables_type = (PyTypeObject*)PyType_FromSpec(&callables_spec);
+    if (!host_view_type || !backend_type || !callables_type)
         return -1;
     door_type   = (PyTypeObject*)door;
     handle_type = (PyTypeObject*)handle;
@@ -4803,10 +5776,5 @@ int aerie_add_door(PyObject* module)
         || PyModule_AddObject(module, "Handle", handle) < 0
         || PyModule_AddObject(module, "Backend", (PyObject*)backend_type) < 0)
         return -1;
-#define X(name)                                                                                    \
-    if (PyModule_AddIntConstant(module, #name, (long)(name)) < 0)                                  \
-        return -1;
-    DOOR_CONSTANTS(X)
-#undef X
-    return PyModule_AddIntConstant(module, "EG_DIGEST_BYTES", EG_DIGEST_BYTES);
+    return aerie_add_door_constants(module);
 }

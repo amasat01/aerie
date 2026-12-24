@@ -12,7 +12,7 @@
   },
   "compile": [
     "{compiler}", "-ccbin", "{host_compiler}", "-{form}", "-std=c++20", "-arch={arch}", "-{level}", "-Xptxas", "-{level}", "{figures}",
-    "-I", "{include:aether}", "-I", "{include:eagle}", "{defines}", "-I{include:facts}",
+    "-I", "{include:aether}", "-I", "{include:eagle}", "-I", "{include:raptor}", "{defines}", "-I{include:facts}",
     "-MD", "-MF", "{depfile}", "{source}", "-o", "{output}"
   ],
   "figures": {"ptx": [], "cubin": ["-Xptxas", "-v"]},
@@ -27,11 +27,11 @@
       "cubin": ["-std=c++20", "-arch={sm}", "-default-device", "-D__builtin_inf()=__longlong_as_double(0x7ff0000000000000LL)"]
     },
     "compile": ["{flags}", "-I{include:cccl}", "{defines}"],
-    "headers": ["aether", "eagle", "facts", "rtc"]
+    "headers": ["aether", "eagle", "facts", "raptor", "rtc"]
   },
   "image_format": {"virtual_arch": "ptx", "driver_unknown": "cubin", "compiler_newer": "cubin", "otherwise": "ptx"},
   "compile_set": [
-    "{host_compiler}", "-std=c++20", "-fPIC", "-I", "{include:eagle}", "{defines}", "-MD", "-MF", "{depfile}", "-c", "{source}", "-o", "{object}"
+    "{host_compiler}", "-std=c++20", "-fPIC", "-I", "{include:eagle}", "-I", "{include:raptor}", "{defines}", "-MD", "-MF", "{depfile}", "-c", "{source}", "-o", "{object}"
   ],
   "link": {
     "linux": ["{host_compiler}", "-shared", "-o", "{output}", "{objects}"],

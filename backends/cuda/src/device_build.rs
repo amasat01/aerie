@@ -2,11 +2,11 @@
 //! form of image the build makes (`ptx` or `cubin`) and the argv template of the one compile that makes it. Every flag and
 //! every rule is read from `cuda_image.json`; nothing is probed. Places the caller fills in are written `{compiler}`,
 //! `{host_compiler}` (the compiler of the set's host objects, which the device compiler is told with `-ccbin` so that one C++
-//! runtime serves the whole library), `{source}`, `{output}`, `{depfile}`, `{include:aether}`, `{include:eagle}`, `{include:facts}`
-//! and `{defines}`, as the host compile writes them; `{defines}` stands for one `-D<define>` element for each define and for nothing when there is none.
+//! runtime serves the whole library), `{source}`, `{output}`, `{depfile}`, `{include:aether}`, `{include:eagle}`,
+//! `{include:raptor}`, `{include:facts}` and `{defines}`, as the host compile writes them; `{defines}` stands for one `-D<define>` element for each define and for nothing when there is none.
 use crate::device_facts::{arch_names, flags_of};
 use aerie_lowering::facts::{closed, member, names_of, text_of, Failed};
-use aether_writers::contract::Json;
+use aether_contract::json::Json;
 
 /// The release `major.minor` of a stated compiler or driver as a pair; `what` names it in the refusal.
 fn release_pair(text: &str, what: &str) -> Result<(u32, u32), Failed> {

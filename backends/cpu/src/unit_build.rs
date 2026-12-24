@@ -5,8 +5,8 @@ use crate::{host_facts, host_state, Cpu};
 use aerie_lowering::backend::Backend;
 use aerie_lowering::facts::{self, CardSet, Failed};
 use aerie_lowering::tool::{self, facts_for, parse, refuse, strings, text, text_in};
-use aether_writers::contract::Json;
-use rcore::json::J;
+use aether_contract::json::Json;
+use codec::json::J;
 use std::path::Path;
 use toolkit::{wire, Toolkit};
 
@@ -139,6 +139,13 @@ pub(crate) fn stated_machine(machine: &Json) -> Result<(String, String), Failed>
     // the family and release the compiler's predefined macros state; a compiler that is not GCC states no release
     let family = tool.and_then(|t| t.get("family"));
     put("gcc", family.and_then(|f| f.get("gcc")).cloned());
+    // the compiler's own words when its macros could not be read, which a refusal of the unstated family quotes
+    put(
+        "family_failed",
+        tool.and_then(|t| t.get("failed"))
+            .and_then(|f| f.get("family"))
+            .cloned(),
+    );
     put(
         "gcc_release",
         family
@@ -161,8 +168,7 @@ pub(crate) fn stated_extras(asked: &Json) -> Result<Vec<(String, Json)>, toolkit
     let Some(profile) = asked.get("options").and_then(|o| text(o, "profile")) else {
         return Ok(vec![]);
     };
-    let dir = facts::facts_dir(None).map_err(refuse)?;
-    let cards = CardSet::new(&dir, &[], Cpu.card_names());
+    let cards = CardSet::new(Cpu.documents());
     let exact = host_facts::profile_is_exact(&cards, profile)
         .map_err(|why| refuse(why.refusal().reason))?;
     Ok(vec![("exact".into(), Json::Bool(exact))])
@@ -188,7 +194,7 @@ pub(crate) fn default_options(
         return Ok(vec![]);
     }
     let (_, stated) = stated_machine(&found).map_err(failed)?;
-    let (record, _) = facts::split_stated(&stated).map_err(failed)?;
+    let record = facts::stated_record(&stated).map_err(failed)?;
     let stated = host_state::read_stated(&record).map_err(failed)?;
     let gcc = host_facts::is_gcc(&stated).map_err(failed)?;
     let isa = stated.isa.unwrap_or_else(|| host_state::probe().isa);

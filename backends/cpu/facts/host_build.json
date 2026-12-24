@@ -11,7 +11,7 @@
   "always": ["-fno-math-errno"],
   "unit_tail": ["-std=c++23", "-fPIC", "-DAETHER_CPP_MODE"],
   "includes": {
-    "roots": ["-I", "{include:aether}", "-I", "{include:eagle}"],
+    "roots": ["-I", "{include:aether}", "-I", "{include:eagle}", "-I", "{include:raptor}"],
     "served": ["-I{include:served}"]
   },
   "defines": ["{defines}"],

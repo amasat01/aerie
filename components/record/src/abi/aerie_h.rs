@@ -3,7 +3,7 @@
 use std::ffi::{c_char, c_int, c_void};
 
 /// The door number, `OB_ABI`.
-pub const OB_ABI: u32 = 15;
+pub const OB_ABI: u32 = 20;
 
 /// An IR context of the IR door (`rx_ctx`): opaque.
 #[repr(C)]
@@ -103,4 +103,6 @@ pub struct ObTable {
     pub author: unsafe extern "C" fn(*mut RxCtx, *const u32, usize, *const c_char, *const c_char, usize, *mut ObReply) -> i32,
     /// The header's `ob_table.publish`.
     pub publish: unsafe extern "C" fn(*const c_char, usize, *const c_char, *mut ObReply) -> i32,
+    /// The header's `ob_table.writer`.
+    pub writer: unsafe extern "C" fn(*mut ObReply) -> i32,
 }

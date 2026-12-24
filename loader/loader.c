@@ -28,6 +28,7 @@ struct ob_backend {
     const ob_table* table;
     _Atomic uint64_t word;
     char name[64];
+    char shown[64]; /* the word a user reads for name */
     char identity[65];
 };
 
@@ -376,6 +377,7 @@ static int32_t answer_failure(ob_backend* lib, const failure* f, ob_answer** out
    with this file, in a table member's form and protocol; omf_name answers the name a backend
    folder's manifest states. */
 int32_t omf_name(const char* folder, ob_reply* reply);
+int32_t omf_shown(const char* name, ob_reply* reply);
 int32_t omf_target_id(const char* name, ob_reply* reply);
 int32_t omf_roster(const char* folders, ob_reply* reply);
 int32_t omf_serving(const char* roster, const char* target, ob_reply* reply);
@@ -385,7 +387,7 @@ void omf_release(ob_reply* reply);
    manifest's static library, in the same form and protocol. */
 int32_t orc_plan(const char* roster, const char* targets, ob_reply* reply);
 int32_t orc_build_key(const char* inputs, ob_reply* reply);
-int32_t orc_published(const char* folder, ob_reply* reply);
+int32_t orc_published(const char* folder, const char* ask, ob_reply* reply);
 int32_t orc_store(const char* op, const char* root, ob_reply* reply);
 void orc_release(ob_reply* reply);
 
@@ -404,8 +406,14 @@ int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out)
         return answer_reply(NULL, omf_release, "open", status, &reply, 1, out);
     char path[4096];
     snprintf(path, sizeof path, "%s/libaerie_%s.%s", folder, reply.text, LIBRARY_SUFFIX);
-    char name[64];
+    char name[64], shown[64];
     snprintf(name, sizeof name, "%s", reply.text);
+    omf_release(&reply);
+    reply  = fresh_reply();
+    status = omf_shown(name, &reply);
+    if (status != RX_OK)
+        return answer_reply(NULL, omf_release, "open", status, &reply, 1, out);
+    snprintf(shown, sizeof shown, "%s", reply.text);
     omf_release(&reply);
     FILE* present = fopen(path, "rb");
     if (!present)
@@ -427,6 +435,15 @@ int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out)
         return refuse(NULL, out, RX_REFUSED, "door_number", "open",
             "the library speaks backend door %u, this binding speaks %d", abi, OB_ABI);
     }
+    /* the manifest's name is the one a backend goes by; a library that states another is refused,
+       so ob_name answers both */
+    if (!table->name || strcmp(table->name, name) != 0) {
+        char stated[64];
+        snprintf(stated, sizeof stated, "%s", table->name ? table->name : "");
+        dlclose(handle);
+        return refuse(NULL, out, RX_REFUSED, "", "open", "%s states the name %s, its manifest %s",
+            path, stated, name);
+    }
     ob_backend* made = calloc(1, sizeof *made);
     if (!made) {
         dlclose(handle);
@@ -436,7 +453,8 @@ int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out)
     made->handle = handle;
     made->table  = table;
     atomic_init(&made->word, 0);
-    snprintf(made->name, sizeof made->name, "%s", table->name ? table->name : "");
+    snprintf(made->name, sizeof made->name, "%s", name);
+    snprintf(made->shown, sizeof made->shown, "%s", shown);
     snprintf(made->identity, sizeof made->identity, "%s", table->identity ? table->identity : "");
     *lib = made;
     *out = &EMPTY;
@@ -466,6 +484,11 @@ int32_t ob_close(ob_backend* lib, ob_answer** out)
 const char* ob_name(const ob_backend* lib)
 {
     return lib ? lib->name : NULL;
+}
+
+const char* ob_shown(const ob_backend* lib)
+{
+    return lib ? lib->shown : NULL;
 }
 
 const char* ob_identity(const ob_backend* lib)
@@ -570,6 +593,21 @@ int32_t ob_card(ob_backend* lib, const char* name, ob_answer** out)
     ob_reply reply = fresh_reply();
     int32_t status = lib->table->card(name, &reply);
     return answer_reply(lib, lib->table->release, "card", status, &reply, 1, out);
+}
+
+int32_t ob_writer(ob_backend* lib, ob_answer** out)
+{
+    if (!out)
+        return RX_BADARG;
+    int32_t entered = enter(lib, "writer", out);
+    if (entered != RX_OK)
+        return entered;
+    if (!lib->table->writer)
+        return refuse(
+            lib, out, RX_REFUSED, "", "writer", "the %s backend states no writer entry", lib->name);
+    ob_reply reply = fresh_reply();
+    int32_t status = lib->table->writer(&reply);
+    return answer_reply(lib, lib->table->release, "writer", status, &reply, 1, out);
 }
 
 int32_t ob_machine(ob_backend* lib, const char* ask, ob_answer** out)
@@ -750,7 +788,7 @@ int32_t ob_serving(const char* roster, const char* target, ob_answer** out)
 }
 
 int32_t ob_publish(
-    ob_backend* lib, const char* inputs, size_t inputs_len, const char* folder, ob_answer** out)
+    ob_backend* lib, const char* inputs, size_t inputs_len, const char* root, ob_answer** out)
 {
     if (!out)
         return RX_BADARG;
@@ -758,9 +796,9 @@ int32_t ob_publish(
     if (entered != RX_OK)
         return entered;
     MISSING_SIZED(lib, out, "publish", inputs, inputs_len);
-    MISSING(lib, out, "publish", folder);
+    MISSING(lib, out, "publish", root);
     ob_reply reply = fresh_reply();
-    int32_t status = lib->table->publish(inputs, inputs_len, folder, &reply);
+    int32_t status = lib->table->publish(inputs, inputs_len, root, &reply);
     return answer_reply(lib, lib->table->release, "publish", status, &reply, 1, out);
 }
 
@@ -785,13 +823,14 @@ int32_t ob_build_key(const char* inputs, ob_answer** out)
     return answer_reply(NULL, orc_release, "build_key", status, &reply, 1, out);
 }
 
-int32_t ob_published(const char* folder, ob_answer** out)
+int32_t ob_published(const char* folder, const char* ask, ob_answer** out)
 {
     if (!out)
         return RX_BADARG;
     MISSING(NULL, out, "published", folder);
+    MISSING(NULL, out, "published", ask);
     ob_reply reply = fresh_reply();
-    int32_t status = orc_published(folder, &reply);
+    int32_t status = orc_published(folder, ask, &reply);
     return answer_reply(NULL, orc_release, "published", status, &reply, 1, out);
 }
 

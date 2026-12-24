@@ -5,7 +5,7 @@ use super::card::BuildNumbers;
 use super::request::KernelRequest;
 use super::unit_meta::{PeerFusion, PeerNumbers, PeerRecord, UnitMeta};
 use crate::facts::FusionRow;
-use aether_writers::refuse::{bad, Refusal};
+use aether_contract::refuse::{bad, Refusal};
 
 /// The numbers the steps of a lowering decide on, as a card states them.
 fn numbers_of(card: &BuildNumbers) -> PeerNumbers {
@@ -73,13 +73,36 @@ pub(super) fn record(
     }
 }
 
-/// Refuses a lowering whose units are not the units the leader named: this library cannot meet the leader's cut.
+/// Whether `name` is a unit the stage split of the kernel `entry` makes: its source unit or a numbered stage.
+pub(super) fn is_stage_of(entry: &str, name: &str) -> bool {
+    name.strip_prefix(entry)
+        .and_then(|rest| rest.strip_prefix('_'))
+        .is_some_and(|rest| {
+            rest == "source" || (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Refuses a lowering whose cut is not the leader's: this library cannot meet it. The cut is the entry unit and the units every
+/// library lists alike; the stage units a library's own split adds (its source unit and its numbered stages, which only its target's
+/// writer decides) are its own and are not compared.
 pub(super) fn check_cut(request: &KernelRequest, units: &[&UnitMeta]) -> Result<(), Refusal> {
     let Some((leader, peer)) = &request.peer else {
         return Ok(());
     };
     let ours: Vec<&str> = units.iter().map(|u| u.name.as_str()).collect();
-    match ours == peer.units {
+    let shared = |names: &[&str]| -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| !is_stage_of(&request.name, name))
+            .map(|name| (*name).to_string())
+            .collect()
+    };
+    let theirs: Vec<&str> = peer.units.iter().map(String::as_str).collect();
+    let alike = ours == theirs
+        || (ours.contains(&request.name.as_str())
+            && theirs.contains(&request.name.as_str())
+            && shared(&ours) == shared(&theirs));
+    match alike {
         true => Ok(()),
         false => Err(bad(format!(
             "{:?}: the cut of the {leader:?} library is the units {:?}; this library lowers the units {ours:?}",

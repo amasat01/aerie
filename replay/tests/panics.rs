@@ -12,16 +12,15 @@
 )]
 
 use aerie_lowering::aerie_h::ObReply;
-use aerie_lowering::backend::Renderer;
+use aerie_lowering::backend::Writer;
 use aerie_lowering::door::table;
 use aerie_lowering::facts::{CardSet, Failed};
 use aerie_lowering::lower::card::TargetCards;
 use aerie_lowering::lower::request::KernelRequest;
 use aerie_lowering::Backend;
 use aerie_replay::ask;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::Json;
-use aether_writers::refuse::Refusal;
+use aether_contract::json::Json;
+use aether_contract::refuse::Refusal;
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,17 +57,14 @@ impl Backend for Panicking {
     fn identity(&self) -> &'static str {
         ""
     }
-    fn target(&self) -> Target {
-        Target::Host
-    }
-    fn target_name(&self) -> &'static str {
+    fn target_id(&self) -> &'static str {
         "host"
     }
     fn probe(&self) {}
     fn read_stated(&self, _record: &Json) -> Result<(), Failed> {
         unreachable!()
     }
-    fn card_names(&self) -> &'static [&'static str] {
+    fn documents(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }
     fn machine(&self, _: &CardSet, _: &str, (): &(), (): &()) -> Result<Json, Failed> {
@@ -95,7 +91,10 @@ impl Backend for Panicking {
     fn format(&self) -> &'static str {
         "host"
     }
-    fn render(&self) -> Renderer {
+    fn writer(&self) -> Writer {
+        unreachable!()
+    }
+    fn raise(&self, _: &str) -> Result<String, toolkit::Refusal> {
         unreachable!()
     }
     fn toolkit(&self) -> Result<&'static toolkit::Toolkit, toolkit::Refusal> {
@@ -105,16 +104,11 @@ impl Backend for Panicking {
 
 #[test]
 fn a_panic_in_any_entry_that_serves_a_backend_answers_the_panic_status_naming_the_step() {
-    fakes::shipped_beside_the_program();
     let kernel = typed::calls()
         .into_iter()
         .find(|call| call.name == "square_over_c_host")
         .expect("a kernel of the fixture");
-    let answers = CString::new(format!(
-        "[{}]",
-        typed::lowered(&kernel, &[], false).to_json()
-    ))
-    .unwrap();
+    let answers = CString::new(format!("[{}]", typed::lowered(&kernel, false).to_json())).unwrap();
     let t = table::<Panicking>();
     ARMED.store(true, Ordering::SeqCst);
     // SAFETY: the context is made by the table and freed below; every text is NUL-terminated and every length is 0.

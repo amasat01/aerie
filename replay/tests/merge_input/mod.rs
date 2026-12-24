@@ -25,14 +25,15 @@ pub fn plan_of(order: &[&str]) -> String {
             format!("{:?}", order[0])
         };
         format!(
-            "{{\"target\":{target:?},\"aerie\":\"lib_{target}\",\"companions\":[{}],\"follows\":{follows}}}",
+            "{{\"target\":{target:?},\"aerie\":\"lib_{target}\",\"backend\":\"lib-{target}\",\"companions\":[{}],\"follows\":{follows}}}",
             companions.join(",")
         )
     };
     let steps: Vec<String> = order.iter().map(step).collect();
     format!(
-        "{{\"steps\":[{}],\"linker\":\"lib_{}\",\"loads\":null,\"alone\":[]}}",
+        "{{\"steps\":[{}],\"linker\":\"lib_{}\",\"linker_backend\":\"lib-{}\",\"loads\":null,\"loads_backend\":null,\"alone\":[],\"stored\":true}}",
         steps.join(","),
+        order[0],
         order[0]
     )
 }

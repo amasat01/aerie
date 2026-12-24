@@ -1,13 +1,17 @@
 //! The store of builds under the root a front end passes: where unit and link slots, published builds, served header trees
 //! and job slots sit; the publish of a build into its folder, its read-back and the reset of the whole layout.
 //!
-//! A build is published whole or not at all: its files are written into a private sibling of its folder, which is then
-//! renamed into place. A second publisher of one key finds the folder present and answers it; a folder whose files no longer
-//! match their digests is refused on read-back by name and replaced by the next publish.
+//! A build is published whole or not at all: its files are written into a private sibling of its place, `<root>/builds/<key>/`,
+//! which is then renamed into place. A second publisher of one key finds the place present and answers it; a place whose files
+//! no longer match their digests is refused on read-back by name and replaced by the next publish. The root is either a store
+//! (`where: "store"`, marked) or a work folder the user names (`where: "folder"`, never marked), which also holds `names/`: one
+//! entry per unit name, written by a sibling and a rename, stating which build last published that name. Two builds never
+//! meet in a place, so a work folder holds many builds. Nothing in a work folder is deleted but one thing: a place of the key
+//! being published that is damaged (a file changed or missing) is replaced by the publish, as it is under the cache.
 use crate::description::{Built, Description};
 use crate::json::{emit, quote};
 use crate::refusal::{not_json, Refusal};
-use rcore::json::{parse, J};
+use codec::json::{parse, J};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,15 +58,6 @@ impl Layout {
     #[must_use]
     pub fn headers(&self) -> PathBuf {
         self.root.join("headers")
-    }
-
-    /// The store whose build folder `folder` is, when `folder` is `<root>/builds/<key>` (a folder a front end chose
-    /// elsewhere belongs to no store).
-    fn of_build(folder: &Path) -> Option<Layout> {
-        let builds = folder.parent()?;
-        let root = builds.parent()?;
-        (Layout::new(root).build(&folder.file_name()?.to_string_lossy()) == folder)
-            .then(|| Layout::new(root))
     }
 
     /// Marks the root as a store this library wrote, when it may: a root that already holds a marker stays marked, a root that
@@ -141,7 +136,7 @@ pub struct BuildRecord {
     pub key: String,
     /// The file name of the set library in the folder.
     pub library: String,
-    /// The backend whose runtime loads the build.
+    /// The backend whose runtime loads the build, as a user reads its name.
     pub loads: String,
     /// Every unit of the build, in the answer's order.
     pub units: Vec<UnitRecord>,
@@ -154,30 +149,36 @@ impl BuildRecord {
     /// sha256}}`.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let text = |t: &str| J::Str(t.to_string());
+        let text = |t: &str| J::Str(t.to_string().into());
         let units = self
             .units
             .iter()
             .map(|u| {
-                J::Obj(vec![
-                    ("name".into(), text(&u.name)),
-                    ("digest".into(), text(&u.digest)),
-                    ("description".into(), u.description.to_value()),
-                ])
+                J::Obj(
+                    vec![
+                        ("name".into(), text(&u.name)),
+                        ("digest".into(), text(&u.digest)),
+                        ("description".into(), u.description.to_value()),
+                    ]
+                    .into(),
+                )
             })
             .collect();
         let files = self
             .files
             .iter()
-            .map(|(n, d)| (n.clone(), text(d)))
+            .map(|(n, d)| (n.clone().into(), text(d)))
             .collect();
-        emit(&J::Obj(vec![
-            ("key".into(), text(&self.key)),
-            ("library".into(), text(&self.library)),
-            ("loads".into(), text(&self.loads)),
-            ("units".into(), J::Arr(units)),
-            ("files".into(), J::Obj(files)),
-        ]))
+        emit(&J::Obj(
+            vec![
+                ("key".into(), text(&self.key)),
+                ("library".into(), text(&self.library)),
+                ("loads".into(), text(&self.loads)),
+                ("units".into(), J::Arr(units)),
+                ("files".into(), J::Obj(files)),
+            ]
+            .into(),
+        ))
     }
 
     /// The record `text` states.
@@ -221,7 +222,7 @@ impl BuildRecord {
             .iter()
             .map(|(name, digest)| {
                 Ok((
-                    name.clone(),
+                    name.to_string(),
                     digest.str().ok_or_else(|| bad("files"))?.to_string(),
                 ))
             })
@@ -254,31 +255,228 @@ struct Draft {
     files: Vec<(String, Origin)>,
 }
 
-/// Publishes the build `inputs` states (`{"key", "name", "answer", "builds", "link"}`: the key, the library's file stem, the
-/// merged answer, the build answer of each of its build calls in order, the link's answer) into `folder`, and answers the
-/// build record. A folder that already holds a whole build is answered as it is: nothing is written.
+/// Which build a read asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    /// No build named: the folder's one build.
+    Any,
+    /// The build of this key.
+    Key(String),
+    /// The build that last published this unit name.
+    Unit(String),
+}
+
+impl Ask {
+    /// The ask `text` states: `{"key": <key>|null, "unit": <name>|null}`, at most one of them given; `{}` asks for the
+    /// folder's one build.
+    ///
+    /// # Errors
+    /// A sentence naming the member that is not `key` or `unit` or is of another kind, or saying both are given.
+    pub fn of(text: &str) -> Result<Ask, Refusal> {
+        let value = parse(text).map_err(|why| not_json("published ask", &why))?;
+        let J::Obj(members) = &value else {
+            return Err(Refusal::bad_request(
+                "the published ask is not an object of the members 'key' and 'unit'".to_string(),
+            ));
+        };
+        let mut asked = (None, None);
+        for (name, member) in members.iter() {
+            let slot = match &**name {
+                "key" => &mut asked.0,
+                "unit" => &mut asked.1,
+                other => {
+                    return Err(Refusal::bad_request(format!(
+                        "the published ask states '{other}'; its members are 'key' and 'unit'"
+                    )))
+                }
+            };
+            *slot = match member {
+                J::Null => None,
+                J::Str(t) => Some(t.to_string()),
+                _ => {
+                    return Err(Refusal::bad_request(format!(
+                        "the published ask's '{name}' is absent or of another kind"
+                    )))
+                }
+            };
+        }
+        match asked {
+            (Some(_), Some(_)) => Err(Refusal::bad_request(
+                "the published ask names a key and a unit; give at most one".to_string(),
+            )),
+            (Some(key), None) if plain(&key) => Ok(Ask::Key(key)),
+            (Some(key), None) => Err(Refusal::bad_request(format!(
+                "the published ask's key {} is not a build key",
+                quote(&key)
+            ))),
+            (None, Some(unit)) => Ok(Ask::Unit(unit)),
+            (None, None) => Ok(Ask::Any),
+        }
+    }
+}
+
+/// Publishes the build `inputs` states (`{"where", "key", "name", "answer", "builds", "link"}`: the role of `root`, `"store"` or
+/// `"folder"`, the key, the library's file stem, the merged answer, the build answer of each of its build calls in order,
+/// the link's answer) into its place `<root>/builds/<key>`, and answers the build record with `"place"`. A place that already
+/// holds the whole build is answered as it is: nothing is written of it. In a work folder the name entry of every unit of the
+/// build then points at it, a repeat included.
 ///
 /// # Errors
 /// A sentence naming the member of `inputs` that is refused; an `io` refusal naming the folder or file that could not be
-/// written, or a present folder that holds other files.
-pub fn publish(inputs: &str, folder: &Path) -> Result<String, Refusal> {
-    let draft = Draft::of(inputs)?;
-    let store = Layout::of_build(folder);
-    match &store {
-        Some(store) => store.marking(|| place(draft, folder, Some(store))),
-        None => place(draft, folder, None),
+/// written, a place that holds other files, a name entry this library did not write, or a `root` that is a build's place.
+pub fn publish(inputs: &str, root: &Path) -> Result<String, Refusal> {
+    let (draft, role) = Draft::of(inputs)?;
+    let key = draft.record.key.clone();
+    let root = &absolute(root);
+    // a build's place is no root, in either role: nothing is written into it
+    if let Ok(text) = std::fs::read_to_string(root.join(RECORD)) {
+        let held = BuildRecord::from_json(&text).map_or_else(|_| "?".to_string(), |r| r.key);
+        return Err(io(format!(
+            "{} is the place of the build {held}; build into the work folder, not into a build's place",
+            root.display()
+        )));
     }
+    let folder = Layout::new(root).build(&key);
+    match role {
+        Role::Store => {
+            let store = Layout::new(root);
+            let record = store.marking(|| place(draft, &folder, Some(&store)))?;
+            Ok(with_place(&record, &folder))
+        }
+        Role::Folder => {
+            let names: Vec<String> = draft.record.units.iter().map(|u| u.name.clone()).collect();
+            // a name entry this library did not write refuses the publish before anything is written
+            for unit in &names {
+                entry_of(root, unit)?;
+            }
+            let record = place(draft, &folder, None)?;
+            for unit in &names {
+                point(root, unit, &key)?;
+            }
+            Ok(with_place(&record, &folder))
+        }
+    }
+}
+
+/// Which kind of root a publish writes under.
+#[derive(Debug, Clone, Copy)]
+enum Role {
+    /// The cache a front end names: marked, reset.
+    Store,
+    /// A folder the user names: never marked, never reset.
+    Folder,
+}
+
+impl Role {
+    /// The role the word `where` states: `store` or `folder`.
+    fn of(word: &str) -> Result<Role, Refusal> {
+        match word {
+            "store" => Ok(Role::Store),
+            "folder" => Ok(Role::Folder),
+            other => Err(Refusal::bad_request(format!(
+                "the publish inputs' where is {}; it is \"store\" or \"folder\"",
+                quote(other)
+            ))),
+        }
+    }
+}
+
+/// The record `text` with the member `"place"`: the folder of the build.
+fn with_place(text: &str, place: &Path) -> String {
+    let Ok(J::Obj(members)) = parse(text) else {
+        return text.to_string();
+    };
+    let mut members: Vec<_> = members.iter().cloned().collect();
+    members.push((
+        "place".into(),
+        J::Str(absolute(place).display().to_string().into()),
+    ));
+    emit(&J::Obj(members.into()))
+}
+
+/// `path` as an absolute path, not resolved through links: the place a front end is told must not depend on its working folder.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The folder of the name entries of a work folder.
+const NAMES: &str = "names";
+
+/// The file of the name entry of `unit` in the work folder `root`: named by the SHA-256 of the unit's name, since a disk may
+/// not tell two names that differ in case apart.
+fn entry_path(root: &Path, unit: &str) -> PathBuf {
+    root.join(NAMES).join(codec::sha256::hex(unit.as_bytes()))
+}
+
+/// The key the name entry of `unit` states, or none when there is no entry.
+///
+/// # Errors
+/// An `io` refusal when the entry is not one this library wrote (a link, a folder, other text): nothing was read or written.
+fn entry_of(root: &Path, unit: &str) -> Result<Option<String>, Refusal> {
+    let path = entry_path(root, unit);
+    match std::fs::symlink_metadata(&path) {
+        Ok(held) if held.file_type().is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) | Err(_) => return Err(foreign_entry(&path)),
+    }
+    let text = std::fs::read_to_string(&path).map_err(|_| foreign_entry(&path))?;
+    entry_read(&text)
+        .filter(|(stated, _)| stated == unit)
+        .map(|(_, key)| Some(key))
+        .ok_or_else(|| foreign_entry(&path))
+}
+
+/// `(unit, key)` a name entry's text states, or none when it is not exactly that.
+fn entry_read(text: &str) -> Option<(String, String)> {
+    let value = parse(text).ok()?;
+    let J::Obj(members) = &value else {
+        return None;
+    };
+    let (unit, key) = (value.get("unit")?.str()?, value.get("key")?.str()?);
+    (members.len() == 2 && plain(key)).then(|| (unit.to_string(), key.to_string()))
+}
+
+/// The refusal of the name entry at `path`.
+fn foreign_entry(path: &Path) -> Refusal {
+    io(format!(
+        "{}: is not a name entry this library wrote; nothing was read or written",
+        path.display()
+    ))
+}
+
+/// Points the name entry of `unit` in the work folder `root` at the build of `key`: written to a private sibling, then
+/// renamed over the entry.
+fn point(root: &Path, unit: &str, key: &str) -> Result<(), Refusal> {
+    let path = entry_path(root, unit);
+    let dir = root.join(NAMES);
+    if std::fs::symlink_metadata(&dir).is_ok_and(|held| !held.file_type().is_dir()) {
+        return Err(foreign_entry(&dir));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| Refusal::io(&dir.display().to_string(), &e))?;
+    let private = sibling(&path, "part");
+    let text = emit(&J::Obj(
+        vec![
+            ("unit".into(), J::Str(unit.to_string().into())),
+            ("key".into(), J::Str(key.to_string().into())),
+        ]
+        .into(),
+    ));
+    std::fs::write(&private, text).map_err(|e| Refusal::io(&private.display().to_string(), &e))?;
+    std::fs::rename(&private, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&private);
+        Refusal::io(&path.display().to_string(), &e)
+    })
 }
 
 /// Writes `draft` into `folder` whole, or answers the whole build already there.
 fn place(draft: Draft, folder: &Path, store: Option<&Layout>) -> Result<String, Refusal> {
     if let Some(answer) = present(folder)? {
-        return held(&draft.record.key, folder, answer, store);
+        clear_left(folder, store);
+        return Ok(answer);
     }
     let parent = folder.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| Refusal::io(&parent.display().to_string(), &e))?;
     let private = sibling(folder, "part");
-    let key = draft.record.key.clone();
     let written = draft.write(&private);
     // another publisher may have placed the folder (and removed this one's private folder as a leftover) meanwhile
     let placed = written.and_then(|_| {
@@ -293,33 +491,12 @@ fn place(draft: Draft, folder: &Path, store: Option<&Layout>) -> Result<String, 
     }
     if let Err(why) = placed {
         return match present(folder)? {
-            Some(answer) => held(&key, folder, answer, store),
+            Some(answer) => Ok(answer),
             None => Err(why),
         };
     }
     clear_left(folder, store);
-    published(folder)
-}
-
-/// The `answer` of the build `folder` holds, when that build is the one of `key`.
-///
-/// # Errors
-/// An `io` refusal naming both keys when the folder holds another build.
-fn held(
-    key: &str,
-    folder: &Path,
-    answer: String,
-    store: Option<&Layout>,
-) -> Result<String, Refusal> {
-    let present = BuildRecord::from_json(&answer)?.key;
-    if present != key {
-        return Err(io(format!(
-            "{}: holds the build {present}, not {key}; publish into another folder",
-            folder.display()
-        )));
-    }
-    clear_left(folder, store);
-    Ok(answer)
+    read_place(folder)
 }
 
 /// Removes the private folders publishes of `folder`'s key left beside it (a killed publish leaves one), when `folder`
@@ -337,12 +514,12 @@ fn clear_left(folder: &Path, store: Option<&Layout>) {
     }
 }
 
-/// The record of the whole build `folder` holds, after checking every file against its digest.
+/// The record of the whole build the place `folder` holds, after checking every file against its digest.
 ///
 /// # Errors
-/// An `io` refusal: `<folder>: holds no published.json`, `<folder>: published.json is not a build record; build again`, `<folder>:
+/// An `io` refusal: `<folder>: holds no published.json`, `<folder>: published.json is not a build record (<reason>); build again`, `<folder>:
 /// <file> does not match its digest; build again`.
-pub fn published(folder: &Path) -> Result<String, Refusal> {
+fn read_place(folder: &Path) -> Result<String, Refusal> {
     let at = folder.display();
     let text = match std::fs::read_to_string(folder.join(RECORD)) {
         Ok(text) => text,
@@ -351,10 +528,14 @@ pub fn published(folder: &Path) -> Result<String, Refusal> {
         }
         Err(e) => return Err(Refusal::io(&format!("{at}: {RECORD}"), &e)),
     };
-    let record = BuildRecord::from_json(&text)
-        .map_err(|_| io(format!("{at}: {RECORD} is not a build record; build again")))?;
+    let record = BuildRecord::from_json(&text).map_err(|why| {
+        io(format!(
+            "{at}: {RECORD} is not a build record ({}); build again",
+            why.message
+        ))
+    })?;
     for (name, digest) in &record.files {
-        let read = std::fs::read(folder.join(name)).map(|bytes| rcore::sha256::hex(&bytes));
+        let read = std::fs::read(folder.join(name)).map(|bytes| codec::sha256::hex(&bytes));
         if read.ok().as_ref() != Some(digest) {
             return Err(io(format!(
                 "{at}: {name} does not match its digest; build again"
@@ -362,6 +543,121 @@ pub fn published(folder: &Path) -> Result<String, Refusal> {
         }
     }
     Ok(text)
+}
+
+/// The place `folder` holds as the answer of a read: its record with `"place"`.
+fn read_answer(folder: &Path) -> Result<String, Refusal> {
+    read_place(folder).map(|text| with_place(&text, folder))
+}
+
+/// The build `ask` names in `folder`, as its record with `"place"`, after checking every file against its digest. A folder that
+/// holds a `published.json` is one build's place and answers that build. Else a key reads `<folder>/builds/<key>` (an absent key
+/// answers `{"place": null}`), a unit name reads the build its name entry states, and no ask reads the folder's one build.
+///
+/// # Errors
+/// An `io` refusal: the sentences of [`read_place`]; `<folder>: holds no build of '<unit>' (built: <names>)`; `<folder>: holds
+/// <n> builds (<unit names>); name the kernel to load or read a build's place`; a name entry this library did not write.
+pub fn published(folder: &Path, ask: &Ask) -> Result<String, Refusal> {
+    let at = folder.display();
+    if folder.join(RECORD).is_file() {
+        let text = read_place(folder)?;
+        let record = BuildRecord::from_json(&text)?;
+        let held = match ask {
+            Ask::Any => true,
+            Ask::Key(key) => record.key == *key,
+            Ask::Unit(unit) => record.units.iter().any(|u| u.name == *unit),
+        };
+        if !held {
+            return Err(match ask {
+                Ask::Key(key) => io(format!("{at}: holds the build {}, not {key}", record.key)),
+                Ask::Unit(unit) => io(format!(
+                    "{at}: holds no build of {} (built: {})",
+                    quote(unit),
+                    names_text(&unit_names(&[record]))
+                )),
+                Ask::Any => unreachable!("no ask holds every build"),
+            });
+        }
+        return Ok(with_place(&text, folder));
+    }
+    match ask {
+        Ask::Key(key) => {
+            let place = Layout::new(folder).build(key);
+            if !place.join(RECORD).is_file() {
+                return Ok(emit(&J::Obj(vec![("place".into(), J::Null)].into())));
+            }
+            read_answer(&place)
+        }
+        Ask::Unit(unit) => {
+            let held = entry_of(folder, unit)?
+                .map(|key| Layout::new(folder).build(&key))
+                .filter(|place| place.join(RECORD).is_file());
+            match held {
+                Some(place) => read_answer(&place),
+                None => Err(io(format!(
+                    "{at}: holds no build of {} (built: {})",
+                    quote(unit),
+                    names_text(&unit_names(&all_builds(folder)?.1))
+                ))),
+            }
+        }
+        Ask::Any => {
+            let (places, records) = all_builds(folder)?;
+            match places.as_slice() {
+                [] => Err(io(format!("{at}: holds no {RECORD}"))),
+                [one] => read_answer(one),
+                many => Err(io(format!(
+                    "{at}: holds {} builds ({}); name the kernel to load or read a build's place",
+                    many.len(),
+                    names_text(&unit_names(&records))
+                ))),
+            }
+        }
+    }
+}
+
+/// The places under `folder/builds` that hold a record, sorted, and the records read from them (a record that cannot be read
+/// is not listed).
+fn all_builds(folder: &Path) -> Result<(Vec<PathBuf>, Vec<BuildRecord>), Refusal> {
+    let builds = folder.join("builds");
+    let mut places: Vec<PathBuf> = match std::fs::read_dir(&builds) {
+        Ok(entries) => entries
+            .flatten()
+            // a private sibling of a killed publish (`.<key>.<pid>.<n>.part`, `.damaged`) is no build
+            .filter(|e| plain(&e.file_name().to_string_lossy()))
+            .map(|e| e.path())
+            .filter(|p| p.join(RECORD).is_file())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(Refusal::io(&builds.display().to_string(), &e)),
+    };
+    places.sort();
+    let records = places
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p.join(RECORD)).ok())
+        .filter_map(|t| BuildRecord::from_json(&t).ok())
+        .collect();
+    Ok((places, records))
+}
+
+/// The unit names of `records`, sorted and without repeats.
+fn unit_names(records: &[BuildRecord]) -> Vec<String> {
+    let mut names: Vec<String> = records
+        .iter()
+        .flat_map(|r| r.units.iter().map(|u| u.name.clone()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// `names` as a sentence lists them; `none` for no name.
+fn names_text(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(", ")
+    }
 }
 
 /// Removes every folder of the layout under `root` (`units`, `builds`, `headers`, `jobs`) and answers `{"removed": [names,
@@ -405,10 +701,13 @@ pub fn reset(root: &Path) -> Result<String, Refusal> {
 
 /// The answer of a reset that removed the folders `removed`.
 fn removed_answer(removed: Vec<String>) -> String {
-    emit(&J::Obj(vec![(
-        "removed".into(),
-        J::Arr(removed.into_iter().map(J::Str).collect()),
-    )]))
+    emit(&J::Obj(
+        vec![(
+            "removed".into(),
+            J::Arr(removed.into_iter().map(|r| J::Str(r.into())).collect()),
+        )]
+        .into(),
+    ))
 }
 
 /// An `io` refusal of the store with the sentence `message`.
@@ -424,8 +723,7 @@ fn sibling(folder: &Path, what: &str) -> PathBuf {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let name = folder
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     folder.with_file_name(format!(".{name}.{}.{count}.{what}", std::process::id()))
 }
@@ -443,7 +741,7 @@ fn present(folder: &Path) -> Result<Option<String>, Refusal> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Refusal::io(&at, &e)),
     };
-    if let Ok(answer) = published(folder) {
+    if let Ok(answer) = read_place(folder) {
         return Ok(Some(answer));
     }
     let mut own = vec![RECORD.to_string()];
@@ -491,7 +789,7 @@ fn plain(name: &str) -> bool {
 
 impl Draft {
     /// The draft of the publish `inputs` states; nothing is read from disk.
-    fn of(inputs: &str) -> Result<Draft, Refusal> {
+    fn of(inputs: &str) -> Result<(Draft, Role), Refusal> {
         let value = parse(inputs).map_err(|why| not_json("publish inputs", &why))?;
         let bad = |what: &str| {
             Refusal::bad_request(format!(
@@ -504,6 +802,7 @@ impl Draft {
                 .map(str::to_string)
                 .ok_or_else(|| bad(m))
         };
+        let role = Role::of(&text_at(&value, "where")?)?;
         let name = text_at(&value, "name")?;
         if !plain(&name) {
             return Err(Refusal::bad_request(format!(
@@ -517,8 +816,7 @@ impl Draft {
         )?);
         let suffix = linked
             .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
+            .map_or_else(Default::default, |e| format!(".{}", e.to_string_lossy()));
         let library = format!("{name}{suffix}");
         let answer = value.get("answer").ok_or_else(|| bad("answer"))?;
         let mut units = answered_units(answer)?;
@@ -535,7 +833,7 @@ impl Draft {
             )));
         }
         let mut files = vec![(library.clone(), Origin::Copy(linked))];
-        for (call, build) in calls.iter().zip(builds) {
+        for (call, build) in calls.iter().zip(builds.iter()) {
             let unit = built_unit(&mut units, call, build)?;
             let link = format!("{unit}{suffix}");
             let source = build
@@ -563,19 +861,28 @@ impl Draft {
             )?;
         }
         for unit in &mut units {
-            unit.digest = rcore::sha256::hex(unit.description.to_json().as_bytes());
+            unit.digest = codec::sha256::hex(unit.description.to_json().as_bytes());
         }
         let key = text_at(&value, "key")?;
-        Ok(Draft {
-            record: BuildRecord {
-                key,
-                library,
-                loads,
-                units,
-                files: vec![],
+        if !plain(&key) {
+            return Err(Refusal::bad_request(format!(
+                "the build key {} is not a plain file name",
+                quote(&key)
+            )));
+        }
+        Ok((
+            Draft {
+                record: BuildRecord {
+                    key,
+                    library,
+                    loads,
+                    units,
+                    files: vec![],
+                },
+                files,
             },
-            files,
-        })
+            role,
+        ))
     }
 
     /// Writes every file and the record into the new folder `folder` and answers the record.
@@ -590,7 +897,7 @@ impl Draft {
                         .map_err(|e| Refusal::io(&from.display().to_string(), &e))?;
                     std::fs::write(folder.join(name), &bytes)
                         .map_err(|e| Refusal::io(&at(name), &e))?;
-                    rcore::sha256::hex(&bytes)
+                    codec::sha256::hex(&bytes)
                 }
                 Origin::Library => {
                     std::os::unix::fs::symlink(&self.record.library, folder.join(name))
@@ -627,6 +934,12 @@ fn answered_units(answer: &J) -> Result<Vec<UnitRecord>, Refusal> {
                 .and_then(|m| m.get("name"))
                 .and_then(J::str)
                 .ok_or_else(|| bad("answer's unit name"))?;
+            if !plain(name) {
+                return Err(Refusal::bad_request(format!(
+                    "the unit name {} is not a plain file name",
+                    quote(name)
+                )));
+            }
             let description = Description::from_value(
                 u.get("description")
                     .ok_or_else(|| bad("answer's unit description"))?,
@@ -711,6 +1024,12 @@ fn built_unit(units: &mut [UnitRecord], call: &J, build: &J) -> Result<String, R
         figures: member("figures"),
         measured: member("launch"),
         stated: machine.get("stated").cloned().unwrap_or(J::Null),
+        seconds: member("seconds"),
+        complaint: build
+            .get("report")
+            .and_then(|r| r.get("complaint"))
+            .cloned()
+            .unwrap_or(J::Null),
     });
     Ok(name.to_string())
 }

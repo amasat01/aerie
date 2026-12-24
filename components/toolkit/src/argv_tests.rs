@@ -76,6 +76,7 @@ fn toolkit(trees: &[HeaderTree]) -> Toolkit {
         Env::from_pairs(&[("CXX_FOR_TEST", "/usr/bin/true"), ("PATH", "/usr/bin:/bin")]),
     )
     .unwrap()
+    .with_library("the library under test")
 }
 
 fn job(template: &[String], extra: &[&str]) -> Job {

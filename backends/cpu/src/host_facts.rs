@@ -6,8 +6,8 @@ use aerie_lowering::facts::{
     closed, flag_of, fusion_row, member, names_of, number, text_of, weights_json, weights_of,
     CardSet, Failed, FusionRow,
 };
-use aether_writers::contract::types::Caches;
-use aether_writers::contract::{Contract, Json};
+use aether_contract::json::{Contract, Json};
+use aether_contract::types::Caches;
 
 /// The optimisation level a build gets when none is asked: the `default_opt_level` of the document that states the compile of the
 /// host (`host_build.json`).
@@ -197,12 +197,17 @@ pub fn host_fusion(cards: &CardSet, answer: &str) -> Result<FusionRow, Failed> {
 /// Whether the compiler of a stated machine is GCC proper, as the macros the compiler predefines said when the machine was asked.
 ///
 /// # Errors
-/// Refuses a machine that does not state it: no compiler was found, or its macros could not be read.
+/// Refuses a machine that does not state it: no compiler was found, or its macros could not be read, in which case what the compiler
+/// said comes first.
 pub fn is_gcc(stated: &Stated) -> Result<bool, Failed> {
     stated.gcc.ok_or_else(|| {
-        Failed::Bad(
-            "stated machine: the compiler family is not stated (no compiler, or its predefined macros could not be read)".into(),
-        )
+        let said = stated
+            .family_failed
+            .as_ref()
+            .map_or(String::new(), |why| format!("{why}\n"));
+        Failed::Bad(format!(
+            "{said}stated machine: the compiler family is not stated (no compiler, or its predefined macros could not be read)"
+        ))
     })
 }
 
@@ -214,7 +219,6 @@ fn caches_json(caches: &Option<Caches>) -> Option<(String, Json)> {
     let record = Json::Obj(vec![
         ("l1d_bytes".into(), number(caches.l1d_bytes)),
         ("l2_bytes".into(), number(caches.l2_bytes)),
-        ("source".into(), Json::Str(caches.source.clone())),
     ]);
     Some(("caches".into(), record))
 }
@@ -310,7 +314,7 @@ mod tests {
     /// Oracle: the cpu card shipped in `backends/cpu/facts/cpu.json`, which lists `native` and `portable` as exact.
     #[test]
     fn a_profile_is_exact_when_the_cpu_card_lists_it() {
-        let docs = CardSet::new(&crate::testing::shipped(), &[], crate::testing::ALL_CARDS);
+        let docs = CardSet::new(crate::DOCUMENTS);
         assert!(profile_is_exact(&docs, "native").unwrap());
         assert!(profile_is_exact(&docs, "portable").unwrap());
         assert!(!profile_is_exact(&docs, "native-vector-math").unwrap());
@@ -333,16 +337,8 @@ mod tests {
             ..Stated::default()
         };
         let compiler = "/usr/bin/c++ || Apple clang version 21.0.0 || 0";
-        let text = answer(
-            &crate::testing::shipped(),
-            &crate::Cpu,
-            compiler,
-            &[],
-            &probe,
-            &stated,
-        )
-        .unwrap();
-        let machine = aether_writers::contract::Contract::parse(&text).unwrap().0;
+        let text = answer(&crate::Cpu, compiler, &probe, &stated).unwrap();
+        let machine = aether_contract::json::Contract::parse(&text).unwrap().0;
         let argv: Vec<&str> = machine
             .get("host_build")
             .and_then(|b| b.get("compile_unit"))
@@ -366,6 +362,8 @@ mod tests {
                 "{include:aether}",
                 "-I",
                 "{include:eagle}",
+                "-I",
+                "{include:raptor}",
                 "{defines}",
                 "-I{include:facts}",
                 "-MD",

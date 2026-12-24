@@ -1,20 +1,18 @@
 //! gen [--header H] [--out F]            writes the generated C of the extension from the door header
 //! gen --check [--header H --template D --generated F --ext SO --door-header H --door-source C]   the gate
+//! gen --policy --template D   check 7 alone (see policy.rs)
+//! gen --callables --template D check 9 alone (see callables.rs)
 //! gen --layout --door H --layouts L --header-check C --rust R [--write-rust]   check 8 alone (see layout.rs)
 //! std only. A prototype the generator does not understand is refused, never skipped.
+mod callables;
 mod layout;
+mod policy;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
 
-const LIFECYCLE: [&str; 5] = [
-    "rx_abi_version",
-    "rx_ctx_new",
-    "rx_ctx_free",
-    "rx_last_error",
-    "rx_last_code",
-];
+const LIFECYCLE: [&str; 4] = ["rx_ctx_new", "rx_ctx_free", "rx_last_error", "rx_last_code"];
 const TEMPLATE_ALLOW: [&str; 7] = [
     "Ctx_new",
     "Ctx_dealloc",
@@ -88,6 +86,8 @@ enum P {
     OutInt,
     OutCode,
     OutI64,
+    /// A count answered through a lone `size_t*`.
+    OutCount,
     OutF64,
     OutType,
     OutI64s,
@@ -358,6 +358,9 @@ fn parse_params(raw: &str, whole: &str) -> Result<Vec<P>, String> {
         } else if t == "rx_node*" {
             out.push(P::Scalar('n', n));
             i += 1
+        } else if t == "size_t*" {
+            out.push(P::OutCount);
+            i += 1;
         } else if t == "rx_walk*" || t == "uint32_t*" {
             out.push(P::OutWalk);
             i += 1
@@ -385,6 +388,7 @@ fn parse_params(raw: &str, whole: &str) -> Result<Vec<P>, String> {
                     | P::OutInt
                     | P::OutCode
                     | P::OutI64
+                    | P::OutCount
                     | P::OutF64
                     | P::OutType
                     | P::OutI64s
@@ -874,10 +878,17 @@ fn wrapper(p: &Proto) -> String {
         Some(P::OutNode) => tail += &format!("  rx_node oh = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_wrap_node(s, oh);\n", call(&["&oh"])),
         Some(P::OutInt) => tail += &format!("  int oi = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyBool_FromLong(oi);\n", call(&["&oi"])),
         Some(P::OutParts) => tail += &format!("  size_t lens[4] = {{0}}; size_t cap = (size_t)1 << 20; char* hb = PyMem_Malloc(cap);\n  if (!hb) {{ PyErr_NoMemory(); goto done; }}\n  st = {};\n  if (st == RX_TRUNC) {{ cap = lens[0] + lens[1] + lens[2] + lens[3]; char* grown = PyMem_Realloc(hb, cap ? cap : 1); if (!grown) {{ PyErr_NoMemory(); PyMem_Free(hb); goto done; }} hb = grown; st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hb); goto done; }}\n  res = aerie_parts_tuple(hb, lens);\n  PyMem_Free(hb);\n", call(&["hb", "cap", "lens"]), call(&["hb", "cap", "lens"])),
-        Some(P::OutHandle) => tail += &format!("  ob_backend* ob = NULL;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_backend_new(ob);\n  if (!res) (void)ob_close(s->c, ob);\n", call(&["&ob"])),
+        Some(P::OutHandle) => tail += &format!("  ob_backend* ob = NULL;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_backend_new(ob, ob_name(ob), ob_shown(ob));\n  if (!res) (void)ob_close(s->c, ob);\n", call(&["&ob"])),
         Some(P::OutWalk) => tail += &format!("  rx_walk ow = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyLong_FromUnsignedLong(ow);\n", call(&["&ow"])),
         Some(P::OutCode) => tail += &format!("  int oc = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyLong_FromLong(oc);\n", call(&["&oc"])),
         Some(P::OutI64) => tail += &format!("  int64_t oi = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyLong_FromLongLong(oi);\n", call(&["&oi"])),
+        Some(P::OutCount) => {
+            let _ = write!(
+                tail,
+                "  size_t oc = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyLong_FromSize_t(oc);\n",
+                call(&["&oc"])
+            );
+        }
         Some(P::OutF64) => tail += &format!("  double od = 0;\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = PyFloat_FromDouble(od);\n", call(&["&od"])),
         Some(P::OutType) => tail += &format!("  rx_type ot; memset(&ot, 0, sizeof ot);\n  st = {};\n  if (st != RX_OK) {{ aerie_fail(cx, st); goto done; }}\n  res = aerie_type_tuple(&ot);\n", call(&["&ot"])),
         Some(P::OutI64s) => tail += &format!("  int64_t si[64]; int64_t* hi = NULL; size_t cnt = 0;\n  st = {};\n  if (st == RX_TRUNC) {{ hi = PyMem_Malloc((cnt ? cnt : 1) * sizeof(int64_t)); if (!hi) {{ PyErr_NoMemory(); goto done; }} st = {}; }}\n  if (st != RX_OK) {{ aerie_fail(cx, st); PyMem_Free(hi); goto done; }}\n  res = aerie_i64_tuple(hi ? hi : si, cnt);\n  PyMem_Free(hi);\n", call(&["si", "64", "&cnt"]), call(&["hi", "cnt", "&cnt"])),
@@ -902,7 +913,7 @@ fn wrapper(p: &Proto) -> String {
             );
         }
     }
-    format!("/* wrapper: {n} */\n/* {t} */\nstatic PyObject* call_{n}(Ctx* s, PyObject* args) {{\n  PyObject* res = NULL; int st;\n{decl}{parse}{conv}{tail}done:\n{done}  return res;\n}}\nstatic PyObject* m_{n}(PyObject* self, PyObject* args) {{ return call_{n}((Ctx*)self, args); }}\n\n", n = short(&p.name), t = p.text)
+    format!("/* wrapper: {n} */\n/* {t} */\nstatic PyObject* call_{n}(Ctx* s, PyObject* args) {{\n  PyObject* res = NULL; int st;\n{decl}{parse}{conv}{tail}done:\n{done}  return res;\n}}\nstatic PyObject* m_{n}(PyObject* self, PyObject* args) {{\n  PyObject* res;\n  /* the Ctx's section: its rx_ctx takes one call at a time, a text read and its retry included */\n  SECTION_BEGIN(self) res = call_{n}((Ctx*)self, args); SECTION_END\n  return res;\n}}\n\n", n = short(&p.name), t = p.text)
 }
 
 /// The wrapper of an entry of the backend door: it parses its arguments (a text and its length are one `str`), calls the entry
@@ -985,7 +996,7 @@ fn door_wrapper(name: &str, text: &str, params: &[D], returns_text: bool) -> Str
     let tail = if returns_text {
         format!("  const char* got = {name}(a_lib);\n  if (!got) {{ PyErr_SetString(aerie_errors[1], \"{}: no backend given\"); goto done; }}\n  res = PyUnicode_FromString(got);\n", &name[3..])
     } else if name == "ob_open" {
-        "  ob_backend* ob = NULL;\n  st = ".to_string() + &call + ";\n  if (st != RX_OK) { aerie_answer(an, 1, 1); goto done; }\n  ob_answer_free(an);\n  res = aerie_backend_new(ob);\n  if (!res) { ob_answer* closed = NULL; (void)ob_close(ob, &closed); ob_answer_free(closed); }\n"
+        "  ob_backend* ob = NULL;\n  st = ".to_string() + &call + ";\n  if (st != RX_OK) { aerie_answer(an, 1, 1); goto done; }\n  ob_answer_free(an);\n  res = aerie_backend_new(ob, ob_name(ob), ob_shown(ob));\n  if (!res) { ob_answer* closed = NULL; (void)ob_close(ob, &closed); ob_answer_free(closed); }\n"
     } else if name == "ob_close" {
         format!("  st = {call};\n  if (st != RX_OK) {{ aerie_answer(an, 1, 0); goto done; }}\n  ob_answer_free(an);\n  Py_INCREF(Py_None); res = Py_None;\n")
     } else {
@@ -1003,7 +1014,13 @@ fn door_wrapper(name: &str, text: &str, params: &[D], returns_text: bool) -> Str
         done
     };
     let n = short(name);
-    format!("/* wrapper: {n} */\n/* {text} */\nstatic PyObject* call_{n}(Ctx* s, PyObject* args) {{\n  PyObject* res = NULL; int32_t st = RX_OK; ob_answer* an = NULL;\n  (void)st; (void)an;\n{head}{decl}{parse}{conv}{tail}  goto done;\ndone:\n{done}  return res;\n}}\nstatic PyObject* m_{n}(PyObject* self, PyObject* args) {{ return call_{n}((Ctx*)self, args); }}\n\n")
+    // an entry that reads the caller's rx_ctx (ob_author) runs in the Ctx's section; the others touch no mutable object
+    let entry = if call.contains("s->c") {
+        format!("static PyObject* m_{n}(PyObject* self, PyObject* args) {{\n  PyObject* res;\n  /* the Ctx's section: its rx_ctx takes one call at a time, a text read and its retry included */\n  SECTION_BEGIN(self) res = call_{n}((Ctx*)self, args); SECTION_END\n  return res;\n}}\n\n")
+    } else {
+        format!("static PyObject* m_{n}(PyObject* self, PyObject* args) {{ return call_{n}((Ctx*)self, args); }}\n\n")
+    };
+    format!("/* wrapper: {n} */\n/* {text} */\nstatic PyObject* call_{n}(Ctx* s, PyObject* args) {{\n  PyObject* res = NULL; int32_t st = RX_OK; ob_answer* an = NULL;\n  (void)st; (void)an;\n{head}{decl}{parse}{conv}{tail}  goto done;\ndone:\n{done}  return res;\n}}\n{entry}")
 }
 
 const PRELUDE: &str = r#"/* Generated by gen from the headers of the door. Do not edit. */
@@ -1207,7 +1224,7 @@ static inline PyObject* aerie_names_tuple(const char* packed, size_t len) {
 }
 
 /* The dtype names, in the order of the RX_ codes of raptor_ir_front.h. */
-static const char* const aerie_dtype_names[] = {"f64", "f32", "i32", "i64", "bool", "int32", "uint32"};
+static const char* const aerie_dtype_names[] = {@DTYPE_NAMES@};
 
 /* One part of a pair as None, an int or a str. */
 static inline PyObject* aerie_pair_part(const rx_pair_part* part) {
@@ -1342,7 +1359,42 @@ static inline int aerie_i64s(PyObject* seq, int64_t** v, Py_ssize_t* n) {
 
 "#;
 
-fn generate(header: &str) -> Result<(String, usize, usize), String> {
+/// The dtype names of the IR's dtype codes, read from the header's enum of `RX_<DTYPE>` codes (the one that states `RX_F64 = 0`):
+/// each name is its constant's suffix in lower case, at the position of its code. A header without the enum, a member that is not
+/// `RX_<NAME> = <code>`, and codes that repeat or leave a gap are refused by name.
+fn dtype_names(header: &str) -> Result<Vec<String>, String> {
+    let members = header
+        .lines()
+        .find(|line| line.contains("RX_F64 = 0"))
+        .and_then(|line| line.split_once('{'))
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .map(|(members, _)| members)
+        .ok_or("the header states no enum of dtype codes (RX_F64 = 0, ...)")?;
+    let mut coded: Vec<(usize, String)> = vec![];
+    for member in members.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+        let parsed = member.split_once('=').and_then(|(name, code)| {
+            let name = name.trim().strip_prefix("RX_")?;
+            Some((
+                code.trim().parse::<usize>().ok()?,
+                name.to_ascii_lowercase(),
+            ))
+        });
+        coded.push(
+            parsed.ok_or_else(|| format!("the dtype code {member:?} is not RX_<NAME> = <code>"))?,
+        );
+    }
+    coded.sort();
+    for (position, (code, name)) in coded.iter().enumerate() {
+        if *code != position {
+            return Err(format!(
+                "the dtype codes repeat or leave a gap at {name} = {code}"
+            ));
+        }
+    }
+    Ok(coded.into_iter().map(|(_, name)| name).collect())
+}
+
+fn generate(header: &str, door: &str) -> Result<(String, usize, usize), String> {
     let (protos, other) = parse_header(header)?;
     let wrapped: Vec<&Proto> = protos
         .iter()
@@ -1355,7 +1407,11 @@ fn generate(header: &str) -> Result<(String, usize, usize), String> {
             ));
         }
     }
-    let mut c = String::from(PRELUDE);
+    let names: Vec<String> = dtype_names(header)?
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect();
+    let mut c = PRELUDE.replace("@DTYPE_NAMES@", &names.join(", "));
     for p in &wrapped {
         c += &match &p.door {
             Some((params, returns_text)) => door_wrapper(&p.name, &p.text, params, *returns_text),
@@ -1379,9 +1435,9 @@ fn generate(header: &str) -> Result<(String, usize, usize), String> {
         }
         let n = short(rx);
         if getter {
-            c += &format!("static PyObject* g_{py}(PyObject* self, void* closure) {{\n  (void)closure;\n  PyObject* a = PyTuple_Pack(1, self);\n  if (!a) return NULL;\n  PyObject* r = call_{n}(((Node*)self)->ctx, a);\n  Py_DECREF(a);\n  return r;\n}}\n\n");
+            c += &format!("static PyObject* g_{py}(PyObject* self, void* closure) {{\n  (void)closure;\n  PyObject* a = PyTuple_Pack(1, self);\n  if (!a) return NULL;\n  PyObject* r;\n  /* the section of the node's Ctx, as for the Ctx's own methods */\n  SECTION_BEGIN((PyObject*)((Node*)self)->ctx) r = call_{n}(((Node*)self)->ctx, a); SECTION_END\n  Py_DECREF(a);\n  return r;\n}}\n\n");
         } else {
-            c += &format!("static PyObject* n_{py}(PyObject* self, PyObject* args) {{\n  PyObject* h = PyTuple_Pack(1, self);\n  if (!h) return NULL;\n  PyObject* a = PySequence_Concat(h, args);\n  Py_DECREF(h);\n  if (!a) return NULL;\n  PyObject* r = call_{n}(((Node*)self)->ctx, a);\n  Py_DECREF(a);\n  return r;\n}}\n\n");
+            c += &format!("static PyObject* n_{py}(PyObject* self, PyObject* args) {{\n  PyObject* h = PyTuple_Pack(1, self);\n  if (!h) return NULL;\n  PyObject* a = PySequence_Concat(h, args);\n  Py_DECREF(h);\n  if (!a) return NULL;\n  PyObject* r;\n  /* the section of the node's Ctx, as for the Ctx's own methods */\n  SECTION_BEGIN((PyObject*)((Node*)self)->ctx) r = call_{n}(((Node*)self)->ctx, a); SECTION_END\n  Py_DECREF(a);\n  return r;\n}}\n\n");
         }
     }
     c += "PyGetSetDef aerie_node_getset[] = {\n";
@@ -1397,7 +1453,85 @@ fn generate(header: &str) -> Result<(String, usize, usize), String> {
         }
     }
     c += "  {NULL, NULL, 0, NULL}\n};\n";
+    c += &door_constants_c(door);
     Ok((c, wrapped.len(), protos.len() + other))
+}
+
+/// The door's version numbers: the binding states them to the door when it makes a context (`eg_ctx_settings.abi_major`), and
+/// they are no value a caller passes, so the module does not state them.
+const DOOR_VERSION_NUMBERS: [&str; 2] = ["EG_DOOR_VERSION_MAJOR", "EG_META_SCHEMA_MAJOR"];
+
+/// The integer constants the run door's header states (its own and those of the header it includes), in the order stated: each
+/// `#define EG_<NAME> <value>` whose value is an integer expression, but the version numbers. A text value (a platform word), a
+/// value with a point and a define without a value (an include guard) are not integers and are left out.
+fn door_constants(door: &str) -> Vec<String> {
+    let mut names = vec![];
+    // a define continued over lines (a trailing backslash) is one logical line
+    let joined = door.replace("\\\n", " ");
+    for line in joined.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("#define ") else {
+            continue;
+        };
+        let mut words = rest.splitn(2, char::is_whitespace);
+        let name = words.next().unwrap_or("");
+        let value = words.next().unwrap_or("");
+        let value = value
+            .split("/*")
+            .next()
+            .unwrap_or("")
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .trim();
+        let integer = !value.is_empty() && !value.contains('"') && !value.contains('.');
+        if name.starts_with("EG_")
+            && !name.contains('(')
+            && integer
+            && !DOOR_VERSION_NUMBERS.contains(&name)
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// The C of `aerie_add_door_constants`: one module constant per integer constant of the run door's header, under its own name.
+fn door_constants_c(door: &str) -> String {
+    let mut c = String::from(
+        "\n/* The run door's integer constants, under the header's own names. */\n#include \"eagle/door/eg_door.h\"\n\
+         int aerie_add_door_constants(PyObject* module) {\n",
+    );
+    for name in door_constants(door) {
+        let _ = writeln!(
+            c,
+            "  if (PyModule_AddIntConstant(module, \"{name}\", (long)({name})) < 0) return -1;"
+        );
+    }
+    c += "  return 0;\n}\n";
+    c
+}
+
+/// The text of the run door's header `path` followed by each header it includes from its own folder (`#include "name.h"`).
+fn door_text(path: &str) -> Result<String, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let folder = std::path::Path::new(path)
+        .parent()
+        .map_or_else(Default::default, std::path::Path::to_path_buf);
+    let mut all = text.clone();
+    for line in text.lines() {
+        if let Some(name) = line
+            .trim()
+            .strip_prefix("#include \"")
+            .and_then(|r| r.strip_suffix('"'))
+        {
+            let included = folder.join(name);
+            all += "\n";
+            all += &fs::read_to_string(&included)
+                .map_err(|e| format!("{}: {e}", included.display()))?;
+        }
+    }
+    Ok(all)
 }
 
 /// C source without comments, string and char literals, and preprocessor lines
@@ -1534,6 +1668,23 @@ fn door_wrapped(header: &str, source: &str) -> (bool, String) {
     )
 }
 
+/// Check 9 over the `door.c` of `tdir`: whether it passes and what it read.
+fn callables_statement(tdir: &str) -> (bool, String) {
+    let text = fs::read_to_string(format!("{tdir}/door.c")).unwrap_or_default();
+    let (violations, accesses, held) = callables::check(&text);
+    (
+        violations.is_empty() && accesses > 0 && held > 0,
+        format!(
+            "{accesses} accesses read ({held} of the held call); {}",
+            if violations.is_empty() {
+                "no violation".into()
+            } else {
+                violations.join("; ")
+            }
+        ),
+    )
+}
+
 fn check(hsrc: &str, tdir: &str, genfile: &str, ext: &str, door: Option<(String, String)>) -> bool {
     let mut ok = true;
     let mut report = |name: &str, pass: bool, what: String| {
@@ -1542,13 +1693,17 @@ fn check(hsrc: &str, tdir: &str, genfile: &str, ext: &str, door: Option<(String,
             ok = false
         }
     };
-    let (fresh, nwrap, nstmts) = match generate(hsrc) {
-        Ok(x) => x,
-        Err(e) => {
-            println!("[RED] header: {e}");
-            return false;
-        }
-    };
+    let door_header = door
+        .as_ref()
+        .map_or_else(Default::default, |(h, _)| h.clone());
+    let (fresh, nwrap, nstmts) =
+        match door_text(&door_header).and_then(|text| generate(hsrc, &text)) {
+            Ok(x) => x,
+            Err(e) => {
+                println!("[RED] header: {e}");
+                return false;
+            }
+        };
     // (1)
     let have = fs::read_to_string(genfile).unwrap_or_default();
     report(
@@ -1693,7 +1848,75 @@ fn check(hsrc: &str, tdir: &str, genfile: &str, ext: &str, door: Option<(String,
             what,
         );
     }
+    let (violations, files_read) = policy::check(tdir);
+    report(
+        "7 the hand-written face holds no policy",
+        violations.is_empty() && files_read == policy::FILES.len(),
+        format!(
+            "{files_read} files read ({}); {}",
+            policy::FILES.join(" "),
+            if violations.is_empty() {
+                "no violation".into()
+            } else {
+                violations.join("; ")
+            }
+        ),
+    );
+    let (pass, what) = callables_statement(tdir);
+    report(
+        "9 a host node's callables are reached only through the weak reference and the holders' counted ones",
+        pass,
+        what,
+    );
     ok
+}
+
+/// The policy check alone (`--policy`): prints each violation of the hand-written face under `template` and the verdict, and
+/// exits with it.
+fn policy_only(template: &str) -> ! {
+    let (violations, files_read) = policy::check(template);
+    for reason in &violations {
+        println!("check 7 RED: {reason}");
+    }
+    let green = violations.is_empty() && files_read == policy::FILES.len();
+    println!("{}", if green { "POLICY GREEN" } else { "POLICY RED" });
+    std::process::exit(i32::from(!green));
+}
+
+/// Check 8 alone (`--layout`): prints each red of the door header's layouts and the verdict, and exits with it.
+fn layout_only(paths: &layout::Paths) -> ! {
+    let red = layout::check(paths);
+    for reason in &red {
+        println!("check 8 RED: {reason}");
+    }
+    println!(
+        "{}",
+        if red.is_empty() {
+            "LAYOUT GREEN"
+        } else {
+            "LAYOUT RED"
+        }
+    );
+    std::process::exit(i32::from(!red.is_empty()));
+}
+
+/// Check 9 alone (`--callables`): prints each violation of the face's `door.c` under `template` and the verdict, and exits with it.
+fn callables_only(template: &str) -> ! {
+    let text = fs::read_to_string(format!("{template}/door.c")).unwrap_or_default();
+    let (red, accesses, held) = callables::check(&text);
+    for reason in &red {
+        println!("check 9 RED: {reason}");
+    }
+    let green = red.is_empty() && accesses > 0 && held > 0;
+    println!(
+        "{}",
+        if green {
+            "CALLABLES GREEN"
+        } else {
+            "CALLABLES RED"
+        }
+    );
+    std::process::exit(i32::from(!green));
 }
 
 fn main() {
@@ -1712,20 +1935,16 @@ fn main() {
         rust: arg("--rust", ""),
         write_rust: a.iter().any(|x| x == "--write-rust"),
     };
-    if a.iter().any(|x| x == "--layout") {
-        let red = layout::check(&layout_paths());
-        for reason in &red {
-            println!("check 8 RED: {reason}");
+    for (flag, alone) in [
+        ("--policy", policy_only as fn(&str) -> !),
+        ("--callables", callables_only),
+    ] {
+        if a.iter().any(|x| x == flag) {
+            alone(&arg("--template", ""));
         }
-        println!(
-            "{}",
-            if red.is_empty() {
-                "LAYOUT GREEN"
-            } else {
-                "LAYOUT RED"
-            }
-        );
-        std::process::exit(i32::from(!red.is_empty()));
+    }
+    if a.iter().any(|x| x == "--layout") {
+        layout_only(&layout_paths());
     }
     // the door header and any further header of C functions (--header may repeat); their text is read as one
     let headers: Vec<String> = a
@@ -1773,7 +1992,14 @@ fn main() {
         println!("{}", if ok { "GATE GREEN" } else { "GATE RED" });
         std::process::exit(if ok { 0 } else { 1 });
     }
-    match generate(&source) {
+    let door = match door_text(&arg("--door-header", "")) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("refused: --door-header names the run door's header (eg_door.h): {e}");
+            std::process::exit(2)
+        }
+    };
+    match generate(&source, &door) {
         Ok((c, nwrap, nstmts)) => {
             fs::write(&genfile, &c).expect("write");
             println!(
@@ -1784,6 +2010,36 @@ fn main() {
         Err(e) => {
             eprintln!("refused: {e}");
             std::process::exit(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dtype_names;
+
+    /// Oracle: the enum line of `raptor_ir_front.h`, whose codes are the positions of the core's dtype list.
+    #[test]
+    fn the_dtype_names_are_the_codes_of_the_header_enum_in_code_order_and_a_broken_enum_is_refused_by_name(
+    ) {
+        let header = "enum { RX_F64 = 0, RX_F32 = 1, RX_I32 = 2, RX_I64 = 3, RX_BOOL = 4, RX_INT32 = 5, RX_UINT32 = 6, RX_UINT64 = 7 };";
+        assert_eq!(
+            dtype_names(header).unwrap(),
+            ["f64", "f32", "i32", "i64", "bool", "int32", "uint32", "uint64"]
+        );
+        assert_eq!(
+            dtype_names("enum { RX_BOOL = 1, RX_F64 = 0 };").unwrap(),
+            ["f64", "bool"]
+        );
+        for (broken, why) in [
+            ("int x;", "no enum"),
+            ("enum { RX_F64 = 0, RX_F32 = 2 };", "gap at f32 = 2"),
+            ("enum { RX_F64 = 0, RX_F32 = 0 };", "gap at f64 = 0"),
+            ("enum { RX_F64 = 0, F32 = 1 };", "\"F32 = 1\""),
+            ("enum { RX_F64 = 0, RX_F32 };", "\"RX_F32\""),
+        ] {
+            let refused = dtype_names(broken).unwrap_err();
+            assert!(refused.contains(why), "{broken}: {refused}");
         }
     }
 }

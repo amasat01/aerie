@@ -1,5 +1,5 @@
 //! JSON text out of a parsed value, and the Python spelling of a value inside a refusal sentence.
-use rcore::json::J;
+use codec::json::J;
 use std::fmt::Write;
 
 /// `text` as a JSON string literal.
@@ -104,7 +104,7 @@ pub fn twice(value: &J) -> Option<&str> {
             .iter()
             .enumerate()
             .find(|(at, (name, _))| pairs[..*at].iter().any(|(seen, _)| seen == name))
-            .map(|(_, (name, _))| name.as_str())
+            .map(|(_, (name, _))| &**name)
             .or_else(|| pairs.iter().find_map(|(_, member)| twice(member))),
         J::Arr(items) => items.iter().find_map(twice),
         _ => None,

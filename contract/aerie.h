@@ -64,7 +64,7 @@ extern "C" {
    or of a key, member or meaning of a text that crosses it moves this number. ob_open refuses a
    library of another number with code door_number: "open: the library speaks backend door N, this
    binding speaks M". */
-#define OB_ABI 15
+#define OB_ABI 20
 
 typedef struct ob_backend ob_backend;
 
@@ -157,6 +157,7 @@ typedef struct {
     int32_t (*raise)(const char*, size_t, ob_reply*);
     int32_t (*author)(rx_ctx*, const rx_node*, size_t, const char*, const char*, size_t, ob_reply*);
     int32_t (*publish)(const char*, size_t, const char*, ob_reply*);
+    int32_t (*writer)(ob_reply*);
 } ob_table;
 
 /* The one exported symbol of a library; the loader finds it by name. */
@@ -168,7 +169,9 @@ const ob_table* aerie_v1(void);
    <folder>/libaerie_<name>.dylib (.so on Linux), and reads its entry table. On success *lib is the
    handle and the answer is EMPTY; on refusal *lib is NULL. A folder without that file is refused
    naming both ("open: <folder> holds no libaerie_<name>.dylib"), and so are a refused manifest, a
-   missing aerie_v1 and, with code door_number, a library of another door number. lib NULL is
+   missing aerie_v1, a library that states another name than its manifest ("open: <file> states
+   the name <stated>, its manifest <name>") and, with code door_number, a library of another door
+   number. lib NULL is
    refused "open: no place for the handle" and folder NULL "open: no folder given". */
 int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out);
 
@@ -181,13 +184,19 @@ int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out);
    the answer is EMPTY. */
 int32_t ob_close(ob_backend* lib, ob_answer** out);
 
-/* The library's name (for example "cpu"), the loader's copy: valid for the process, also after
+/* The backend's name (for example "cpu"): its manifest's, which its library states too (ob_open
+   refuses one that states another). The loader's copy: valid for the process, also after
    ob_close. NULL for lib NULL. */
 const char* ob_name(const ob_backend* lib);
 
 /* The library's identity, 64 hex digits, the loader's copy: valid for the process, also after
    ob_close. NULL for lib NULL. */
 const char* ob_identity(const ob_backend* lib);
+
+/* The word a user reads for the backend: its name with each underscore written as a dash
+   ("embedded_c" is shown "embedded-c"). The name stays what files and symbols are named by. Valid
+   as long as the handle; NULL for a NULL lib. */
+const char* ob_shown(const ob_backend* lib);
 
 /* The runtime side. A library that carries a runtime exports that runtime's door functions beside
    aerie_v1 (they are named eg_*). This returns the address of one of them, or NULL when the
@@ -221,6 +230,11 @@ int32_t ob_lower(ob_backend* lib, const char* dump, size_t dump_len, const char*
 /* The text of a data document the library holds, by name; a name it does not hold is refused by
    name. */
 int32_t ob_card(ob_backend* lib, const char* name, ob_answer** out);
+
+/* The library's writer record: exactly the `writer` member of its facts answer, compiled constants,
+   asked of no machine. One part, a JSON object the caller hands on unread (a request's `writers`).
+   A library built before this entry speaks door 15 and is refused at ob_open by its door number. */
+int32_t ob_writer(ob_backend* lib, ob_answer** out);
 
 /* The machine the library's tools run on, for the build a caller makes: ask in, the backend's
    machine record out. A caller hands the answer, as given, to ob_lower and to ob_build. */
@@ -275,50 +289,82 @@ int32_t ob_raise(ob_backend* lib, const char* request, size_t request_len, ob_an
 int32_t ob_author(rx_ctx* ctx, ob_backend* lib, const rx_node* roots, size_t n_roots,
     const char* name, const char* companions, size_t companions_len, ob_answer** out);
 
-/* Publishes a build into folder: inputs is the JSON text of one build (its key, the library's
-   file stem, the merged answer, the answer of each build call and the link's answer; its files are
-   read from the paths those answers name), and the answer is the build record the folder then
-   holds, as ob_published answers it. A folder that already holds the whole build is answered as it
-   is and nothing is written; a malformed inputs text is refused by name (bad_request) and a folder
-   or file that cannot be written or read by io. The folder appears whole or not at all. */
+/* Publishes a build under root: inputs is the JSON text of one build ("where" says what root is,
+   "store" for the cache a front end names or "folder" for a work folder a user names; the key, the
+   library's file stem, the merged answer, the answer of each build call and the link's answer; the
+   files are read from the paths those answers name). The build lands whole or not at all in its
+   place <root>/builds/<key>/, and the answer is the build record that place holds, as ob_published
+   answers it, with "place": that folder. A place that already holds the whole build is answered
+   as it is and nothing of it is written. Builds of other keys never meet in a place, so a work
+   folder holds many builds; a work folder also gets names/<sha256 of a unit name>, one entry per
+   unit of the build, {"unit", "key"}, written to a sibling and renamed over the entry, and the
+   later build of a unit name takes it (a repeat answered from the folder takes it too; the older
+   build is kept). A store root is marked, a work folder never is. A malformed inputs text is
+   refused by name (bad_request); a folder or file that cannot be written or read, a place that
+   holds an entry a build does not write, a name entry this library did not write, and a root that
+   is the place of a build ("<root> is the place of the build <key>; build into the work folder, not
+   into a build's place") by io. */
 int32_t ob_publish(
-    ob_backend* lib, const char* inputs, size_t inputs_len, const char* folder, ob_answer** out);
+    ob_backend* lib, const char* inputs, size_t inputs_len, const char* root, ob_answer** out);
 
 /* The checking side. These entries need no library: they state what a valid manifest and target
    id are, so that a caller passes paths and names and gets back checked facts. */
 
-/* The canonical spelling of a target name: lowercase, whitespace, dashes and underscores removed
-   ("Cu-Da" is "cuda"); the result must be a letter followed by letters and digits, else the name
-   is refused. */
+/* The canonical spelling of a target name, the one spelling a user reads and types: lowercase, each
+   run of whitespace, dashes and underscores written as one dash ("Cu_Da" is "cu-da", "Embedded_C"
+   is "embedded-c"); the result must be a letter followed by letters, digits and dashes, else the
+   name is refused. The dash is part of the id: "embeddedc" is another name. */
 int32_t ob_target_id(const char* name, ob_answer** out);
 
 /* The roster of the backend folders of a search. folders is a JSON list of paths; each holds a
-   manifest aerie.json. The answer is {"aeries": [{"folder", "name", "version", "targets": [<rows,
-   request in its canonical spelling>]}, ...], "refused": {<folder>: <sentence>}, "searched": [<the
-   folders given>]}: a folder whose manifest is refused is listed in "refused" and the others are
-   kept; a folder whose backend has the name of an earlier one is skipped. Two backends serving
-   one canonical target id are refused by name. */
+   manifest aerie.json. The answer is {"aeries": [{"folder", "name", "version", "shown", "targets":
+   [<rows, request in its canonical spelling>]}, ...] ("name" is the machine form that stems the
+   library's file and entry point, "shown" the same with each underscore written as a dash, the
+   form a user reads), "refused": {<folder>: <sentence>}, "searched": [<the
+   folders given>], "host": <the name of the backend that enters host memory> | null,
+   "host_backend": <its "shown"> | null}: a folder whose manifest is refused is listed in "refused"
+   and the others are kept; a folder whose backend has the name of an earlier one is skipped. Two
+   backends serving one canonical target id are refused by name, and so are two backends that enter
+   host memory: "two libraries enter host memory: <a> and <b>; remove one from the search path". */
 int32_t ob_roster(const char* folders, ob_answer** out);
 
 /* The backend that serves a target, over a roster as ob_roster answered it: {"id": <canonical id>,
-   "aerie": <its name>}. target is any spelling of the id; a name that is no target id, and an id
-   nobody serves, are refused (the second names the served ids, the folders searched and every
-   refused folder with its reason). */
+   "aerie": <its name, the machine form that stems files>, "backend": <the same as a user reads
+   it>}, with "ordinal": 0 when the row is entered on a device. target is any spelling of the id; a
+   name that is no target id, and an id nobody serves, are refused (the second names the served ids,
+   the folders searched and every refused folder with its reason). target
+   "<id>:<ordinal>" names the place of a device row and answers its ordinal; a place whose id is no
+   device row served, or whose ordinal is not decimal digits, is refused naming the place and the
+   device targets served. */
 int32_t ob_serving(const char* roster, const char* target, ob_answer** out);
 
 /* The plan of a build over a roster as ob_roster answered it: targets is a JSON list of target
-   ids. The answer is the steps of the build, its linker and its loader; a target the
+   ids. The answer is the steps of the build, its linker and its loader, each backend stated twice:
+   by its machine name ("aerie", "linker", "loads": what files and symbols are named by) and by the
+   word a user reads ("backend", "linker_backend", "loads_backend"); a target the
    roster does not serve, and a plan that has two leading steps, are refused by name (bad_request).
- */
+   The answer also states "stored": false for an ask made only of rows made as source text (those
+   rows are its steps, with no companions, following none, linked by their backend, loaded by none)
+   and true for every other ask, which keeps its source rows in "alone". */
 int32_t ob_plan(const char* roster, const char* targets, ob_answer** out);
 
 /* The key under which a build is stored: inputs is the JSON text of the build's steps (identity
    and machine key of each), requests and dumps; the answer is {"key": <64 hex>}. */
 int32_t ob_build_key(const char* inputs, ob_answer** out);
 
-/* The build record published in folder, read back after every file is checked against its digest;
-   a folder without one, or with a file that differs, is refused by name (io). */
-int32_t ob_published(const char* folder, ob_answer** out);
+/* The build record ask names in folder, read back after every file is checked against its digest.
+   ask is the JSON text {"key": <key>|null, "unit": <name>|null}, at most one of them given. A
+   folder that holds a published.json is one build's place and answers that build (an ask it does
+   not hold is refused by name). Else key reads <folder>/builds/<key>, and a key nobody published
+   answers {"place": null}, not a refusal; unit reads the build its name entry states; with neither,
+   the folder's one build is read, and a folder of several is refused "<folder>: holds <n> builds
+   (<unit names, sorted>); name the kernel to load or read a build's place". A unit nobody built is
+   refused "<folder>: holds no build of '<unit>' (built: <names, sorted>)", also when its name entry
+   points at a build that is gone; a name entry this library did not write is refused "<folder>/
+   names/<entry>: is not a name entry this library wrote; nothing was read or written". Every answer
+   is the record plus "place", the build's folder. A folder without a build, or with a file that
+   differs, is refused by name (io). */
+int32_t ob_published(const char* folder, const char* ask, ob_answer** out);
 
 /* An operation over the store under root. op "reset" removes the folders the store wrote under
    root and nothing else, and refuses a root it never wrote; any other op is refused

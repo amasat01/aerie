@@ -8,8 +8,8 @@ use super::request::{
 };
 use super::request_members::derivative_read;
 use super::unit_meta::{Derived, DerivedRole, LinkForm, LinkWhat, Taped, UnitMeta};
-use aether_writers::contract::Json;
-use aether_writers::refuse::{bad, not_written, Refusal};
+use aether_contract::json::Json;
+use aether_contract::refuse::{bad, not_written, Refusal};
 
 /// One taped plane the caller states: a plane of the primal and its rows in the tape.
 #[derive(Debug, Clone, PartialEq)]
@@ -114,11 +114,11 @@ impl DerivedKernel {
             body: Body::Plain(member),
             one_step: None,
             derived: vec![],
-            group: aether_writers::contract::types::DEFAULT_GROUP,
+            group: aether_contract::types::DEFAULT_GROUP,
             planes: vec![],
             settings: Settings::read(&Json::Obj(vec![]))?,
             steps: None,
-            lane_space: vec![],
+            sample_space: vec![],
             shared: vec![],
             broadcast: vec![],
             table_payloads: vec![],
@@ -361,7 +361,7 @@ fn taped_rows(
         return if none {
             Ok(vec![])
         } else {
-            Err(refuse(name, "taped", "only a taping twin has taped planes"))
+            Err(refuse(name, "taped", "only a taping twin has taped arrays"))
         };
     }
     let mut row0 = 0;
@@ -413,7 +413,7 @@ fn taped_rows(
 mod tests {
     use super::*;
     use crate::lower::unit_meta::{Body, LinkForm, LinkWhat, Slot, SlotRole, WireDtype};
-    use aether_writers::refuse::RefusalKind;
+    use aether_contract::refuse::RefusalKind;
 
     /// A unit with the slots given as (name, element type, extents).
     fn unit(slots: &[(&str, WireDtype, &[i64])]) -> UnitMeta {

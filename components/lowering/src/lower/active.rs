@@ -1,10 +1,10 @@
-//! The active set of a kernel: when the kind reads an index map (a thinning guard or a set of lanes) the unit's walk also binds
+//! The active set of a kernel: when the kind reads an index map (a thinning guard or a set of samples) the unit's walk also binds
 //! the map plane and the count plane, and the unit carries the binding of each so the launch runs only the listed samples.
 use super::request::{DeclaredSlot, IndexSet, KernelRequest};
 use super::{canonical, leaf_slots, Cards, Pending};
-use aether_writers::contract::types::{Active, Dtype, Guard, MapBits, MapFault, Role};
-use aether_writers::refuse::{bad, not_written, Refusal};
-use aether_writers::spell::binding_name;
+use aether_contract::names::binding_name;
+use aether_contract::refuse::{bad, not_written, Refusal};
+use aether_contract::types::{Active, Dtype, Guard, MapBits, MapFault, Role};
 use raptor_ir::record::Ctx;
 
 /// The plane of the index map.
@@ -25,14 +25,14 @@ const LEAF_ROLES: [Role; 7] = [
     Role::Mutable,
 ];
 
-/// Whether the kernel's kind reads an index map: an active set or a set of lanes.
+/// Whether the kernel's kind reads an index map: an active set or a set of samples.
 pub(super) fn reads_set(request: &KernelRequest) -> bool {
-    request.kind.active_set || request.kind.lanes.is_some()
+    request.kind.active_set || request.kind.samples.is_some()
 }
 
-/// The index set the kernel's kind reads: the caller's set of lanes, else the active set (a map of 32-bit words).
+/// The index set the kernel's kind reads: the caller's set of samples, else the active set (a map of 32-bit words).
 fn index_set(request: &KernelRequest) -> IndexSet {
-    request.kind.lanes.unwrap_or(IndexSet {
+    request.kind.samples.unwrap_or(IndexSet {
         bits: MapBits::B32,
         prefix: false,
     })
@@ -44,21 +44,21 @@ pub(super) fn index_planes(request: &KernelRequest) -> Vec<DeclaredSlot> {
     let IndexSet { bits, prefix } = index_set(request);
     let map = (!prefix).then(|| {
         let word = if bits == MapBits::B64 {
-            Dtype::I64
+            Dtype::integer("i64")
         } else {
-            Dtype::Int32
+            Dtype::integer("int32")
         };
         DeclaredSlot::lookup(MAP_PLANE, word)
     });
     map.into_iter()
-        .chain([DeclaredSlot::lookup(COUNT_PLANE, Dtype::Uint32)])
+        .chain([DeclaredSlot::lookup(COUNT_PLANE, Dtype::integer("uint32"))])
         .chain(caller_map(request).then(fault_plane))
         .collect()
 }
 
 /// Whether the unit reads a map the caller builds (not a prefix, not the set the runtime fills): its map read is range-checked.
 pub(super) fn caller_map(request: &KernelRequest) -> bool {
-    request.kind.lanes.is_some_and(|lanes| !lanes.prefix)
+    request.kind.samples.is_some_and(|set| !set.prefix)
 }
 
 /// Whether the slot `name` of a unit of `request` is the fault cells the door makes: the name is reserved only under a caller's map,
@@ -69,7 +69,7 @@ pub(super) fn is_fault_cells(request: &KernelRequest, name: &str) -> bool {
 
 /// The fault cells of a caller's map: two 64-bit words (the violated slot, the offending word), one for the whole unit.
 fn fault_plane() -> DeclaredSlot {
-    let mut slot = DeclaredSlot::lookup(FAULT_PLANE, Dtype::I64);
+    let mut slot = DeclaredSlot::lookup(FAULT_PLANE, Dtype::integer("i64"));
     slot.shape = vec![2];
     slot
 }
@@ -102,8 +102,8 @@ fn accumulates(name: &str) -> Refusal {
 /// and a unit that already uses a reserved plane name are refused.
 fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result<Pending, Refusal> {
     let name = &request.name;
-    let what = if request.kind.lanes.is_some() {
-        "a lane set"
+    let what = if request.kind.samples.is_some() {
+        "an index set"
     } else {
         "an active set"
     };
@@ -116,10 +116,10 @@ fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result
     unit.member
         .declared
         .retain(|slot| slot.name != MAP_PLANE && slot.name != COUNT_PLANE);
-    let (walk, _) = canonical(ctx, &unit.member)?;
+    let (walk, _) = canonical(ctx, &unit.member, request.kernel_index_width()?)?;
     let leaves = leaf_slots(ctx, walk)?;
-    let lane_set = request.kind.lanes;
-    if lane_set.is_none() {
+    let sample_set = request.kind.samples;
+    if sample_set.is_none() {
         let default = ["terminated".to_string()];
         let masks: &[String] = match &request.kind.guard {
             Guard::Masks(masks) => masks,
@@ -175,7 +175,7 @@ fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result
     );
     unit.member.declared = declared;
     let fault = if caller_map(request) {
-        let (walk, _) = canonical(ctx, &unit.member)?;
+        let (walk, _) = canonical(ctx, &unit.member, request.kernel_index_width()?)?;
         let at = leaf_slots(ctx, walk)?
             .iter()
             .position(|slot| slot.name == MAP_PLANE)
@@ -196,7 +196,7 @@ fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result
         count_binding: binding_name("lookup", 0, COUNT_PLANE)?,
         group: request.group,
         map_bits: if prefix { MapBits::B32 } else { bits },
-        lane_set: lane_set.is_some() && (prefix || bits == MapBits::B32),
+        samples: sample_set.is_some() && (prefix || bits == MapBits::B32),
         fault,
     });
     Ok(unit)
@@ -206,7 +206,7 @@ fn with_map(ctx: *mut Ctx, request: &KernelRequest, mut unit: Pending) -> Result
 mod tests {
     //! The refusals of an active set are of the kind of what they refuse.
     use super::*;
-    use aether_writers::refuse::RefusalKind;
+    use aether_contract::refuse::RefusalKind;
 
     #[test]
     fn a_kernel_that_accumulates_under_an_active_set_is_a_construct_not_written() {

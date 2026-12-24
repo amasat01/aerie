@@ -16,6 +16,7 @@ pub mod card;
 mod chain;
 pub mod derived;
 pub mod describe;
+mod entries;
 pub mod events;
 mod functions;
 mod fused;
@@ -37,31 +38,33 @@ mod warp;
 
 pub use merge::merge;
 
-use aether_writers::contract::types::{
+use aether_contract::answer::{read_render_facts, Facts};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, fault, nib, not_written, Refusal};
+use aether_contract::types::{
     Access, Active, Axis, Build, Dtype, Exports, Form, FusedLane, Kind, Machine, OneStep, Role,
-    Scalar, Segment, SelectWeight, Slot, Target, Unit, Walk, DEFAULT_ROWS,
+    Scalar, Segment, SelectWeight, Slot, Unit, Walk, DEFAULT_ROWS,
 };
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, fault, nib, not_written, Refusal};
-use aether_writers::RxCtx;
 
-use crate::backend::{unserved, Backend, Renderer};
+use crate::backend::{unserved, Backend, InterchangedLoops, Writer};
 use crate::facts::CardSet;
-use aether_writers::unit::extent_name;
+use aether_contract::names::extent_name;
+use raptor_door::safe::RxCtxPtr;
 use raptor_ir::canon::{Tt, WalkRes};
 use raptor_ir::record::{Ctx, Fault};
 use raptor_ir::value::{text_val, Val};
 use raptor_wings::team::TeamSpec;
 use raptor_wings::working_set::working_set_bytes;
+use rcore::integers::IndexWidth;
+use request::{dtype_named, ACCESSES, ROLES};
 use request::{
-    Body, DeclaredSlot, KernelAnswer, KernelRequest, Member, PlaneFacts, RelationKind, Settings,
-    TargetText,
+    Body, DeclaredSlot, KernelAnswer, KernelRequest, Member, OwnForm, PlaneFacts, RelationKind,
+    Settings, TargetText,
 };
-use request::{Steps, UnitAnswer, UnitSet};
-use request::{ACCESSES, DTYPES, ROLES};
-use std::path::Path;
+use request::{Steps, UnitAnswer, UnitSet, WideForm};
 
 /// A unit waiting to be written: the body its walk is taken over and what the steps before the write have decided for it.
+#[derive(Clone)]
 pub(super) struct Pending {
     /// The body: name, sinks and how the walk is taken.
     pub member: Member,
@@ -79,8 +82,8 @@ pub(super) struct Pending {
     pub note: Option<stages::Note>,
     /// The team the unit runs on, when it is a team stage or a stage that copies operands into team scratch.
     pub team: Option<TeamSpec>,
-    /// The warp per lane the unit is written as, when it is.
-    pub warp: Option<warp::Warp>,
+    /// Whether the unit is written as a warp per sample: the writer decides its launch and answers it with the text.
+    pub warp: bool,
     /// The dispatch group a branch unit of a segmented split belongs to.
     pub group: Option<segment::Group>,
     /// The units of the segmented form of the unit's automatic group, when the request asked for them: the fused unit's record names
@@ -98,11 +101,16 @@ pub(super) fn wing(why: Fault) -> Refusal {
     }
 }
 
-/// The plane a finishing kernel counts its finished samples in.
-pub(super) const FINISHED_PLANE: &str = raptor_wings::cells::FINISHED_PLANE;
+// The plane a finishing kernel counts its finished samples in: the writers own its name.
+pub(super) use aether_contract::names::FINISHED_PLANE;
 
-/// The finished-count plane a body declares when any of its sinks finishes samples and it does not declare the plane yet.
-pub(super) fn finished_slot(ctx: *mut Ctx, member: &Member) -> Option<DeclaredSlot> {
+/// The finished-count plane a body declares when any of its sinks finishes samples and it does not declare the plane yet: one
+/// cell of the plane dtype that holds a sample number at the kernel's index width `width`.
+pub(super) fn finished_slot(
+    ctx: *mut Ctx,
+    member: &Member,
+    width: IndexWidth,
+) -> Option<DeclaredSlot> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let context = unsafe { &*ctx };
     let finishing = member.sinks.iter().any(|&sink| {
@@ -114,16 +122,27 @@ pub(super) fn finished_slot(ctx: *mut Ctx, member: &Member) -> Option<DeclaredSl
         .declared
         .iter()
         .any(|slot| slot.name == FINISHED_PLANE);
-    (finishing && !declared).then(|| DeclaredSlot::lookup(FINISHED_PLANE, Dtype::Uint32))
+    if !finishing || declared {
+        return None;
+    }
+    Some(DeclaredSlot::lookup(FINISHED_PLANE, sample_plane(width)))
 }
 
-/// The bytes of one real of a scalar mode, the one place that says it. A banded kernel is placed and tiled as double
-/// precision: the recorded units and the build this replaces read it so for wide placement and warp tiles. The one rule
-/// that costed it as single precision (the fusion rule of a chain) is refused for a banded kernel instead.
+/// The element type of a plane that holds a sample number at the index width `width` (a winner plane, the finished count): the
+/// integer table's unsigned plane row of that width, which every stated width has.
+pub(super) fn sample_plane(width: IndexWidth) -> Dtype {
+    Dtype::integer(width.sample_plane_dtype())
+}
+
+/// The bytes of one real of a precision, the one place that says it. An emulated real is as wide as aether states a cell of the
+/// precision (the writer record of each library states the same, which `build_writers` holds it to): wide placement and warp tiles
+/// are costed by that width. The one rule that costed an emulated kernel as single precision (the fusion rule of a chain) is refused
+/// for it instead.
 pub(super) fn real_bytes(scalar: Scalar) -> i64 {
     match scalar {
         Scalar::Float32 => 4,
-        Scalar::Float64 | Scalar::Banded => 8,
+        Scalar::Float64 => 8,
+        Scalar::Emulated => i64::from(aether_contract::wing::EMULATED.cell_bytes),
     }
 }
 
@@ -210,14 +229,14 @@ const STEPS: [Step; 5] = [
 pub(crate) struct Cards {
     /// The backend's answers for the request.
     target: Box<dyn card::TargetCards>,
-    /// The kind of target the backend serves.
-    served: Target,
     /// The name the backend gives its target in answers and refusals.
     served_name: &'static str,
     /// The form of the artifact the backend builds for the request, in the backend's own word.
     artifact: Option<String>,
-    /// The writer of the backend, which renders every unit of the request.
-    render: Renderer,
+    /// The writer of the backend, which renders every unit of the request through the writer door.
+    writer: Writer,
+    /// The backend's answer to which loops of a walk the target runs interchanged.
+    interchanged_loops: InterchangedLoops,
     /// The numbers the steps decide on: the backend's, laid over by the leader's when the library lowers beside one.
     deciding: card::BuildNumbers,
 }
@@ -237,10 +256,10 @@ impl Cards {
         };
         Ok(Cards {
             target,
-            served: backend.target(),
-            served_name: backend.target_name(),
+            served_name: backend.target_id(),
             artifact,
-            render: backend.render(),
+            writer: backend.writer(),
+            interchanged_loops: B::interchanged_loops,
             deciding,
         })
     }
@@ -253,11 +272,34 @@ impl Cards {
     ) -> Result<card::ContractionRoute, Refusal> {
         Ok(self
             .target
-            .contraction_route(request.scalar)
+            .contraction_route(request.precision)
             .unwrap_or(match &request.peer {
                 Some((_, leader)) if leader.direct_contraction => card::ContractionRoute::Direct,
                 _ => card::ContractionRoute::Gemm,
             }))
+    }
+
+    /// Refuses a `wide_form` value this library's own card does not build: the card of the step is the one that decides, whatever
+    /// the card of a leader or a companion declares.
+    fn refuse_unbuilt_wide_form(&self, request: &KernelRequest) -> Result<(), Refusal> {
+        let word = match request.settings.wide_form {
+            WideForm::Auto => "auto",
+            WideForm::Thread => "thread",
+            WideForm::Team => "team",
+        };
+        let builds = &self.target.deciding().wide_forms;
+        if builds.iter().any(|held| held == word) {
+            return Ok(());
+        }
+        Err(bad(format!(
+            "wide_form \"{word}\" is not one the target \"{}\" builds: its card's wide_forms are [{}]",
+            self.served_name,
+            builds
+                .iter()
+                .map(|held| format!("\"{held}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
     }
 
     /// Refuses a build setting the request states that neither the library's target declares nor, for a library that lowers beside
@@ -277,53 +319,12 @@ impl Cards {
             .find(|(key, _)| !self.target.settings().contains(key) && !leader_declares(key))
         {
             Some((key, _)) => Err(bad(format!(
-                "build settings key {key:?} is declared by none of the targets {:?}: the target's card names the setting keys it accepts",
-                request.targets.iter().map(|_| self.served_name).collect::<Vec<_>>()
+                "build settings key {key:?} is declared by none of the targets [{:?}]: the target's card names the setting keys it accepts",
+                self.served_name
             ))),
             None => Ok(()),
         }
     }
-
-    /// The build numbers of a target's card, before the caller's settings are laid over them.
-    fn numbers(&self, target: Target) -> Result<Build, Refusal> {
-        self.served_by_cards(target)?;
-        Ok(self.target.numbers())
-    }
-
-    /// The thread box lanes the card of a target holds, by scalar type name.
-    fn box_lanes(&self, target: Target) -> Result<&[(String, i64)], Refusal> {
-        self.served_by_cards(target)?;
-        Ok(self.target.box_lanes())
-    }
-
-    /// Refuses a target this library's cards are not for.
-    fn served_by_cards(&self, target: Target) -> Result<(), Refusal> {
-        match target == self.served {
-            true => Ok(()),
-            false => Err(fault(format!("a {target:?} target without its card"))),
-        }
-    }
-}
-
-/// Refuses a request whose facts answers were made under other cards than the request states: a request with cards needs
-/// answers that state the digest of those cards, and a request without cards needs answers that state none.
-fn facts_under_cards(answers: &[(Target, String)], docs: &CardSet) -> Result<(), Refusal> {
-    let ours = docs.digest().map_err(fault)?;
-    for (target, answer) in answers {
-        let stated = Contract::parse(answer).ok().and_then(|parsed| {
-            parsed
-                .0
-                .get("cards")
-                .and_then(aether_writers::contract::Json::str)
-                .map(String::from)
-        });
-        if stated != ours {
-            return Err(bad(format!(
-                "the {target:?} facts answer was made under other cards than the request's `cards`; ask the facts call with the same cards"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Refuses a refine unit over a stop rule that cannot be refined.
@@ -332,24 +333,28 @@ fn refine_stop_rule(ctx: *mut Ctx, request: &KernelRequest) -> Result<(), Refusa
     events::check_refine(unsafe { &*ctx }, request)
 }
 
-/// The answer to a request, from the kernel's IR in `ctx` and the data files in the directory `facts_dir`. A request with derived kernels is
-/// answered as one table: the units of the kernel first, then those of each derived kernel in list order.
+/// The answer to a request, from the kernel's IR in `ctx`, the library's facts answer for the request's target `facts` (no member
+/// of the request) and the library's compiled data documents. A request with derived kernels is answered as one table: the units of
+/// the kernel first, then those of each derived kernel in list order.
 pub fn lower<B: Backend>(
     backend: &B,
     ctx: *mut Ctx,
     request_text: &str,
-    facts_dir: &Path,
+    facts: &str,
 ) -> Result<KernelAnswer, Refusal> {
-    let request = KernelRequest::from_json(request_text)?;
-    let docs = &CardSet::new(facts_dir, &request.cards, backend.card_names());
-    docs.check_stated().map_err(crate::facts::Failed::refusal)?;
+    let mut request = KernelRequest::from_json(request_text)?;
+    request.facts = facts.to_string();
+    for derived in &mut request.derived {
+        derived.request.facts = facts.to_string();
+    }
+    let docs = &CardSet::new(backend.documents());
     serves_all(backend, &request)?;
     scope(&request)?;
     known_sinks(ctx, &request)?;
     refine_stop_rule(ctx, &request)?;
-    facts_under_cards(&request.facts, docs)?;
     let cards = Cards::load(backend, &request, docs)?;
     cards.refuse_undeclared_settings(&request)?;
+    cards.refuse_unbuilt_wide_form(&request)?;
     let mut units = kernel_units(ctx, &request, &cards, docs, request.exports_block)?;
     if !request.derived.is_empty() {
         units.extend(derived_units(ctx, &request, &cards, docs, &units)?);
@@ -357,11 +362,15 @@ pub fn lower<B: Backend>(
     meta_fill::unit_digests(&mut units);
     relations_name_planes(&request, &units)?;
     run_stores_name_planes(&request, &units)?;
-    let address_bytes = address_bytes(&request);
+    let address_bytes = address_bytes(&request)?;
     for unit in &mut units {
         unit.meta.address_bytes = address_bytes;
     }
     describe::fill(&request, &mut units);
+    // the form's launch is in the description now; the answer's own text states it there only
+    for unit in &mut units {
+        unit.own_form = None;
+    }
     let metas: Vec<&unit_meta::UnitMeta> = units.iter().map(|u| &u.meta).collect();
     peer::check_cut(&request, &metas)?;
     let meta_source = meta_c::source(&metas)?;
@@ -383,7 +392,7 @@ pub fn lower<B: Backend>(
         dispatch_costs: cards.target.dispatch_costs(&request, docs)?,
         peer: Some(peer),
         build: request.build.clone(),
-        machine: request.machine.clone(),
+        machine: request.machine.as_ref().map(Json::to_text),
         builds: vec![],
         units,
         meta_source,
@@ -392,10 +401,10 @@ pub fn lower<B: Backend>(
 
 /// Refuses a request that names a target the backend does not serve, naming the target and the library.
 fn serves_all<B: Backend>(backend: &B, request: &KernelRequest) -> Result<(), Refusal> {
-    match request.targets.iter().find(|t| **t != backend.target()) {
-        Some(other) => Err(unserved(backend, request::target_word(*other))),
-        None => Ok(()),
+    if request.target == backend.target_id() {
+        return Ok(());
     }
+    Err(unserved(backend, &request.target))
 }
 
 /// The correction planes among `declared`: what a walk over every sink of the kernel states of the planes it declared.
@@ -451,7 +460,7 @@ fn working_set(ctx: *mut Ctx, request: &KernelRequest, cards: &Cards) -> Result<
         force: None,
         exempt: vec![],
     };
-    let (walk, _) = canonical(ctx, &whole)?;
+    let (walk, _) = canonical(ctx, &whole, request.kernel_index_width()?)?;
     let order = walk_of(ctx, walk)?.order.clone();
     let form = format!("{:?}", request.settings.fold_form).to_lowercase();
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
@@ -464,48 +473,21 @@ fn working_set(ctx: *mut Ctx, request: &KernelRequest, cards: &Cards) -> Result<
     })
 }
 
-/// The C++ text of a set of units built into one library: the headers the exports block needs, the block once, and the library
-/// record over all the units in the order given. The text of the units of one answer is `SET_HEADERS`, that answer's own exports
-/// block (the one its first unit carries when asked with the block) and its `meta_source`. Two units of one name are refused, as is
-/// an empty list; nothing is read from the environment: the sizes are the five stated or the ones the headers give.
+/// The C++ text of a set of units built into one library file: the headers the exports block needs, the block once, and the library
+/// record over the entries of all the units in the order given (`entries::of_set`: one per distinct plan of a unit, so a file that
+/// several targets load holds what each of them states). The text of the units of one answer is the exports block the writers
+/// answer (the header it needs, then the block; the one the first unit carries when asked with the block) and its `meta_source`. Two entries of one name and digest
+/// are refused, as is an empty list; nothing is read from the environment: the sizes are the five stated or the ones the headers give.
 pub fn set_text(input: &str) -> Result<String, Refusal> {
     let set = UnitSet::from_json(input)?;
     if set.units.is_empty() {
         return Err(bad("a unit set without a unit"));
     }
-    for (at, unit) in set.units.iter().enumerate() {
-        if let Some(first) = set.units[..at].iter().position(|u| u.name == unit.name) {
-            return Err(bad(format!(
-                "units {first} and {at} of the set are both named {}",
-                unit.name
-            )));
-        }
-    }
-    let sizes = set.exports.map_or(Exports::Derived, Exports::Sizes);
-    let block = aether_writers::unit::exports(&sizes, false)?;
-    let units = in_table_numbers(&set);
+    let block = crate::writer_core::exports_block(set.exports)?;
+    let units = entries::of_set(&set)?;
     let meta = meta_c::source(&units.iter().collect::<Vec<_>>())?;
-    Ok(format!("{SET_HEADERS}{block}{meta}"))
+    Ok(format!("{block}{meta}"))
 }
-
-/// The units of `set` with the primal each derived record names numbered in the library's table: an answer states it within its own
-/// units, and the table lists the answers one after another.
-fn in_table_numbers(set: &UnitSet) -> Vec<unit_meta::UnitMeta> {
-    let mut units = set.units.clone();
-    let mut start = 0;
-    for count in &set.answers {
-        for unit in &mut units[start..start + count] {
-            if let Some(derived) = unit.derived.as_mut() {
-                derived.of_unit += start;
-            }
-        }
-        start += count;
-    }
-    units
-}
-
-/// The headers the exports block of a set text needs, which a unit text has from its own prelude.
-pub const SET_HEADERS: &str = "#include \"plugin/gref_layout.h\"\n";
 
 /// The units of the kernels derived from the request's kernel, each lowered as a kernel of its own over the shared IR with the
 /// request's settings, its self-check exports omitted, and its stated facts resolved against the units lowered before it.
@@ -592,13 +574,19 @@ fn kernel_units(
         Body::Chain(members) => {
             chain::expand(ctx, request, members, (cards.target.as_ref(), docs))?
         }
-        Body::Fused(lanes) => vec![fused::expand(ctx, lanes, &request.name)?],
+        Body::Fused(lanes) => vec![fused::expand(
+            ctx,
+            lanes,
+            &request.name,
+            request.kernel_index_width()?,
+        )?],
     };
     for unit in &mut pending {
         for body in std::iter::once(&mut unit.member).chain(unit.one_step.as_mut()) {
-            body.declared.extend(finished_slot(ctx, body));
             body.declared
-                .extend(group::plane_slots(ctx, &body.sinks, request.scalar)?);
+                .extend(finished_slot(ctx, body, request.kernel_index_width()?));
+            body.declared
+                .extend(group::plane_slots(ctx, &body.sinks, request.precision)?);
         }
     }
     for step in STEPS {
@@ -608,16 +596,28 @@ fn kernel_units(
     for unit in &mut pending {
         unit.exports_block = exports_block;
     }
-    let blocks = stages::blocks(&pending);
-    let mut units = pending
-        .into_iter()
-        .map(|unit| write(ctx, request, cards, unit))
-        .collect::<Result<Vec<_>, _>>()?;
-    for block in &blocks {
-        meta_fill::stages(&mut units, block, cards.deciding.scatter_max_chunks)?;
-    }
+    let mut units = written(ctx, request, cards, pending)?;
     if let Some(sweep) = segment::sweep_request(ctx, request)? {
         units.extend(kernel_units(ctx, &sweep, cards, docs, exports_block)?);
+    }
+    Ok(units)
+}
+
+/// The units of `pending` written, and the stage blocks of the cut they make.
+fn written(
+    ctx: *mut Ctx,
+    request: &KernelRequest,
+    cards: &Cards,
+    mut pending: Vec<Pending>,
+) -> Result<Vec<UnitAnswer>, Refusal> {
+    // a warp unit's stage block states the team its writer answered, so the blocks are made once every unit is written
+    let mut units = pending
+        .iter_mut()
+        .map(|unit| write(ctx, request, cards, unit))
+        .collect::<Result<Vec<_>, _>>()?;
+    let blocks = stages::blocks(&pending);
+    for block in &blocks {
+        meta_fill::stages(&mut units, block, cards.deciding.scatter_max_chunks)?;
     }
     Ok(units)
 }
@@ -634,7 +634,7 @@ impl Pending {
             boxable: true,
             note: None,
             team: None,
-            warp: None,
+            warp: false,
             group: None,
             auto_set: None,
             exports_block: true,
@@ -643,72 +643,91 @@ impl Pending {
 }
 
 /// The single step of a two-path unit: its sinks and the walk its own arguments make.
-fn single_step(ctx: *mut Ctx, step: &Member) -> Result<OneStep, Refusal> {
-    let (walk, _) = canonical(ctx, step)?;
+fn single_step(ctx: *mut Ctx, step: &Member, width: IndexWidth) -> Result<OneStep, Refusal> {
+    let (walk, _) = canonical(ctx, step, width)?;
     Ok(OneStep {
         sinks: step.sinks.clone(),
         walk: Some(typed_walk(ctx, walk)?),
     })
 }
 
-/// Writes one pending unit for every target of the request: its walk once, then per target its writer unit, its box and its text.
+/// Writes one pending unit for every target of the request: its walk once, then per target its writer unit, its box and its text. A
+/// unit written as a warp per sample takes the launch its writer answered: its stage block states the team, and the record of its
+/// target the block.
 fn write(
     ctx: *mut Ctx,
     request: &KernelRequest,
     cards: &Cards,
-    pending: Pending,
+    pending: &mut Pending,
 ) -> Result<UnitAnswer, Refusal> {
-    let (walk, digest) = canonical(ctx, &pending.member)?;
-    let mut texts = vec![];
-    for &target in &request.targets {
-        texts.push(write_target(ctx, request, cards, &pending, (walk, target))?);
+    let (walk, digest) = canonical(ctx, &pending.member, request.kernel_index_width()?)?;
+    let texts = vec![write_target(ctx, request, cards, pending, walk)?];
+    // the form only this library's target writes, for the record of its target
+    let mut own_form = None;
+    if pending.warp {
+        let team = texts[0].facts.team.ok_or_else(|| {
+            fault(format!(
+                "the writer answered no team for the warp unit {}",
+                pending.member.name
+            ))
+        })?;
+        own_form = Some(OwnForm {
+            block: team.block,
+            lanes: team.lanes,
+            warps: team.warps,
+        });
+        if let Some(note) = pending.note.as_mut() {
+            warp::state_team(note, team);
+        }
     }
+    let defines = fast_entry_defines(
+        request.settings.fast_entries,
+        texts.iter().map(|t| &t.facts),
+    );
     let (meta, contraction) = meta_fill::unit(&meta_fill::Parts {
         ctx,
         request,
-        served: cards.served,
         card: &cards.deciding,
         image: cards.target.image(),
         artifact: cards.artifact.as_deref(),
-        pending: &pending,
+        pending: &*pending,
         walk,
         digest: &digest,
         typed: &typed_walk(ctx, walk)?,
         texts: &texts,
         route: cards.contraction_route(request)?,
+        defines: &defines,
     })?;
-    let defines = fast_entry_defines(
-        request.settings.fast_entries,
-        texts.iter().map(|t| (t.target, t.text.as_str())),
-    );
     Ok(UnitAnswer {
+        own_form,
         texts,
         meta,
         defines: defines
             .into_iter()
-            .map(|(_, define)| (cards.served_name.to_string(), define))
+            .map(|define| (cards.served_name.to_string(), define))
             .collect(),
         contraction,
         description: None,
     })
 }
 
-/// The macro a device text gates its fast entry points behind.
-const FAST_ENTRIES_MACRO: &str = "HAWK_FAST_ENTRIES";
-
-/// The defines the settings put on the compile of each text: the fast-entry macro for a text that gates code behind it, when the
-/// build asks for the fast entries. `texts` are the `(target, text)` pairs of a unit.
-fn fast_entry_defines<'a>(
-    asked: bool,
-    texts: impl Iterator<Item = (Target, &'a str)>,
-) -> Vec<(Target, String)> {
+/// The defines the settings put on the compile of a unit's texts: each macro a writer states a fast entry of a text is built under,
+/// once, when the build asks for the fast entries.
+fn fast_entry_defines<'a>(asked: bool, facts: impl Iterator<Item = &'a Facts>) -> Vec<String> {
+    let mut defines: Vec<String> = vec![];
     if !asked {
-        return vec![];
+        return defines;
     }
-    texts
-        .filter(|(_, text)| text.contains(FAST_ENTRIES_MACRO))
-        .map(|(target, _)| (target, format!("{FAST_ENTRIES_MACRO}=1")))
-        .collect()
+    for gate in facts
+        .flat_map(|f| [&f.persist_gate, &f.range_gate])
+        .flatten()
+    {
+        let define = format!("{gate}=1");
+        if !defines.contains(&define) {
+            defines.push(define);
+        }
+    }
+    defines
 }
 
 /// The text of one pending unit for one target, from its walk: the writer unit, its thread box and the target's writer.
@@ -717,27 +736,25 @@ fn write_target(
     request: &KernelRequest,
     cards: &Cards,
     pending: &Pending,
-    (walk, target): (u32, Target),
+    walk: u32,
 ) -> Result<TargetText, Refusal> {
-    let mut unit = unit_of(
-        request,
-        &pending.member,
-        typed_walk(ctx, walk)?,
-        cards,
-        target,
-    )?;
+    let mut unit = unit_of(request, &pending.member, typed_walk(ctx, walk)?, cards);
     // a set has one host library, so its block is in the set text; a device unit's image is a module of its own and keeps its block
-    if !pending.exports_block && target == Target::Host {
+    if !pending.exports_block && !request.build_writers()?.own_unit_image {
         unit.exports = Exports::Text(String::new());
     }
     unit.functions = functions::table(ctx, walk, cards.served_name)?;
-    unit.planed_scratch =
-        group::planed_names(ctx, &pending.member.sinks, request.scalar, &cards.deciding)?;
+    unit.planed_scratch = group::planed_names(
+        ctx,
+        &pending.member.sinks,
+        request.precision,
+        &cards.deciding,
+    )?;
     unit.segment = pending.segment.clone();
     unit.one_step = pending
         .one_step
         .as_ref()
-        .map(|step| single_step(ctx, step))
+        .map(|step| single_step(ctx, step, request.kernel_index_width()?))
         .transpose()?;
     unit.active = pending.active.clone();
     if let Some(spec) = &pending.team {
@@ -759,30 +776,24 @@ fn write_target(
     {
         unit.form = Form::Once;
     }
-    if let Some(warp) = &pending.warp {
-        warp.shape(&mut unit);
+    if pending.warp {
+        warp::shape(&mut unit);
     }
     if pending.boxable {
-        let walked = unit
-            .walk
-            .as_ref()
-            .ok_or_else(|| fault("a unit without a walk"))?;
-        let box_lanes = cards.box_lanes(target)?;
-        unit.thread_box =
-            boxed::thread_box(ctx, request, &pending.member.sinks, walked, box_lanes)?;
+        let box_lanes = cards.target.box_lanes();
+        unit.thread_box = boxed::thread_box(ctx, request, &pending.member.sinks, box_lanes)?;
     }
     survives_the_wire(&unit)?;
-    let json = with_facts(&unit, request.facts_for(target)?)?;
-    let source = (cards.render)(ctx as *mut RxCtx, walk, &json)?;
-    let meta = source.meta;
+    let json = with_facts(&unit, request.own_facts()?)?;
+    let [text, body, entry, facts] = cards.writer.render(door_ctx(ctx), walk, json.as_bytes())?;
+    let (meta, facts) = read_render_facts(&facts)?;
     Ok(TargetText {
-        target,
         key: cards.served_name.to_string(),
-        text: source.text,
-        body: source.body,
-        entry: source.entry,
-        facts: source.facts,
-        mode: meta.mode.to_string(),
+        text,
+        body,
+        entry,
+        facts,
+        precision: meta.precision,
         vectorised: meta.vectorised,
         thread_box: meta.thread_box.filter(|b| b.axis.is_some()),
     })
@@ -854,9 +865,10 @@ fn run_stores_name_planes(request: &KernelRequest, units: &[UnitAnswer]) -> Resu
     Ok(())
 }
 
-/// The bytes of the address type the request's units are compiled with: the width `rcore::integers::address_bits_for` states for
-/// the largest element count the request names (a plane's extents with its axes, the lane space, or the steps of a launch).
-fn address_bytes(request: &KernelRequest) -> i32 {
+/// The bytes of the address type the request's units are compiled with: 8 when the request states `index_width` 64, else the width
+/// `rcore::integers::address_bits_for` states for the largest element count the request names (a plane's extents with its axes,
+/// the sample space, or the steps of a launch). A request that states 32 while a count needs 64 is refused, naming that count.
+fn address_bytes(request: &KernelRequest) -> Result<i32, Refusal> {
     let product = |extents: &mut dyn Iterator<Item = i64>| {
         extents.fold(1u64, |count, e| {
             count.saturating_mul(e.max(1).unsigned_abs())
@@ -866,15 +878,29 @@ fn address_bytes(request: &KernelRequest) -> i32 {
     members_of(request, &mut members);
     let planes = members.iter().flat_map(|m| &m.declared).map(|slot| {
         let axes = slot.axes.iter().filter_map(|axis| axis.extent);
-        product(&mut slot.shape.iter().copied().chain(axes))
+        (
+            format!("plane {}", slot.name),
+            product(&mut slot.shape.iter().copied().chain(axes)),
+        )
     });
-    let lanes = product(&mut request.lane_space.iter().filter_map(|axis| axis.extent));
+    let samples = product(&mut request.sample_space.iter().filter_map(|axis| axis.extent));
     let steps = match request.steps {
         Some(Steps::Fixed(n) | Steps::Auto { max: n }) => n.unsigned_abs(),
         None => 0,
     };
-    let largest = planes.chain([lanes, steps]).max().unwrap_or(0);
-    i32::try_from(rcore::integers::address_bits_for(largest) / 8).unwrap_or(8)
+    let counts = planes.chain([
+        ("sample space".to_string(), samples),
+        ("steps".to_string(), steps),
+    ]);
+    let (largest_of, largest) = counts.max_by_key(|(_, count)| *count).unwrap_or_default();
+    let needed = rcore::integers::address_bits_for(largest) / 8;
+    match request.index_width.map(IndexWidth::bits) {
+        Some(64) => Ok(8),
+        Some(bits) if needed > 4 => Err(bad(format!(
+            "request key index_width: {bits} is stated but the {largest_of} has {largest} elements, which needs a 64-bit index"
+        ))),
+        _ => Ok(i32::try_from(needed).unwrap_or(8)),
+    }
 }
 
 /// Every body the request writes: its own bodies, then those of each derived kernel; the lowering indexes the nodes they name.
@@ -910,21 +936,9 @@ fn known_sinks(ctx: *mut Ctx, request: &KernelRequest) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Refuses by name what the written shapes do not cover: a request without a target, and a banded kernel (one with cells) for the
+/// Refuses by name what the written shapes do not cover: a request without a target, and an emulated kernel (one with cells) for the
 /// host, because cells are written for device execution paths only.
 fn scope(request: &KernelRequest) -> Result<(), Refusal> {
-    if request.targets.is_empty() {
-        return Err(bad("a request without a target"));
-    }
-    if let Some(own) = request
-        .companions
-        .iter()
-        .find(|c| request.targets.contains(c))
-    {
-        return Err(bad(format!(
-            "companions: {own:?} is served by this library, which lists only the others"
-        )));
-    }
     let named =
         std::iter::once(request.name.as_str()).chain(request.derived.iter().map(|d| d.name()));
     for name in named {
@@ -938,9 +952,9 @@ fn scope(request: &KernelRequest) -> Result<(), Refusal> {
             )));
         }
     }
-    if request.scalar == Scalar::Banded && request.build_has(Target::Host) {
+    if request.precision == Scalar::Emulated && !request.build_writers()?.own_emulated {
         return Err(bad(format!(
-            "{:?}: banded runs on device execution paths; on the host use float64 (target 'host' is not a device)",
+            "{:?}: emulated runs on device execution paths; on the host use float64 (target 'host' is not a device)",
             request.name
         )));
     }
@@ -970,7 +984,7 @@ fn declared_leaf(slot: &DeclaredSlot) -> ((String, String), Tt) {
 }
 
 /// The axes of a plane from the text a type states them in (empty text: none).
-fn axes_of(text: &str) -> Vec<request::LaneAxis> {
+fn axes_of(text: &str) -> Vec<request::SampleAxis> {
     let Ok(Val::Tuple(declared)) = raptor_ir::value::parse(text) else {
         return vec![];
     };
@@ -978,7 +992,7 @@ fn axes_of(text: &str) -> Vec<request::LaneAxis> {
         .iter()
         .filter_map(|axis| match axis {
             Val::Tuple(pair) => match pair.as_slice() {
-                [Val::Str(label), extent] => Some(request::LaneAxis {
+                [Val::Str(label), extent] => Some(request::SampleAxis {
                     label: Some(label.clone()),
                     extent: match extent {
                         Val::Int(n) => i64::try_from(*n).ok(),
@@ -993,7 +1007,7 @@ fn axes_of(text: &str) -> Vec<request::LaneAxis> {
 }
 
 /// An axis as the writers state it.
-fn axis_of(axis: &request::LaneAxis) -> Axis {
+fn axis_of(axis: &request::SampleAxis) -> Axis {
     Axis {
         label: axis.label.clone().unwrap_or_default(),
         extent: axis.extent,
@@ -1002,11 +1016,11 @@ fn axis_of(axis: &request::LaneAxis) -> Axis {
 
 /// The axis list of a declared plane in the text the digest states it in: a tuple of `(label, extent)` pairs, an extent
 /// known at run time being `None`; empty for a plane declared without axes.
-fn axes_text(axes: &[request::LaneAxis]) -> String {
+fn axes_text(axes: &[request::SampleAxis]) -> String {
     if axes.is_empty() {
         return String::new();
     }
-    let pair = |a: &request::LaneAxis| {
+    let pair = |a: &request::SampleAxis| {
         Val::Tuple(vec![
             Val::Str(a.label.clone().unwrap_or_default()),
             a.extent.map_or(Val::None, |n| Val::Int(i128::from(n))),
@@ -1015,7 +1029,7 @@ fn axes_text(axes: &[request::LaneAxis]) -> String {
     text_val(&Val::Tuple(axes.iter().map(pair).collect()))
 }
 
-/// The pairs (plane of winner lanes, plane it ranks) of `declared`, each once: a plane that is declared under two roles (it is
+/// The pairs (plane of winner samples, plane it ranks) of `declared`, each once: a plane that is declared under two roles (it is
 /// read and written by the stages of one kernel) is still one ranking.
 pub(super) fn ranked_pairs(declared: &[DeclaredSlot]) -> Vec<(String, String)> {
     stated_pairs(declared, |slot| slot.winner_of.as_ref())
@@ -1043,9 +1057,26 @@ fn stated_pairs(
     pairs
 }
 
+/// The refusal the IR door's `status` to the call `what` stands for, with the reason the door states for it in `ctx`; a status
+/// without a stated reason (no context to hold one) is named with the call and the status.
+pub fn door_refusal(ctx: *mut Ctx, what: &str, status: std::ffi::c_int) -> Refusal {
+    let error = raptor_door::safe::failed(door_ctx(ctx), status);
+    let reason = match error.reason.as_str() {
+        "" => format!("{what}: the IR door answered status {status} and stated no reason"),
+        _ => error.reason,
+    };
+    aether_contract::refuse::from_status(error.status, reason)
+}
+
+/// The context as the door's safe reads and the writers take it.
+pub(crate) fn door_ctx(ctx: *mut Ctx) -> RxCtxPtr {
+    // SAFETY: every context the lowering holds is a live one its caller made with `rx_ctx_new` and frees only after the call.
+    unsafe { RxCtxPtr::new(ctx.cast()) }
+}
+
 /// The kernel's canonical walk over the member's sinks and declared slots (the wing adds the companion, finished-count and
-/// branch-mix slots), and the walk's digest.
-fn canonical(ctx: *mut Ctx, member: &Member) -> Result<(u32, String), Refusal> {
+/// branch-mix slots) at the kernel's index width, and the walk's digest.
+fn canonical(ctx: *mut Ctx, member: &Member, width: IndexWidth) -> Result<(u32, String), Refusal> {
     let declared = raptor_ir::canon::Declared {
         slots: member.declared.iter().map(declared_leaf).collect(),
         zeroed: member
@@ -1062,6 +1093,7 @@ fn canonical(ctx: *mut Ctx, member: &Member) -> Result<(u32, String), Refusal> {
         winners: ranked_pairs(&member.declared),
         // the wing adds the companion planes of the sums over samples, each stated with the sum it belongs to
         companions: corrected_pairs(&member.declared),
+        index_width: Some(width),
     };
     let force = member.force.map(|a| a.name());
     // SAFETY: `ctx` is the live context the caller holds; nothing else reads it during the call.
@@ -1090,10 +1122,7 @@ fn leaf_slots(ctx: *mut Ctx, walk: u32) -> Result<Vec<DeclaredSlot>, Refusal> {
             Ok(DeclaredSlot {
                 role: *ROLES.iter().find(|r| r.name() == role).ok_or_else(shape)?,
                 name: name.clone(),
-                dtype: *DTYPES
-                    .iter()
-                    .find(|d| d.name() == ttype.dtype)
-                    .ok_or_else(shape)?,
+                dtype: dtype_named(&ttype.dtype).ok_or_else(shape)?,
                 shape: ttype.shape.clone(),
                 tag: ttype.tag.clone(),
                 axes: axes_of(&ttype.axes),
@@ -1134,7 +1163,7 @@ fn typed_walk(ctx: *mut Ctx, walk: u32) -> Result<Walk, Refusal> {
         .map(|(index, slot)| Slot {
             role: slot.role,
             name: slot.name.clone(),
-            dtype: slot.dtype,
+            dtype: slot.dtype.clone(),
             shape: slot.shape.clone(),
             index: index as i64,
             axes: (!slot.axes.is_empty()).then(|| slot.axes.iter().map(axis_of).collect()),
@@ -1148,7 +1177,7 @@ fn typed_walk(ctx: *mut Ctx, walk: u32) -> Result<Walk, Refusal> {
             slots.push(Slot {
                 role: Role::Extent,
                 name: extent_name(&plane.name, &label),
-                dtype: Dtype::I64,
+                dtype: Dtype::integer("i64"),
                 shape: vec![],
                 index: slots.len() as i64,
                 axes: None,
@@ -1168,22 +1197,15 @@ fn typed_walk(ctx: *mut Ctx, walk: u32) -> Result<Walk, Refusal> {
     })
 }
 
-/// The writers' unit for a plain kernel on a target, with a machine that `with_facts` replaces.
-fn unit_of(
-    request: &KernelRequest,
-    member: &Member,
-    walk: Walk,
-    cards: &Cards,
-    target: Target,
-) -> Result<Unit, Refusal> {
+/// The writers' unit for a plain kernel on the served target, with a machine that `with_facts` replaces.
+fn unit_of(request: &KernelRequest, member: &Member, walk: Walk, cards: &Cards) -> Unit {
     let settings = &request.settings;
-    Ok(Unit {
+    Unit {
         name: member.name.clone(),
-        target,
-        scalar: request.scalar,
+        scalar: request.precision,
         kind: Kind {
             guard: request.kind.guard.clone(),
-            lanes: request.kind.lanes.is_some(),
+            samples: request.kind.samples.is_some(),
             sink: request.kind.sink.clone(),
         },
         form: Form::Plain,
@@ -1195,7 +1217,7 @@ fn unit_of(
         one_step: None,
         rows: DEFAULT_ROWS,
         team: None,
-        build: build_of(settings, cards, target)?,
+        build: build_of(settings, cards),
         machine: Machine {
             isa: None,
             vector_isa: None,
@@ -1211,18 +1233,18 @@ fn unit_of(
         literal_table: settings.literal_table,
         functions: None,
         planed_scratch: vec![],
-    })
+    }
 }
 
-/// The build's numbers for a target: the numbers of the target's card with the caller's settings laid over them.
-fn build_of(settings: &Settings, cards: &Cards, target: Target) -> Result<Build, Refusal> {
-    Ok(Build {
+/// The build's numbers: the numbers of the served target's card with the caller's settings laid over them.
+fn build_of(settings: &Settings, cards: &Cards) -> Build {
+    Build {
         fold_form: settings.fold_form,
         warps: settings.warps,
         launch_bounds: settings.launch_bounds,
         fold_k: settings.fold_rows.filter(|k| *k != 0),
-        ..cards.numbers(target)?
-    })
+        ..cards.target.numbers()
+    }
 }
 
 /// Refuses a unit that its own wire text does not give back unchanged: the writers read that text, so a unit the wire alters
@@ -1236,19 +1258,18 @@ fn survives_the_wire(unit: &Unit) -> Result<(), Refusal> {
     }
 }
 
-/// The unit's contract JSON with its machine member replaced by the facts answer (less the architecture, the compile commands and
-/// the digest of the cards an answer names).
+/// The unit's contract JSON with its machine member replaced by the facts answer (less the architecture and the compile commands).
 fn with_facts(unit: &Unit, facts: &str) -> Result<String, Refusal> {
     let mut top = Contract::parse(&unit.to_json())?.0;
     let mut machine = Contract::parse(facts)?.0;
-    if let aether_writers::contract::Json::Obj(stated) = &mut machine {
-        // the architecture is the lowering's to read, and the digest of stated cards is no machine fact: the writers' machine
-        // record is closed, so none of them may reach it
+    if let aether_contract::json::Json::Obj(stated) = &mut machine {
+        // the architecture and the library's writer are the lowering's to read: the writers' machine record is closed, so none of them may
+        // reach it
         stated.retain(|(key, _)| {
-            !["device_arch", "device_build", "host_build", "cards"].contains(&key.as_str())
+            !["device_arch", "device_build", "host_build", "writer"].contains(&key.as_str())
         });
     }
-    let aether_writers::contract::Json::Obj(members) = &mut top else {
+    let aether_contract::json::Json::Obj(members) = &mut top else {
         return Err(fault("a unit that is not an object"));
     };
     let slot = members
@@ -1269,121 +1290,53 @@ mod tests {
 
     #[test]
     fn the_fast_entry_setting_defines_the_macro_for_exactly_the_texts_that_gate_on_it() {
-        let gated = "#ifndef HAWK_FAST_ENTRIES\n#define HAWK_FAST_ENTRIES 0\n#endif";
-        let texts = || [(Target::Device, gated), (Target::Host, "int k;")].into_iter();
+        let gate = Some("HAWK_FAST_ENTRIES".to_string());
+        let gated = Facts {
+            persist_gate: gate.clone(),
+            range_gate: gate,
+            ..Facts::default()
+        };
         assert_eq!(
-            fast_entry_defines(true, texts()),
-            vec![(Target::Device, "HAWK_FAST_ENTRIES=1".to_string())]
+            fast_entry_defines(true, [&gated].into_iter()),
+            vec!["HAWK_FAST_ENTRIES=1".to_string()]
         );
-        assert!(fast_entry_defines(false, texts()).is_empty());
-        assert!(fast_entry_defines(true, [(Target::Device, "int k;")].into_iter()).is_empty());
-    }
-
-    /// The shipped facts directory.
-    fn shipped() -> std::path::PathBuf {
-        crate::testing::shipped()
-    }
-
-    /// A document of the fixture stated in place of the shipped one, with a number of its own.
-    fn lean_card() -> Vec<(String, String)> {
-        vec![("numbers.json".into(), "{\"lean_width\": 64}".into())]
-    }
-
-    /// The device facts answer made under the cards `stated`.
-    fn device_facts(stated: &[(String, String)]) -> String {
-        crate::testing::device_facts(None, stated)
+        assert!(fast_entry_defines(false, [&gated].into_iter()).is_empty());
+        assert!(fast_entry_defines(true, [&Facts::default()].into_iter()).is_empty());
     }
 
     #[test]
-    fn a_request_for_the_other_kind_is_refused_naming_both_kinds_in_the_words_of_a_request() {
+    fn a_request_for_another_target_id_is_refused_naming_both_ids() {
         let request = KernelRequest {
-            targets: vec![Target::Device],
+            target: "accel".into(),
             ..plain_request()
         };
         let why = serves_all(&TestHost, &request).unwrap_err();
         assert_eq!(
             why.reason,
-            "the library test_host serves the target host, not Device"
+            "the library test_host serves the target host, not accel"
         );
+        serves_all(&TestHost, &plain_request()).unwrap();
     }
 
-    #[test]
-    fn a_facts_answer_must_state_the_digest_of_the_request_cards_and_state_none_when_the_request_has_none(
-    ) {
-        let files = CardSet::new(&shipped(), &[], crate::testing::ALL_CARDS);
-        let lean = CardSet::new(&shipped(), &lean_card(), crate::testing::ALL_CARDS);
-        let stated = [(Target::Device, device_facts(&lean_card()))];
-        let plain = [(Target::Device, device_facts(&[]))];
-        assert!(facts_under_cards(&stated, &lean).is_ok());
-        assert!(facts_under_cards(&plain, &files).is_ok());
-        for (answers, docs) in [(&plain, &lean), (&stated, &files)] {
-            let why = facts_under_cards(answers, docs).unwrap_err();
-            assert!(why.reason.contains("other cards"), "{}", why.reason);
-        }
-        let hand_written = [(Target::Host, "{}".to_string())];
-        assert!(facts_under_cards(&hand_written, &files).is_ok());
-        assert!(facts_under_cards(&hand_written, &lean).is_err());
-    }
-
-    /// A request cannot reach the lowering with answers made under other cards than its own: the answer a request needs carries the
-    /// digest of the request's cards, and an answer made under none is refused for a request that states some.
-    #[test]
-    fn an_answer_made_under_no_cards_is_refused_for_a_request_that_states_some() {
-        let broken = [("fusion.json".to_string(), "{\"nonsense\": 1}".to_string())];
-        let plain = [(Target::Device, device_facts(&[]))];
-        let why = facts_under_cards(
-            &plain,
-            &CardSet::new(&shipped(), &broken, crate::testing::ALL_CARDS),
-        )
-        .unwrap_err();
-        assert!(why.reason.contains("other cards"), "{}", why.reason);
-    }
-
-    /// Oracle: a stated copy of the shipped file has the digest of the text it states, which differs from that of another text.
-    #[test]
-    fn the_digest_is_none_without_stated_cards_and_follows_the_stated_text_with_them() {
-        let text = std::fs::read_to_string(shipped().join("fusion.json")).unwrap();
-        let same = CardSet::new(
-            &shipped(),
-            &[("fusion.json".into(), text)],
-            crate::testing::ALL_CARDS,
-        );
-        assert_eq!(
-            CardSet::new(&shipped(), &[], crate::testing::ALL_CARDS)
-                .digest()
-                .unwrap(),
-            None
-        );
-        let shipped_text = same.digest().unwrap().unwrap();
-        assert_ne!(
-            CardSet::new(&shipped(), &lean_card(), crate::testing::ALL_CARDS)
-                .digest()
-                .unwrap()
-                .unwrap(),
-            shipped_text
-        );
-    }
     use crate::lower::unit_meta::SlotRole;
-    use aether_writers::contract::types::Role;
-    use aether_writers::refuse::RefusalKind;
+    use aether_contract::refuse::RefusalKind;
+    use aether_contract::types::Role;
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
     use raptor_ir::dump::rx_load;
 
-    /// Oracle: `working_set_bytes` of the Python model (the old IR package), recorded per kernel in the wings' oracle file under
-    /// the shipped card's fold threshold (16) and form "auto". The answer's figure is that of the kernel's own sinks.
     #[test]
     fn the_answer_states_the_working_set_the_python_model_gives_for_the_kernel() {
         use raptor_ir::door::{rx_ctx_free, rx_ctx_new};
         use raptor_ir::dump::rx_load;
-        let oracle = rcore::json::parse(include_str!(
+        let oracle = codec::json::parse(include_str!(
             "../../../../../raptor/rs/wings/tests/data/working_set_oracle.json"
         ))
         .unwrap();
-        let docs = CardSet::new(&shipped(), &[], crate::testing::ALL_CARDS);
+        let docs = CardSet::new(crate::testing::DOCUMENTS);
         let mut checked = 0;
         for case in oracle.get("cases").unwrap().arr() {
-            let name = case.get("name").and_then(rcore::json::J::str).unwrap();
-            let text = case.get("dump").and_then(rcore::json::J::str).unwrap();
+            let name = case.get("name").and_then(codec::json::J::str).unwrap();
+            let text = case.get("dump").and_then(codec::json::J::str).unwrap();
             let ctx = rx_ctx_new();
             let (mut handles, mut n) = (vec![0u32; 4096], 0usize);
             // SAFETY: `ctx` is the live context made above; the buffer holds `cap` handles.
@@ -1422,47 +1375,36 @@ mod tests {
         assert_eq!(checked, 15);
     }
 
-    /// A request for the device whose facts answer states `device_facts`.
+    /// A request for the test device whose facts answer is `device_facts`.
     fn device_request(device_facts: String) -> KernelRequest {
         KernelRequest {
-            targets: vec![Target::Device],
-            facts: vec![(Target::Device, device_facts)],
+            target: "accel".into(),
+            facts: device_facts,
             ..plain_request()
         }
     }
 
-    /// The device facts answer for a stated architecture (none: the card's default), under the cards `stated`.
-    fn facts_of_arch(arch: Option<&str>, stated: &[(String, String)]) -> String {
-        crate::testing::device_facts(arch, stated)
+    /// The device facts answer for a stated architecture (none: the card's default).
+    fn facts_of_arch(arch: Option<&str>) -> String {
+        crate::testing::device_facts(arch)
     }
 
-    /// The warp rows a request's split may take, for the scalar type, targets and architecture the request states.
-    fn warp_rows_of(
-        scalar: Scalar,
-        targets: Vec<Target>,
-        arch: Option<&str>,
-    ) -> Vec<(i64, String)> {
-        let stated = [];
-        let mut request = device_request(facts_of_arch(arch, &stated));
-        request.scalar = scalar;
-        request.targets = targets;
-        if request.targets.contains(&Target::Host) {
-            request.facts.push((Target::Host, "{}".into()));
-        }
-        let cards = crate::testing::load_cards(
-            &request,
-            &CardSet::new(&shipped(), &stated, crate::testing::ALL_CARDS),
-        )
-        .unwrap();
+    /// The warp rows a device request's split may take, for the scalar type and the architecture it states.
+    fn warp_rows_of(scalar: Scalar, arch: Option<&str>) -> Vec<(i64, String)> {
+        let mut request = device_request(facts_of_arch(arch));
+        request.precision = scalar;
+        let cards =
+            crate::testing::load_cards(&request, &CardSet::new(crate::testing::DOCUMENTS)).unwrap();
         let rows = stages::stage_facts(&request, &cards.deciding)
+            .unwrap()
             .team
             .warp_eigh;
         rows.into_iter().map(|row| (row.n, row.scalar)).collect()
     }
 
     /// Oracle: the old rule of the warp form (the removed hawk test): a float32 build takes the row on any device; a float64 build
-    /// only where the double rate is fast: the `fast` words yes, the `slow` words and no stated architecture no; a build with a
-    /// host target has no warp.
+    /// only where the double rate is fast: the `fast` words yes, the `slow` words and no stated architecture no; a host target has no
+    /// warp, and a device beside a host takes it as it does alone.
     #[test]
     fn a_double_build_takes_the_warp_row_only_where_fp64_is_fast_and_a_host_target_takes_none() {
         let row = |scalar: &str| vec![(32, scalar.to_string())];
@@ -1473,40 +1415,40 @@ mod tests {
             (Some("fast_a"), true),
             (Some("fast_b"), true),
         ] {
-            let rows = warp_rows_of(Scalar::Float64, vec![Target::Device], arch);
+            let rows = warp_rows_of(Scalar::Float64, arch);
             assert_eq!(
                 rows,
                 if double { row("float64") } else { vec![] },
                 "{arch:?}"
             );
-            let rows = warp_rows_of(Scalar::Float32, vec![Target::Device], arch);
+            let rows = warp_rows_of(Scalar::Float32, arch);
             assert_eq!(rows, row("float32"), "{arch:?}");
         }
-        for targets in [vec![Target::Host], vec![Target::Device, Target::Host]] {
-            assert_eq!(warp_rows_of(Scalar::Float32, targets, Some("fast_a")), []);
-        }
+        let host = scalar_request(Scalar::Float32, "host");
+        let card = card::TargetCards::deciding(&crate::testing::FixtureCards::host()).clone();
         assert_eq!(
-            warp_rows_of(Scalar::Banded, vec![Target::Device], Some("fast_a")),
+            stages::stage_facts(&host, &card).unwrap().team.warp_eigh,
             []
         );
+        assert_eq!(warp_rows_of(Scalar::Emulated, Some("fast_a")), []);
     }
 
     #[test]
     fn a_request_with_no_device_target_states_no_wide_class() {
-        let cards = crate::testing::load_cards(
-            &plain_request(),
-            &CardSet::new(&shipped(), &[], crate::testing::ALL_CARDS),
-        )
-        .unwrap();
+        let cards =
+            crate::testing::load_cards(&plain_request(), &CardSet::new(crate::testing::DOCUMENTS))
+                .unwrap();
         assert_eq!(cards.target.wide_class(), None);
     }
 
     /// A host request with no body of its own, the caller's settings all at their defaults.
     fn plain_request() -> KernelRequest {
-        KernelRequest::from_json(
-            r#"{"name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}, "facts": {"Host": "{}"}}"#,
+        let mut request = KernelRequest::from_json(
+            r#"{"name": "k", "precision": "Float64", "target": "host", "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}}"#,
         )
-        .unwrap()
+        .unwrap();
+        request.facts = crate::testing::host_writer_facts();
+        request
     }
 
     /// A declared slot of the given type.
@@ -1538,52 +1480,43 @@ mod tests {
         }
     }
 
-    /// A request for `scalar` on the given targets, under the host facts answer the plain request states.
-    fn scalar_request(scalar: Scalar, targets: Vec<Target>) -> KernelRequest {
+    /// The writer record of the test host, as its wing answers it.
+    /// The writer record of the test device, as its wing answers it.
+    /// A request for `scalar` for the test target `target` (`host` or `accel`), under a facts answer that states its writer only.
+    fn scalar_request(scalar: Scalar, target: &str) -> KernelRequest {
+        let facts = match target {
+            "host" => crate::testing::host_writer_facts(),
+            _ => crate::testing::device_writer_facts(),
+        };
         KernelRequest {
-            scalar,
-            targets,
+            precision: scalar,
+            target: target.into(),
+            facts,
             ..plain_request()
         }
     }
 
-    /// Oracle: the sentence the old build refused a banded kernel with when a target was not a device.
+    /// Oracle: the sentence the old build refused an emulated kernel with when a target was not a device; each library refuses by its own
+    /// writer, so the host library refuses it in a build with a device library too.
     #[test]
-    fn a_banded_kernel_for_the_host_is_refused_with_the_sentence_of_the_old_build() {
-        for targets in [vec![Target::Host], vec![Target::Device, Target::Host]] {
-            let why = scope(&scalar_request(Scalar::Banded, targets)).unwrap_err();
-            assert_eq!(
-                why.reason,
-                "\"k\": banded runs on device execution paths; on the host use float64 (target 'host' is not a device)"
-            );
-        }
-    }
-
-    /// A device library that leads a build with a host library is refused a banded kernel by the same sentence, and a request that
-    /// lists its own target among the companions is refused by name.
-    #[test]
-    fn a_banded_kernel_of_a_build_with_a_host_companion_is_refused_and_a_companion_is_never_its_own_target(
-    ) {
-        let mut lead = scalar_request(Scalar::Banded, vec![Target::Device]);
-        scope(&lead).unwrap();
-        lead.companions = vec![Target::Host];
-        let why = scope(&lead).unwrap_err();
-        assert!(
-            why.reason.contains("banded runs on device"),
-            "{}",
-            why.reason
+    fn an_emulated_kernel_for_the_host_is_refused_with_the_sentence_of_the_old_build() {
+        let why = scope(&scalar_request(Scalar::Emulated, "host")).unwrap_err();
+        assert_eq!(
+            why.reason,
+            "\"k\": emulated runs on device execution paths; on the host use float64 (target 'host' is not a device)"
         );
-        lead.scalar = Scalar::Float64;
-        lead.companions = vec![Target::Device];
-        let why = scope(&lead).unwrap_err();
-        assert!(why.reason.contains("companions"), "{}", why.reason);
-        assert!(!lead.alone_on(Target::Device) && lead.build_has(Target::Device));
+    }
+
+    /// A device library lowers an emulated kernel (the host library refuses it by its own writer).
+    #[test]
+    fn a_device_library_takes_an_emulated_kernel() {
+        scope(&scalar_request(Scalar::Emulated, "accel")).unwrap();
     }
 
     #[test]
-    fn a_host_kernel_without_cells_and_a_banded_kernel_for_the_device_are_not_refused() {
-        scope(&scalar_request(Scalar::Float64, vec![Target::Host])).unwrap();
-        scope(&scalar_request(Scalar::Banded, vec![Target::Device])).unwrap();
+    fn a_host_kernel_without_cells_and_an_emulated_kernel_for_the_device_are_not_refused() {
+        scope(&scalar_request(Scalar::Float64, "host")).unwrap();
+        scope(&scalar_request(Scalar::Emulated, "accel")).unwrap();
     }
 
     /// The answer for the host to the kernel with two dispatch groups over one sink (an IR dump recorded from the front end), with a
@@ -1617,9 +1550,9 @@ mod tests {
             )
         };
         assert_eq!(status, RX_OK);
-        let facts = crate::testing::host_facts(&[]);
+        let facts = crate::testing::host_facts();
         let mut request = plain_request();
-        request.facts = vec![(Target::Host, facts)];
+        request.facts = facts;
         request.body = Body::Plain(Member {
             // the one sink of the dump is its last root, the assignment to `y`
             sinks: vec![roots[10]],
@@ -1638,17 +1571,17 @@ mod tests {
             ..body("k")
         });
         edit(&mut request);
-        let answer = lower(&TestHost, ctx, &request.to_json(), &shipped());
+        let answer = lower(&TestHost, ctx, &request.to_json(), &request.facts);
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
         answer
     }
 
-    /// Oracle: the old build set the routing of a banded build itself (a banded mode has cells, which route to the ordered stages), so a
-    /// banded request that does not say so lowers to the answer of one that does; a request of another scalar is as it states.
+    /// Oracle: the old build set the routing of an emulated build itself (an emulated mode has cells, which route to the ordered stages), so a
+    /// emulated request that does not say so lowers to the answer of one that does; a request of another scalar is as it states.
     #[test]
-    fn a_banded_request_routes_to_ordered_whether_or_not_it_says_so() {
-        let banded = |route: bool| {
+    fn an_emulated_request_routes_to_ordered_whether_or_not_it_says_so() {
+        let emulated = |route: bool| {
             let ctx = rx_ctx_new();
             // SAFETY: `ctx` is the live context just made, and is not used after the free below.
             let c = unsafe { &mut *ctx };
@@ -1686,36 +1619,54 @@ mod tests {
                     "(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'))",
                 )
                 .unwrap();
-            let mut request = scalar_request(Scalar::Banded, vec![Target::Device]);
-            request.facts = vec![(Target::Device, facts_of_arch(None, &[]))];
+            let mut request = scalar_request(Scalar::Emulated, "accel");
+            request.facts = facts_of_arch(None);
             request.image_format = Some("Blob".into());
             request.settings.route_to_ordered = route;
             request.body = Body::Plain(Member {
                 sinks: vec![out],
                 ..body("k")
             });
-            let answer = lower(&TestDevice, ctx, &request.to_json(), &shipped());
+            let answer = lower(&TestDevice, ctx, &request.to_json(), &request.facts);
             // SAFETY: `ctx` is the live context made above and is not used after.
             unsafe { rx_ctx_free(ctx) };
             answer.unwrap().to_json()
         };
-        assert_eq!(banded(false), banded(true));
+        assert_eq!(emulated(false), emulated(true));
         let card = card::TargetCards::deciding(&crate::testing::FixtureCards::host()).clone();
         for (scalar, route, routed) in [
             (Scalar::Float64, false, false),
             (Scalar::Float64, true, true),
             (Scalar::Float32, false, false),
             (Scalar::Float32, true, true),
-            (Scalar::Banded, false, true),
+            (Scalar::Emulated, false, true),
         ] {
-            let mut request = scalar_request(scalar, vec![Target::Device]);
+            let mut request = scalar_request(scalar, "accel");
             request.settings.route_to_ordered = route;
             assert_eq!(
-                stages::stage_facts(&request, &card).routed,
+                stages::stage_facts(&request, &card).unwrap().routed,
                 routed,
                 "{scalar:?} {route}"
             );
         }
+    }
+
+    /// Oracle: the specification's rule, a kernel that states no index width has 32 bits.
+    #[test]
+    fn the_stage_facts_state_the_index_width_the_request_states_and_32_bits_when_it_states_none() {
+        let card = card::TargetCards::deciding(&crate::testing::FixtureCards::host()).clone();
+        let mut request = scalar_request(Scalar::Float64, "host");
+        let bits = |request: &KernelRequest| {
+            stages::stage_facts(request, &card)
+                .unwrap()
+                .index_width
+                .bits()
+        };
+        assert_eq!(bits(&request), 32);
+        request.index_width = Some(IndexWidth::of_bits(64).unwrap());
+        assert_eq!(bits(&request), 64);
+        request.index_width = Some(IndexWidth::of_bits(32).unwrap());
+        assert_eq!(bits(&request), 32);
     }
 
     /// Oracle: the kernel's own source, read by hand: `y` is the mutable output, `x`, `v` and `m` are only read. A slot's element count
@@ -1782,7 +1733,7 @@ mod tests {
     fn a_scalar_mode_has_one_byte_width() {
         assert_eq!(real_bytes(Scalar::Float32), 4);
         assert_eq!(real_bytes(Scalar::Float64), 8);
-        assert_eq!(real_bytes(Scalar::Banded), 8);
+        assert_eq!(real_bytes(Scalar::Emulated), 8);
     }
 
     #[test]
@@ -1851,16 +1802,16 @@ mod tests {
             member.declared.push(wide);
             request
         };
-        assert_eq!(address_bytes(&plain_request()), 4);
-        assert_eq!(address_bytes(&with_extent(4_294_967_295)), 4);
-        assert_eq!(address_bytes(&with_extent(4_294_967_296)), 8);
+        assert_eq!(address_bytes(&plain_request()).unwrap(), 4);
+        assert_eq!(address_bytes(&with_extent(4_294_967_295)).unwrap(), 4);
+        assert_eq!(address_bytes(&with_extent(4_294_967_296)).unwrap(), 8);
         let mut axes = with_extent(65_536);
-        axes.lane_space = vec![request::LaneAxis {
+        axes.sample_space = vec![request::SampleAxis {
             label: None,
             extent: Some(65_536),
         }];
         assert_eq!(
-            address_bytes(&axes),
+            address_bytes(&axes).unwrap(),
             4,
             "axes are not multiplied across planes"
         );

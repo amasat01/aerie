@@ -7,8 +7,8 @@
 )]
 
 use aerie_lowering::aerie_h::{ObReply, ObTable};
+use aerie_replay::Target;
 use aerie_replay::{ask, Answered};
-use aether_writers::contract::types::Target;
 use std::ffi::CStr;
 
 /// Both libraries: the target each serves, its name, and a stated machine and compiler its facts question takes.
@@ -154,7 +154,7 @@ fn render(t: &ObTable, contract: &str, walk: u32) -> Answered {
 
 /// A well-formed typed unit of the host target that holds no walk. Its `"v"` is the typed contract's own member, which the
 /// writers read; it is not the request's version member, which no longer exists.
-const UNIT: &str = r#"{"v":1,"name":"axpb","target":"Host","scalar":"Float64","kind":{"guard":"Default","lanes":false,"sink":"Plain"},"form":"Plain","sinks":[5],"walk":{"access":"SampleLocal","slots":[{"role":"Mutable","name":"y","dtype":"F64","shape":[],"index":0,"zeroed":false},{"role":"PlaneIn","name":"x","dtype":"F64","shape":[],"index":1,"zeroed":false},{"role":"Uniform","name":"a","dtype":"F64","shape":[],"index":2,"zeroed":false},{"role":"Uniform","name":"b","dtype":"F64","shape":[],"index":3,"zeroed":false}]},"rows":1,"build":{"form":{"lazy_leaf_width":32,"rolled_fold_min":16,"lean_width":4,"uniform_run":32},"fold_form":"Auto","lanes":{"run_max":32,"block_run":1024,"tile":[64,1024]},"linalg_max_dim":32,"cells_row":32,"blend":true,"warps":1},"machine":{"isa":"Arm64","exact_libm":true,"routed_pow":false,"caches":{"l1d_bytes":131072,"l2_bytes":16777216,"source":"sysctl hw.perflevel0.l1dcachesize/l2cachesize"},"select_weight":{}},"exports":"Derived","literal_table":false,"planed_scratch":[]}"#;
+const UNIT: &str = r#"{"v":3,"name":"axpb","scalar":"Float64","kind":{"guard":"Default","samples":false,"sink":"Plain"},"form":"Plain","sinks":[5],"walk":{"access":"SampleLocal","slots":[{"role":"Mutable","name":"y","dtype":"F64","shape":[],"index":0,"zeroed":false},{"role":"PlaneIn","name":"x","dtype":"F64","shape":[],"index":1,"zeroed":false},{"role":"Uniform","name":"a","dtype":"F64","shape":[],"index":2,"zeroed":false},{"role":"Uniform","name":"b","dtype":"F64","shape":[],"index":3,"zeroed":false}]},"rows":1,"build":{"form":{"lazy_leaf_width":32,"rolled_fold_min":16,"lean_width":4,"uniform_run":32},"fold_form":"Auto","lanes":{"run_max":32,"block_run":1024,"tile":[64,1024]},"linalg_max_dim":32,"cells_row":32,"blend":true,"warps":1},"machine":{"isa":"Arm64","exact_libm":true,"routed_pow":false,"caches":{"l1d_bytes":131072,"l2_bytes":16777216},"select_weight":{}},"exports":"Derived","literal_table":false,"planed_scratch":[]}"#;
 
 /// The status and reason of rendering `contract` with the walk `walk` in a fresh context of the host library.
 fn render_refusal(contract: &str, walk: u32) -> (i32, String) {
@@ -165,10 +165,19 @@ fn render_refusal(contract: &str, walk: u32) -> (i32, String) {
 #[test]
 fn a_refusal_status_follows_its_kind() {
     // a request the library cannot read is a bad argument (status 2)
-    let (status, reason) = render_refusal(r#"{"v":1,"name":"k","target":"Bogus"}"#, 0);
+    let (status, reason) = render_refusal(r#"{"v":3,"name":"k","scalar":"Bogus"}"#, 0);
     assert_eq!(
         (status, reason.as_str()),
-        (2, "not in this build: member Bogus of target")
+        (2, "not in this build: member Bogus of scalar")
+    );
+    // a unit of another contract version is refused naming both versions, where the texts once carried a version tag
+    let (status, reason) = render_refusal(&UNIT.replacen("\"v\":3", "\"v\":1", 1), 0);
+    assert_eq!(
+        (status, reason.as_str()),
+        (
+            2,
+            "not in this build: contract version 1, this build reads version 3"
+        )
     );
     // a well-formed request for a construct the build does not write is the refused status (1)
     let (status, reason) = render_refusal(UNIT, u32::MAX);

@@ -4,7 +4,7 @@
 //! no events. A launch takes at most `MAX_EVENTS` of them.
 use super::request::{Body, KernelRequest};
 use super::unit_meta::DerivedRole;
-use aether_writers::refuse::{bad, Refusal};
+use aether_contract::refuse::{bad, Refusal};
 use raptor_ir::record::Ctx;
 use raptor_ir::Val;
 use std::collections::HashMap;

@@ -1,12 +1,15 @@
 //! The local memory one thread of a device unit holds, and its refusal past the device's per-thread limit.
 //!
 //! A cubin states the frame of each kernel in the figures the compile read (`stack_B`): the unit holds the largest, and the number
-//! is the compiler's own (`ptxas`). A PTX text has no frame yet: the local depots it declares are a ceiling, because the assembler
-//! can only shrink them (`ptx`). An entry runs alone, and the device functions it may call add to it. The limit is a fact of the
-//! card (`local_limit_B`); nothing here knows a number.
-use rcore::json::J;
+//! is the compiler's own (`ptxas`), final. A PTX text has no frame yet: the local depots it declares are a floor, not a ceiling,
+//! because the assembler adds spill slots later (`ptx`, not final). So a `ptx` figure past the limit is a true refusal (it can
+//! only grow), while one under the limit says nothing about the launch: the limit counts as checked only for a `ptxas` figure.
+//! An entry runs alone, and the device functions it may call add to it. The limit is a fact of the card (`local_limit_B`); nothing
+//! here knows a number.
+use codec::json::J;
 
-/// What a unit holds per thread and how that was measured: `"ptxas"` or `"ptx"`.
+/// What a unit holds per thread and how that was measured: `"ptxas"` (the assembler's figure, final) or `"ptx"` (read from the
+/// text, not final: the assembler may add to it).
 pub(crate) type Held = (u64, &'static str);
 
 /// The bytes a depot declaration on `line` reserves (`.local .align 8 .b8 __local_depot0[1000];` is 1000), when the line has one.
@@ -57,7 +60,7 @@ fn ptx_depots(text: &str) -> u64 {
 }
 
 /// The local memory per thread of the unit: the largest `stack_B` of the compile's `figures` when it read any, else, for a PTX
-/// image (`ptx_text` is its text), the depots it declares; `None` for an image that states neither. `ptx_text` is asked only
+/// image (`ptx_text` is its text), the depots it declares, a figure that is not final; `None` for an image that states neither. `ptx_text` is asked only
 /// when the figures state no frame.
 pub(crate) fn held(figures: &J, ptx_text: impl FnOnce() -> Option<String>) -> Option<Held> {
     let frames: Vec<u64> = figures
@@ -88,7 +91,7 @@ fn grouped(n: u64) -> String {
 pub(crate) fn refusal(name: &str, (bytes, source): Held, limit: u64) -> String {
     format!(
         "kernel '{name}': {} bytes of local memory per thread ({source}), past the device limit of {}; the launch would fail. \
-         Hold fewer live factorisations or matrices per lane, build with linalg_form='team' so a team of threads works the matrix \
+         Hold fewer live factorisations or matrices per sample, build with linalg_form='team' so a team of threads works the matrix \
          in scratch, or use a smaller n",
         grouped(bytes),
         grouped(limit)
@@ -98,15 +101,15 @@ pub(crate) fn refusal(name: &str, (bytes, source): Held, limit: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcore::json::J;
+    use codec::json::J;
 
     fn frames(rows: &[(&str, i64)]) -> J {
         J::Obj(
             rows.iter()
                 .map(|(k, b)| {
                     (
-                        (*k).to_string(),
-                        J::Obj(vec![("stack_B".into(), J::Num(*b as f64))]),
+                        (*k).to_string().into(),
+                        J::Obj(vec![("stack_B".into(), J::Num(*b as f64))].into()),
                     )
                 })
                 .collect(),
@@ -127,7 +130,7 @@ mod tests {
                    .visible .entry b()\n{\n.local .align 8 .b8 \t__local_depot1[3000];\n}\n\
                    .func f()\n{\n.local .align 8 .b8 __local_depot2[500];\n}\n";
         assert_eq!(
-            held(&J::Obj(vec![]), || Some(ptx.into())),
+            held(&J::Obj(vec![].into()), || Some(ptx.into())),
             Some((3500, "ptx"))
         );
     }

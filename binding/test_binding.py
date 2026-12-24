@@ -9,6 +9,7 @@ needed: the run stops, naming the variable, without them.
 import gc
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -17,11 +18,14 @@ import threading
 # the unguarded import fails the script here, naming the missing module.
 import numpy  # noqa: F401
 import test_backend_handles
+import test_bind_arrays
 import test_build_script
 import test_door
 import test_door_serving
 import test_door_threads
 import test_end_to_end
+import test_link_digests
+import test_reading
 import test_record_entries
 import test_sideways
 
@@ -39,11 +43,10 @@ not_run = []
 
 # a typed host unit of the probe expression: well formed, so its refusals are the writers' own
 UNIT = {
-    "v": 1,
+    "v": 3,
     "name": "axpb",
-    "target": "Host",
     "scalar": "Float64",
-    "kind": {"guard": "Default", "lanes": False, "sink": "Plain"},
+    "kind": {"guard": "Default", "samples": False, "sink": "Plain"},
     "form": "Plain",
     "sinks": [3],
     "walk": {
@@ -106,15 +109,19 @@ def raises(exc, f, what):
     raise AssertionError(f"{what}: expected {exc.__name__}")
 
 
+# a walk declaration states the kernel's index width once; these kernels state none: 32 bits
+WIDTH = "IndexWidth(bits=32)"
+NO_SLOTS = "(" + WIDTH + ",)"
+
 c = o.Ctx()
 y = expr(c)
-w = c.canonical([y], "[]", None, "[]")
+w = c.canonical([y], NO_SLOTS, None, "[]")
 assert c.digest(w) == WANT, c.digest(w)
 done.append("probe digest")
 text = c.dump([y])
 c2 = o.Ctx()
 (r,) = c2.load(text)
-assert c2.digest(c2.canonical([r], "[]", None, "[]")) == WANT
+assert c2.digest(c2.canonical([r], NO_SLOTS, None, "[]")) == WANT
 done.append("dump/load roundtrip into a second Ctx")
 e = raises(
     ValueError,
@@ -130,7 +137,9 @@ raises(TypeError, lambda: o.Node(), "Node()")
 if sys.version_info >= (3, 10):
     raises(TypeError, lambda: setattr(o.Ctx, "new_method", 1), "Ctx.new_method = ...")
     raises(TypeError, lambda: setattr(o.Node, "new_method", 1), "Node.new_method = ...")
-foreign = raises(o.NotWritten, lambda: c2.canonical([y], "[]", None, "[]"), "Node of another Ctx")
+foreign = raises(
+    o.NotWritten, lambda: c2.canonical([y], NO_SLOTS, None, "[]"), "Node of another Ctx"
+)
 assert foreign.code == "foreign_node", foreign.code
 pub = sorted(
     n
@@ -147,7 +156,6 @@ assert pub == [
     "door_at",
     "door_serving",
     "doors_made",
-    "launch_platform",
     "launch_target",
     "library_info",
 ], pub
@@ -174,6 +182,13 @@ done.append("node.ctx: the context of the node, read-only, kept alive by the nod
 tagged = c.make("Leaf", "f64", [3, 2], "t", [], LEAF % "tagged")
 assert tagged.ttype == ((3, 2), "f64", "t"), tagged.ttype
 done.append("node.ttype with a shape and a tag")
+# every dtype of the IR crosses both ways: a plane node made by its name reads back by the
+# same name; the reference is the list of the header's dtype codes (raptor_ir_front.h), which
+# holds the integer table's planes of both widths
+for plane in ("uint32", "uint64"):
+    made = c.make("Leaf", plane, [4], None, [], LEAF % f"plane_{plane}")
+    assert made.ttype == ((4,), plane, None), made.ttype
+done.append("node.ttype of a uint32 and a uint64 plane")
 
 
 def literal_node(text):
@@ -213,7 +228,7 @@ done.append("new_loop: several lists, optional nodes, integers; its operands and
 param = c.make("Param", "f64", [], None, [], "(('name', 'v'), ('access', 'read'))")
 fn = c.new(
     "Function",
-    "(('name', 'ident'), ('scope', 'lane'), ('params', (#0, )), ('body', #1), ('natives', ()), "
+    "(('name', 'ident'), ('scope', 'sample'), ('params', (#0, )), ('body', #1), ('natives', ()), "
     "('jvp', None), ('vjp', ()), "
     "('returns', TensorType(shape=(), dtype='f64', tag=None)))",
     [param, param],
@@ -271,7 +286,7 @@ def update_of(**fields):
 
 
 assert c.compensates(update_of(op="add", summation="compensated"))
-assert not c.compensates(update_of(op="add", order="lane")) and not c.compensates(
+assert not c.compensates(update_of(op="add", order="sample")) and not c.compensates(
     update_of(op="store")
 )
 assert not c.compensates(update_of(op="add", summation="plain")) and not c.compensates(
@@ -593,8 +608,8 @@ done.append("cells_stored: a scalar sum, one sink per component, a refusal")
 # ---- the kernel's walk: companion, finished-count and branch-mix slots ----
 plain = c.new("Assign", "(('name', 'o'), ('value', #0))", [x])
 finish = c.new("Finish", "(('name', 'done'), ('value', #0))", [c.make_op("gt", [x, x], "")])
-assert not c.walk_binds(c.cells_walk([plain], "()", None), "lookup", "finished_count")
-assert c.walk_binds(c.cells_walk([plain, finish], "()", None), "lookup", "finished_count")
+assert not c.walk_binds(c.cells_walk([plain], NO_SLOTS, None), "lookup", "finished_count")
+assert c.walk_binds(c.cells_walk([plain, finish], NO_SLOTS, None), "lookup", "finished_count")
 # the reduction query: a store does not reduce; a sample sum and a reduction read in the body do;
 # a keyed scatter-add does not, and a keyed update that holds a reduction does
 body_total = c.new("Assign", "(('name', 'o'), ('value', #0))", [total])
@@ -610,12 +625,14 @@ reduction_rows = [
     (keyed, True),
 ]
 for sink, reduces in reduction_rows:
-    walk = c.cells_walk([sink], "()", None)
+    walk = c.cells_walk([sink], NO_SLOTS, None)
     assert c.walk_reduces_over_samples(walk) is reduces, sink.cls
 done.append("walk_reduces_over_samples: store, sample sum, reduction in the body, two keyed forms")
 sum_a = c.new("SampleSum", "(('name', 's'), ('value', #0), ('op', 'sum'))", [x])
 sum_b = c.new("SampleSum", "(('name', 's_comp'), ('value', #0), ('op', 'sum'))", [x])
-e = raises(ValueError, lambda: c.cells_walk([sum_a, sum_b], "()", None), "cells_walk: a collision")
+e = raises(
+    ValueError, lambda: c.cells_walk([sum_a, sum_b], NO_SLOTS, None), "cells_walk: a collision"
+)
 assert str(e) == (
     "sample_sum 's': its compensation plane 's_comp' collides with a plane of the same name"
 ), str(e)
@@ -631,7 +648,7 @@ core = c.new(
     [selector, *cases_],
 )
 auto = c.make("AutoDispatch", "f64", [], None, core.operands, "()")
-walked = c.cells_walk([c.new("Assign", "(('name', 'o'), ('value', #0))", [auto])], "()", None)
+walked = c.cells_walk([c.new("Assign", "(('name', 'o'), ('value', #0))", [auto])], NO_SLOTS, None)
 assert c.walk_strategies(walked) == ("auto",) and c.walk_static_selector(walked, 0) is True
 assert c.walk_slot_type(walked, "lookup", "dispatch0_mix") == ((), "uint32", None)
 assert c.walk_prior(walked) == ()
@@ -659,7 +676,7 @@ def groups_of(*forms):
         c.new("Assign", f"(('name', 'o{i}'), ('value', #0))", [dispatch])
         for i, dispatch in enumerate(forms)
     ]
-    return c.walk_mix_slots(c.cells_walk(sinks, "()", None))
+    return c.walk_mix_slots(c.cells_walk(sinks, NO_SLOTS, None))
 
 
 def form(word):
@@ -672,7 +689,7 @@ def form(word):
 mixes = (("switch", None), ("predicated", None), ("segmented", None), ("auto", "dispatch0_mix"))
 for word, mix in mixes:
     assert groups_of(form(word)) == (("dispatch0", mix),), word
-assert c.walk_mix_slots(c.cells_walk([plain], "()", None)) == ()
+assert c.walk_mix_slots(c.cells_walk([plain], NO_SLOTS, None)) == ()
 done.append("walk_mix_slots: an automatic group names its mix slot, every other form is None")
 
 # the other reads of a walk, with the values the previous walk and wing gave for the same kernels
@@ -685,8 +702,8 @@ raises(
     "walk_selector_reads of a dispatch the walk lacks",
 )
 assert c.walk_access_class(walked) == "sample_local"
-assert c.walk_companions(c.cells_walk([sum_a], "()", None)) == (("s", "s_comp"),)
-assert c.walk_companions(c.cells_walk([plain], "()", None)) == ()
+assert c.walk_companions(c.cells_walk([sum_a], NO_SLOTS, None)) == (("s", "s_comp"),)
+assert c.walk_companions(c.cells_walk([plain], NO_SLOTS, None)) == ()
 # the companions of the compensated keyed accumulates: the correction planes the declaration
 # states, whatever they are called, once per plane
 ACCUM = (
@@ -701,16 +718,22 @@ CORRECTION = (
     "Slot(role='plane_out', name='%s', "
     "ttype=TensorType(shape=(), dtype='f64', tag=None), companion_of='%s')"
 )
-stated = "(" + ", ".join(CORRECTION % pair for pair in (("fix_a", "a"), ("fix_c", "c"))) + ",)"
+stated = (
+    "("
+    + ", ".join(CORRECTION % pair for pair in (("fix_a", "a"), ("fix_c", "c")))
+    + ", "
+    + WIDTH
+    + ")"
+)
 found = c.walk_accum_companions(c.cells_walk(accums, stated, None))
 assert found == (("fix_a", "a"), ("fix_c", "c"))
 e = raises(
     ValueError,
-    lambda: c.cells_walk(accums, "()", None),
+    lambda: c.cells_walk(accums, NO_SLOTS, None),
     "cells_walk: a compensated accumulate without a correction plane",
 )
 assert "companion_of" in str(e), e
-assert c.walk_accum_companions(c.cells_walk([plain], "()", None)) == ()
+assert c.walk_accum_companions(c.cells_walk([plain], NO_SLOTS, None)) == ()
 assert c.group_plane_names("dispatch3") == (
     "dispatch3_offsets",
     "dispatch3_class",
@@ -736,9 +759,11 @@ by_sink = c.new_loop(
     k, [carry_i], [zero_i], [carry_i], 0, 3, 1, [body_sink], None, [], None, 0, None
 )
 for looped in (by_next, by_sink):
-    walk = c.cells_walk([c.new("Assign", "(('name', 'o'), ('value', #0))", [looped])], "()", None)
+    walk = c.cells_walk(
+        [c.new("Assign", "(('name', 'o'), ('value', #0))", [looped])], NO_SLOTS, None
+    )
     assert [n.cls for n in c.walk_order(walk) if n.cls == "SamplePosition"] == ["SamplePosition"]
-unread = c.cells_walk([c.new("Assign", "(('name', 'o'), ('value', #0))", [zero_i])], "()", None)
+unread = c.cells_walk([c.new("Assign", "(('name', 'o'), ('value', #0))", [zero_i])], NO_SLOTS, None)
 assert not any(n.cls == "SamplePosition" for n in c.walk_order(unread))
 done.append("walk_order holds a sample_position read inside a loop body, as the old order did")
 
@@ -811,7 +836,7 @@ assert bounded.field_ints("bounds") == (0, 3)
 done.append("field_pairs: kept axes with absent parts, the empty tuple, bare names refused")
 
 # ---- is_per_key: the kept axes of a value per key, the empty tuple for a value per run,
-# None for a value per lane ----
+# None for a value per sample ----
 keyed_sum = c.new(
     "ReduceSamples",
     "(('op', 'sum'), ('value', #0), ('key', #1), ('count', #1), ('kept', (('a', 3),)))",
@@ -824,7 +849,7 @@ assert c.is_per_key(c.make_op("div", [keyed_sum, whole_run_sum], "")) == (("a", 
 assert c.is_per_key(whole_run_sum) == ()
 assert c.is_per_key(c.make_op("mul", [keyed_sum, x], "")) is None
 assert c.is_per_key(one) is None
-done.append("is_per_key: the kept axes, none for a value per run, None for a value per lane")
+done.append("is_per_key: the kept axes, none for a value per run, None for a value per sample")
 
 # ---- the names the wings own ----
 special = c.wing_names("SPECIAL_KINDS")
@@ -865,6 +890,18 @@ with tempfile.TemporaryDirectory() as empty:
     )
     ext = "dylib" if sys.platform == "darwin" else "so"
     assert str(e) == f"open: {empty} holds no libaerie_cpu.{ext}", str(e)
+with tempfile.TemporaryDirectory() as renamed:
+    # the cpu library under another manifest name: the name a backend goes by is one fact
+    with open(os.path.join(renamed, "aerie.json"), "w") as out:
+        out.write(json.dumps({"name": "renamed", "version": "0", "targets": []}))
+    library = os.path.join(renamed, f"libaerie_renamed.{ext}")
+    shutil.copyfile(os.environ["HOST_LIB"], library)
+    e = raises(
+        ValueError,
+        lambda: c.backend_open(renamed),
+        "backend_open: a library that states another name than its manifest",
+    )
+    assert str(e) == f"open: {library} states the name cpu, its manifest renamed", str(e)
 e = raises(
     o.NotWritten,
     lambda: c.backend_open(folder_of("ABI1_LIB")),
@@ -883,7 +920,7 @@ assert len(ident) == 64 and int(ident, 16) >= 0, ident
 done.append("backend_identity")
 e = raises(
     ValueError,
-    lambda: c.backend_render(lib, "not a dump", "", "()", None, "()", [], "{}"),
+    lambda: c.backend_render(lib, "not a dump", "", NO_SLOTS, None, "()", [], "{}"),
     "backend_render: a bad dump",
 )
 assert str(e).startswith("load: "), str(e)
@@ -892,14 +929,14 @@ a3, b3 = mk(c3, "Leaf", [], LEAF % "a"), mk(c3, "Leaf", [], LEAF % "b")
 s3 = mk(c3, "Op", [a3, b3], ADD)
 every = [a3, b3, s3, mk(c3, "Assign", [s3], "(('name', 'y'),)")]
 render_in = lambda cx, nodes, opened, contract: cx.backend_render(  # noqa: E731
-    opened, cx.dump(nodes), "", "[]", None, "[]", [3], contract
+    opened, cx.dump(nodes), "", NO_SLOTS, None, "[]", [3], contract
 )[0]
 render = lambda contract: c3.backend_render(  # noqa: E731
-    lib, c3.dump(every), "", "[]", None, "[]", [3], contract
+    lib, c3.dump(every), "", NO_SLOTS, None, "[]", [3], contract
 )
 e = raises(o.BadRequest, lambda: render("{}"), "backend_render: a bad request")
 assert str(e).startswith("render: not in this build"), str(e)
-banded = json.dumps({**UNIT, "scalar": "Banded"})
+banded = json.dumps({**UNIT, "scalar": "Emulated"})
 e = raises(o.NotWritten, lambda: render(banded), "backend_render: a construct not written")
 assert str(e) == "render: not in this build: banded mode", str(e)
 lost = json.dumps({**UNIT, "sinks": [99]})
@@ -907,29 +944,58 @@ e = raises(o.Fault, lambda: render(lost), "backend_render: a fault of the compil
 assert str(e).startswith("render: least squares (panic: "), str(e)
 assert render(json.dumps(UNIT))[0].startswith("// HAWK-emitted host translation unit")
 # a dump whose only root is the sink names the same nodes by position: the same text comes back
-sink_only = c3.backend_render(lib, c3.dump(every[3:]), "", "[]", None, "[]", [3], json.dumps(UNIT))
+sink_only = c3.backend_render(
+    lib, c3.dump(every[3:]), "", NO_SLOTS, None, "[]", [3], json.dumps(UNIT)
+)
 assert sink_only[0] == render(json.dumps(UNIT))[0], "a sink-only dump renders the same unit"
 done.append("backend_render")
 shipped = c.backend_card(lib, "build.json")
 assert json.loads(shipped)["lanes"]["team_threads"] == 128, shipped
 e = raises(
     o.BadRequest,
-    lambda: c.backend_card(lib, "cpu.json"),
+    lambda: c.backend_card(lib, "nothing.json"),
     "backend_card: another name",
 )
-assert "cpu.json" in str(e), str(e)
+assert "nothing.json" in str(e), str(e)
 done.append("backend_card")
-cuda_folder = folder_of("CUDA_LIB")
-test_sideways.run(
-    done,
-    o,
-    raises,
-    {"cpu": lib_path, "cuda": cuda_folder},
-    lambda opened: render_in(c3, every, opened, json.dumps(UNIT)),
-)
+# the writer record comes back as one text, exactly the writer member of the library's facts answer
+writer = c.backend_writer(lib)
+assert isinstance(writer, str), writer
+stated_host = {
+    "headers": "roots",
+    "gcc": False,
+    "isa": "arm64",
+    "l1d_bytes": 131072,
+    "l2_bytes": 16777216,
+    "cache_source": "stated",
+}
+facts = c.backend_facts(lib, "host", "c++ || clang version 21.0.0 || 0", json.dumps(stated_host))
+assert json.loads(facts)["writer"] == json.loads(writer), (facts, writer)
+done.append("backend_writer")
+# a platform with no cuda wheel gives no CUDA_LIB: the rows that need that library are
+# listed as not run
+cuda_folder = folder_of("CUDA_LIB") if os.environ.get("CUDA_LIB") else None
+if cuda_folder is None:
+    not_run.append("the rows of the cpu and cuda libraries opened side by side: no CUDA_LIB")
+else:
+    test_sideways.run(
+        done,
+        o,
+        raises,
+        {"cpu": lib_path, "cuda": cuda_folder},
+        lambda opened: render_in(c3, every, opened, json.dumps(UNIT)),
+    )
+test_reading.run(done)
 dist = os.environ.get("AERIE_DIST")
 if not dist:
     sys.exit("test_binding: AERIE_DIST is not set: it names the folder of the built backends")
+# a platform with no cuda wheel has no device library to lower the device half with
+if cuda_folder is None:
+    not_run.append(
+        "the rows of a file two targets load, lowered for the device and the host: no CUDA_LIB"
+    )
+else:
+    test_link_digests.run(done, dist)
 
 
 def make_nodes():
@@ -959,18 +1025,18 @@ assert c.fold_rolled(vec3, 2, "auto") is False
 raises(ValueError, lambda: c.fold_rolled(sum3, None, "auto"), "fold_rolled: auto with no threshold")
 done.append("fold_exceeds, fold_rolled: n > limit, the form words, a refusal with no threshold")
 
-# ---- the key run of a keyed sink: a constant key is one run over all the lanes ----
+# ---- the key run of a keyed sink: a constant key is one run over all the samples ----
 keyed = list(expanded[1:4])
-assert c.lanes_key_run_in_kernel(keyed, keyed[0], 32, 1024) == ("proven", 32, True)
-done.append("lanes_key_run_in_kernel: a constant key is proven over the whole run")
+assert c.key_run_in_kernel(keyed, keyed[0], 32, 1024) == ("proven", 32, True)
+done.append("key_run_in_kernel: a constant key is proven over the whole run")
 
-# ---- warp uniformity: a lane index differs across a warp, a constant does not ----
-lane = c.make("SampleIndex", "i32", [], None, [], "()")
+# ---- warp uniformity: a sample index differs across a warp, a constant does not ----
+sample = c.make("SampleIndex", "i32", [], None, [], "()")
 one_i = c.make("Const", "i32", [], None, [], "(('literal', 1),)")
-lane_sink = c.make("Assign", "i32", [], None, [lane], "(('name', 'o'),)")
-assert c.lanes_warp_uniform([lane_sink], 32, [lane, one_i]) == (False, True)
-assert c.lanes_warp_uniform([lane_sink], None, [lane, one_i]) == (False, True)
-done.append("lanes_warp_uniform: a lane index is not uniform, a constant is, with or without run")
+sample_sink = c.make("Assign", "i32", [], None, [sample], "(('name', 'o'),)")
+assert c.lanes_warp_uniform([sample_sink], 32, [sample, one_i]) == (False, True)
+assert c.lanes_warp_uniform([sample_sink], None, [sample, one_i]) == (False, True)
+done.append("lanes_warp_uniform: a sample index is not uniform, a constant is, with or without run")
 
 # ---- wide placement: a wide value stored whole to a mutable is placed in its plane ----
 wide_in = [c.make("Leaf", "f64", [100], None, [], LEAF % n) for n in ("wa", "wb")]
@@ -1022,8 +1088,8 @@ done.append("loop_boundary: the invariant product is the boundary, nothing is ow
 matrix = c.make("Leaf", "f64", [2, 3], None, [], LEAF % "gm")
 row = c.make("At", "f64", [3], None, [matrix, ints(1)], "()")
 gather_sink = c.make("Assign", "f64", [3], None, [c.make_op("neg", [row], "")], "(('name', 'gy'),)")
-assert c.walk_gather_mats(c.cells_walk([gather_sink], "()", None)) == ("gm",)
-assert c.walk_gather_mats(c.cells_walk([plain], "()", None)) == ()
+assert c.walk_gather_mats(c.cells_walk([gather_sink], NO_SLOTS, None)) == ("gm",)
+assert c.walk_gather_mats(c.cells_walk([plain], NO_SLOTS, None)) == ()
 done.append("walk_gather_mats: a matrix read only through a gather is named")
 
 
@@ -1046,12 +1112,12 @@ quantity_sum = c.make_op("add", [c.make_op("add", [pos_x, pos_v], ""), acc_w], "
 quantity_sink = c.make(
     "Assign", "f64", [], None, [quantity_sum], "(('name', 'qy'), ('role', 'mutable'))"
 )
-quantity_walk = c.cells_walk([quantity_sink], "()", None)
+quantity_walk = c.cells_walk([quantity_sink], NO_SLOTS, None)
 # Slots are ordered by role (mutable first, then plane_in); inside a role the wires of the reached
 # quantities come first, in the order reached and then declared: qy 0, pos__x 1, pos__v 2, acc__w 3.
 assert c.walk_quantity_wires(quantity_walk) == (("pos", ("pos__x", "pos__v")), ("acc", ("acc__w",)))
 assert c.walk_quantity_slots(quantity_walk) == (("pos", (1, 2)), ("acc", (3,)))
-assert c.walk_quantity_wires(c.cells_walk([plain], "()", None)) == ()
+assert c.walk_quantity_wires(c.cells_walk([plain], NO_SLOTS, None)) == ()
 done.append("walk_quantity_wires, walk_quantity_slots: one row per reached quantity, in walk order")
 
 # ---- the target of a compensated sink: a name and whether it is the sink's own column ----
@@ -1060,7 +1126,7 @@ comp_sinks = [
     c.make("Assign", "f64", [], None, [x], comp_out),
     c.make("Assign", "f64", [], None, [x], comp_out.replace("'out'", "'out_comp'")),
 ]
-# the one output besides "out_comp" is "out"; an assignment commits to the lane's own column
+# the one output besides "out_comp" is "out"; an assignment commits to the sample's own column
 assert c.split_compensated_target("compensated", "out_comp", None, "", comp_sinks) == ("out", True)
 assert c.split_compensated_target("compensated", "out_comp", "out", "", comp_sinks) == ("out", True)
 assert c.split_compensated_target("plain", "out_comp", None, "", comp_sinks) is None
@@ -1156,7 +1222,8 @@ def aerie_folder(root, name, rows, **extra):
     return folder
 
 
-assert c.backend_target_id(" Cu-Da ") == "cuda"
+assert c.backend_target_id(" Cu_Da ") == "cu-da"
+assert c.backend_target_id("Embedded C") == "embedded-c"
 done.append("backend_target_id: one spelling of a target id")
 e = raises(
     ValueError,
@@ -1166,7 +1233,7 @@ e = raises(
 assert str(e).startswith("target_id: the target id '9x' is not a target id"), str(e)
 with tempfile.TemporaryDirectory() as root:
     good = aerie_folder(root, "cpu", [ROW])
-    twin = aerie_folder(root, "twin", [{**ROW, "request": "Ho-st"}])
+    twin = aerie_folder(root, "twin", [{**ROW, "request": "Host"}])
     wings = aerie_folder(root, "wings", [ROW], wings={})
     answer = json.loads(c.backend_roster(json.dumps([good, wings])))
     assert [m["name"] for m in answer["aeries"]] == ["cpu"], answer
@@ -1188,8 +1255,31 @@ with tempfile.TemporaryDirectory() as root:
     )
     assert str(e) == "roster: target 'host' is served by both 'cpu' and 'twin'; keep one", str(e)
     made = c.backend_roster(json.dumps([good, wings]))
-    assert json.loads(c.backend_serving(made, "HOST")) == {"id": "host", "aerie": "cpu"}
+    assert json.loads(c.backend_serving(made, "HOST")) == {
+        "id": "host",
+        "aerie": "cpu",
+        "backend": "cpu",
+    }
     done.append("backend_serving: the AERIE that serves a target in any spelling")
+    kinds = [
+        aerie_folder(root, "classed_cpu", [{**ROW, "class": "cpu"}]),
+        aerie_folder(
+            root, "classed_gpu", [{**ROW, "request": "cuda", "entry": "device", "class": "gpu"}]
+        ),
+    ]
+    classed = c.backend_roster(json.dumps(kinds))
+    assert json.loads(c.backend_serving(classed, "gpu"))["id"] == "cuda"
+    assert json.loads(c.backend_serving(classed, "cpu"))["id"] == "host"
+    assert json.loads(c.backend_serving(classed, "gpu:1"))["ordinal"] == 1
+    second = aerie_folder(
+        root, "classed_gpu2", [{**ROW, "request": "rocm", "entry": "device", "class": "gpu"}]
+    )
+    both = c.backend_roster(json.dumps([*kinds, second]))
+    e = raises(
+        ValueError, lambda: c.backend_serving(both, "gpu"), "backend_serving: two gpu targets"
+    )
+    assert "'cuda' and 'rocm'" in str(e), str(e)
+    done.append("backend_serving: cpu and gpu name the one target of their class, two gpus refused")
     e = raises(
         ValueError,
         lambda: c.backend_serving(made, "tpu"),
@@ -1197,15 +1287,39 @@ with tempfile.TemporaryDirectory() as root:
     )
     head = "serving: target 'tpu' is served by no backend found; the served targets are ('host',) "
     assert str(e).startswith(head + f"(searched: {good}, {wings}); refused: "), str(e)
+    e = raises(
+        ValueError,
+        lambda: c.backend_serving(made, "host:0"),
+        "backend_serving: an ordinal on a row not entered on a device is refused",
+    )
+    assert str(e) == (
+        "serving: the place 'host:0' is not '<target>:<ordinal>' of a device target "
+        "(none is served)"
+    ), str(e)
+    done.append("backend_serving: an ordinal is refused on a row not entered on a device")
 
 test_record_entries.run(done, raises, o, c, lib_path)
 test_build_script.run(done)
 
 # the door is the runtime of the cpu library: two opened handles of it, and the cuda
-# library's, which has none
+# library's, which has none, when that library is given
 backends = {"cpu": c.backend_open(lib_path), "second": c.backend_open(lib_path)}
-backends["cuda"] = c.backend_open(folder_of("CUDA_LIB"))
+if cuda_folder is not None:
+    backends["cuda"] = c.backend_open(cuda_folder)
+# a backend states its machine name (the stem of its files) and the word a user reads, which an
+# opened door states too
+underscored = c.backend_open(os.path.join(dist, "aerie_embedded_c"))
+assert (c.backend_name(underscored), c.backend_shown(underscored)) == ("embedded_c", "embedded-c")
+assert (c.backend_shown(backends["cpu"]), c.backend_shown(backends["second"])) == ("cpu", "cpu")
+host_door = o.Door(backends["cpu"])
+assert (host_door.backend, host_door.machine_name) == ("cpu", "cpu")
+host_door.ctx_free()
+del host_door
+gc.collect()
+c.backend_close(underscored)
+done.append("backend_shown, Door.backend: the word a user reads, with Door.machine_name beside it")
 test_door.run(done, raises, not_run, backends)
+test_bind_arrays.run(done, raises, backends)
 
 test_door_serving.run(done, raises, not_run, backends)
 
@@ -1222,7 +1336,7 @@ except ImportError:
 else:
     import test_launch_recipe
 
-    test_launch_recipe.run(done, raises, backends)
+    test_launch_recipe.run(done, raises, not_run, backends)
 # a library is not unloaded under a context: the doors the rows dropped are collected first
 gc.collect()
 for opened in backends.values():

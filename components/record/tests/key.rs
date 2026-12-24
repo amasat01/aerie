@@ -4,7 +4,7 @@
 use aerie_record::json::emit;
 use aerie_record::key::{key, BuildInputs, Step};
 use aerie_record::refusal::Kind;
-use rcore::json::J;
+use codec::json::J;
 
 /// Inputs of two steps, two requests and a dump, each text distinct.
 fn inputs() -> BuildInputs {
@@ -105,23 +105,26 @@ fn the_key_moves_when_a_text_moves_between_its_lists_or_a_step_is_dropped() {
 fn equal_inputs_written_in_another_member_order_give_one_key() {
     let base = inputs();
     let text = base.to_json();
-    let strs = |items: &[String]| J::Arr(items.iter().map(|t| J::Str(t.clone())).collect());
+    let strs = |items: &[String]| J::Arr(items.iter().map(|t| J::Str(t.clone().into())).collect());
     let steps = base
         .steps
         .iter()
         .map(|s| {
-            J::Obj(vec![
-                ("machine_key".into(), J::Str(s.machine_key.clone())),
-                ("identity".into(), J::Str(s.identity.clone())),
-            ])
+            J::Obj(
+                vec![
+                    ("machine_key".into(), J::Str(s.machine_key.clone().into())),
+                    ("identity".into(), J::Str(s.identity.clone().into())),
+                ]
+                .into(),
+            )
         })
         .collect();
     let members = vec![
-        ("dumps".to_string(), strs(&base.dumps)),
-        ("requests".to_string(), strs(&base.requests)),
-        ("steps".to_string(), J::Arr(steps)),
+        ("dumps".into(), strs(&base.dumps)),
+        ("requests".into(), strs(&base.requests)),
+        ("steps".into(), J::Arr(steps)),
     ];
-    let reordered = emit(&J::Obj(members));
+    let reordered = emit(&J::Obj(members.into()));
     assert_ne!(reordered, text);
     assert!(reordered.starts_with(r#"{"dumps":"#), "{reordered}");
     assert!(

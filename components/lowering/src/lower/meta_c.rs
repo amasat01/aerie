@@ -10,10 +10,10 @@ use super::active::FAULT_PLANE;
 use super::unit_meta::{
     BranchCost, Derived, Dispatch, DispatchStrategy, FactValue, Gemm, Group, StepsTable,
     TargetRecord, ThreadBox, UnitMeta, BRANCH_FLAGS, BRANCH_HAS_STORES, BRANCH_UNPRICED,
-    FINISH_FLAGS, GEMM_FLAGS, GEMM_PER_LANE, LIBRARY_META_SYMBOL, SLOT_FLAGS, UNIT_CHECKED,
+    FINISH_FLAGS, GEMM_FLAGS, GEMM_PER_SAMPLE, LIBRARY_META_SYMBOL, SLOT_FLAGS, UNIT_CHECKED,
     UNIT_FLAGS,
 };
-use aether_writers::refuse::{fault, Refusal};
+use aether_contract::refuse::{fault, Refusal};
 use std::fmt::Write;
 
 /// The first lines of every source: the headers and the member macro.
@@ -153,7 +153,7 @@ impl Out {
             ("name", lit(name)),
             ("digest", digest_bytes(digest)?),
         ];
-        Ok(self.record("eg_unit_ref", what, &members).to_string())
+        Ok(self.record("eg_unit_ref", what, &members).clone())
     }
     /// A thread box object, or NULL.
     fn thread_box(&mut self, what: &str, held: &Option<ThreadBox>) -> String {
@@ -370,7 +370,7 @@ fn body(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
             ("keyed", index(p.keyed)),
             ("target_slot", index(p.target_slot)),
             ("reserved0", "0".into()),
-            ("per_lane", p.per_lane.to_string()),
+            ("size", p.size.to_string()),
             ("fill", p.fill.to_string()),
             ("name", lit(&p.name)),
             ("target_stage", index(p.target_stage)),
@@ -470,7 +470,7 @@ fn launch(out: &mut Out, unit: &UnitMeta) -> String {
         axes.push(out.record("eg_unit_plane_axes", &format!("pa{at}"), &members));
     }
     let members = [
-        ("n_lane_axes", l.lane_labels.len().to_string()),
+        ("n_sample_axes", l.sample_labels.len().to_string()),
         ("block", l.block.to_string()),
         ("active_map_slot", index(l.active_map_slot)),
         ("active_count_slot", index(l.active_count_slot)),
@@ -478,10 +478,13 @@ fn launch(out: &mut Out, unit: &UnitMeta) -> String {
         ("index_count_slot", index(l.index_count_slot)),
         ("n_plane_axes", axes.len().to_string()),
         ("group", l.group.to_string()),
-        ("lane_labels", out.labels("lane_labels", &l.lane_labels)),
         (
-            "lane_extents",
-            out.numbers("int64_t", "lane_extents", &l.lane_extents),
+            "sample_labels",
+            out.labels("sample_labels", &l.sample_labels),
+        ),
+        (
+            "sample_extents",
+            out.numbers("int64_t", "sample_extents", &l.sample_extents),
         ),
         (
             "plane_axes",
@@ -604,10 +607,10 @@ fn derived(out: &mut Out, derived: Option<&Derived>) -> String {
     format!("&{}", out.record("eg_unit_derived", "derived", &members))
 }
 
-/// An extent of a stored plane: the header's name for the run's lane count, else the number.
+/// An extent of a stored plane: the header's name for the run's sample count, else the number.
 fn extent(n: i64) -> String {
-    if n == GEMM_PER_LANE {
-        "EG_GEMM_PER_LANE".into()
+    if n == GEMM_PER_SAMPLE {
+        "EG_GEMM_PER_SAMPLE".into()
     } else {
         n.to_string()
     }
@@ -641,7 +644,7 @@ fn gemm(out: &mut Out, gemm: Option<&Gemm>) -> String {
         .collect();
     let members = [
         ("n_calls", calls.len().to_string()),
-        ("lane_fanin", g.lane_fanin.to_string()),
+        ("sample_fanin", g.sample_fanin.to_string()),
         (
             "calls",
             out.pointers("eg_unit_gemm_call", "gemm_calls", &calls),
@@ -802,7 +805,7 @@ fn unit(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
         ("name", lit(&unit.name)),
         ("digest", digest_bytes(&unit.digest)?),
         ("pattern", unit.pattern.c_name().into()),
-        ("scalar_type", unit.scalar_type.c_name().into()),
+        ("precision", unit.precision.c_name().into()),
         ("n_stages", unit.stages.len().to_string()),
         ("reserved1", "0".into()),
         ("stages", stage_list),
@@ -959,7 +962,7 @@ mod tests {
         ];
         for record in &torn {
             let why = check_dispatch(record).expect_err("a record that disagrees");
-            assert_eq!(why.kind, aether_writers::refuse::RefusalKind::Fault);
+            assert_eq!(why.kind, aether_contract::refuse::RefusalKind::Fault);
         }
     }
 
@@ -1005,7 +1008,7 @@ mod tests {
         ];
         for record in &torn {
             let why = check_dispatch(record).expect_err("an automatic record that disagrees");
-            assert_eq!(why.kind, aether_writers::refuse::RefusalKind::Fault);
+            assert_eq!(why.kind, aether_contract::refuse::RefusalKind::Fault);
         }
     }
 

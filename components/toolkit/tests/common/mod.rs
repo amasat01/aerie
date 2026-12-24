@@ -2,7 +2,7 @@
 #![allow(dead_code)] // each test file uses a part of this module
 #![allow(clippy::cast_possible_truncation)] // the image builder's sizes are tiny
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
-use rcore::json::J;
+use codec::json::J;
 use std::fs;
 use std::path::{Path, PathBuf};
 use toolkit::wire;

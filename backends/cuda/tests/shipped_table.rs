@@ -11,7 +11,7 @@
     reason = "a test fails by panicking"
 )]
 mod common;
-use rcore::json::J;
+use codec::json::J;
 use std::fs;
 use std::path::{Path, PathBuf};
 use toolkit::wire;

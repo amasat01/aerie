@@ -8,8 +8,8 @@ use crate::run;
 use crate::runtime::Runtime;
 use crate::store;
 use crate::wire;
-use rcore::json::J;
-use rcore::sha256;
+use codec::json::J;
+use codec::sha256;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +31,9 @@ pub struct Toolkit {
     probes: Vec<(&'static str, Probe)>,
     /// The grammars the backend registered, by name.
     grammars: Vec<(&'static str, Grammar)>,
+    /// The identity of the library this toolkit belongs to: the first term of every slot key, so no library is served another's
+    /// build.
+    library: Option<String>,
     /// The digest naming the machine's processor that a witness key carries, when the backend registered one.
     identity: Option<fn() -> String>,
     /// What the tools of this toolkit answered when asked who they are; `reset` forgets it.
@@ -53,6 +56,7 @@ impl Toolkit {
             runtime_absent: None,
             probes: vec![],
             grammars: vec![],
+            library: None,
             identity: None,
             answers: Answers::default(),
         })
@@ -64,6 +68,23 @@ impl Toolkit {
     pub fn with_probe(mut self, name: &'static str, probe: Probe) -> Self {
         self.probes.push((name, probe));
         self
+    }
+
+    /// States the identity of the library this toolkit belongs to (its build's `identity.txt`): every slot key begins with it.
+    #[must_use]
+    pub fn with_library(mut self, identity: impl Into<String>) -> Self {
+        self.library = Some(identity.into());
+        self
+    }
+
+    /// The identity of the library, the first term of a slot key.
+    ///
+    /// # Errors
+    /// Refuses a toolkit whose library stated none: a slot key names the library that builds it.
+    pub(crate) fn library_identity(&self) -> Done<&str> {
+        self.library.as_deref().ok_or_else(|| {
+            Refusal::bad("the toolkit states no library identity: a stored build is keyed by the library that builds it")
+        })
     }
 
     /// Registers the function that digests the machine's processor; a witness key carries the digest, so one processor's verdict is
@@ -135,7 +156,7 @@ impl Toolkit {
             self.trees
                 .iter()
                 .zip(&self.digests)
-                .map(|(t, digest)| (t.name.to_string(), wire::s(digest)))
+                .map(|(t, digest)| (t.name.to_string().into(), wire::s(digest)))
                 .collect(),
         );
         let mut stated = vec![("tools", tools), ("headers", headers)];
@@ -460,7 +481,7 @@ fn stated_tools(found: &Machine) -> J {
         found
             .tools
             .iter()
-            .map(|(n, t)| (n.clone(), discover::stated(t)))
+            .map(|(n, t)| (n.clone().into(), discover::stated(t)))
             .collect(),
     )
 }
@@ -473,7 +494,9 @@ mod tests {
     /// A tool table with a `jobs` limit, with the environment `pairs`: the fixture `tests/data/limits_table.json`.
     fn host_toolkit(pairs: &[(&str, &str)]) -> Toolkit {
         let table = include_str!("../tests/data/limits_table.json");
-        Toolkit::new(table, &[], Env::from_pairs(pairs)).unwrap()
+        Toolkit::new(table, &[], Env::from_pairs(pairs))
+            .unwrap()
+            .with_library("the library under test")
     }
 
     /// Oracle: the fixture table's `jobs` limit states a default of 2 and the variable `HAWK_COMPILE_JOBS`.
@@ -531,6 +554,7 @@ mod tests {
             Env::from_pairs(&[]),
         )
         .unwrap()
+        .with_library("the library under test")
         .with_grammar("known", nothing);
         assert_eq!(wire::render(&toolkit.figures(None, "", &[]).unwrap()), "{}");
         assert!(toolkit.figures(Some("known"), "", &[]).is_ok());

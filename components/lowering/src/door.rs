@@ -6,8 +6,8 @@
 use crate::aerie_h::{ObReply, ObTable, RxCtx};
 use crate::backend::Backend;
 use crate::{facts, lower, tool};
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, Refusal, RefusalKind};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, Refusal, RefusalKind};
 use raptor_ir::canon::rx_canonical;
 use raptor_ir::dialect::rx_declare_dialect;
 use raptor_ir::door::{
@@ -275,7 +275,7 @@ unsafe extern "C" fn declare(
     unsafe { rx_declare_dialect(ctx_of(ctx), manifest, manifest_len, key) }
 }
 
-/// Renders the unit whose walk the context holds: text, body, entry and meta, four parts.
+/// Renders the unit whose walk the context holds through the library's writer: text, body, entry and facts, four parts.
 ///
 /// # Safety
 /// `ctx` is a live context the loader made; `contract` holds `contract_len` bytes; `reply` as [`guarded`] takes it.
@@ -290,8 +290,12 @@ unsafe extern "C" fn render<B: Backend>(
     unsafe {
         guarded("render", reply, || {
             let contract = bytes(contract, contract_len, "contract")?;
-            let unit = (B::default().render())(ctx_of(ctx).cast(), walk, contract)?;
-            Ok(vec![unit.text, unit.body, unit.entry, unit.meta.json()])
+            let unit = B::default().writer().render(
+                lower::door_ctx(ctx_of(ctx)),
+                walk,
+                contract.as_bytes(),
+            )?;
+            Ok(unit.into())
         })
     }
 }
@@ -312,17 +316,15 @@ unsafe extern "C" fn facts<B: Backend>(
             let (target, compiler) = (text(target, "target")?, text(compiler, "compiler")?);
             let backend = B::default();
             facts::serves(&backend, target).map_err(facts::Failed::refusal)?;
-            let (record, docs) = if stated.is_null() {
-                (Json::Obj(vec![]), vec![])
+            let record = if stated.is_null() {
+                Json::Obj(vec![])
             } else {
-                facts::split_stated(text(stated, "stated")?).map_err(facts::Failed::refusal)?
+                facts::stated_record(text(stated, "stated")?).map_err(facts::Failed::refusal)?
             };
             let stated = backend
                 .read_stated(&record)
                 .map_err(facts::Failed::refusal)?;
-            let dir =
-                facts::facts_dir(None).map_err(|reason| facts::Failed::Card(reason).refusal())?;
-            let answer = facts::answer(&dir, &backend, compiler, &docs, &backend.probe(), &stated)
+            let answer = facts::answer(&backend, compiler, &backend.probe(), &stated)
                 .map_err(facts::Failed::refusal)?;
             Ok(vec![answer])
         })
@@ -343,12 +345,8 @@ unsafe extern "C" fn lower<B: Backend>(
     unsafe {
         guarded("lower", reply, || {
             let request = bytes(request, request_len, "request")?;
-            let dir = facts::facts_dir(None).map_err(|reason| Refusal {
-                kind: RefusalKind::Fault,
-                reason,
-            })?;
-            let request = tool::with_facts(&B::default(), request)?;
-            let answer = lower::lower(&B::default(), ctx_of(ctx), &request, &dir)?;
+            let (request, own_facts) = tool::with_facts(&B::default(), request)?;
+            let answer = lower::lower(&B::default(), ctx_of(ctx), &request, &own_facts)?;
             Ok(vec![answer.to_json()])
         })
     }
@@ -363,11 +361,21 @@ unsafe extern "C" fn card<B: Backend>(name: *const c_char, reply: *mut ObReply) 
     unsafe {
         guarded("card", reply, || {
             let name = text(name, "name")?;
-            let dir =
-                facts::facts_dir(None).map_err(|reason| facts::Failed::Card(reason).refusal())?;
-            let card =
-                facts::shipped_card(&B::default(), &dir, name).map_err(facts::Failed::refusal)?;
+            let card = facts::shipped_card(&B::default(), name).map_err(facts::Failed::refusal)?;
             Ok(vec![card])
+        })
+    }
+}
+
+/// The library's writer record, as its wing states it: the text the facts answer holds as its member `writer`.
+///
+/// # Safety
+/// `reply` as [`guarded`] takes it.
+unsafe extern "C" fn writer<B: Backend>(reply: *mut ObReply) -> i32 {
+    // SAFETY: as the caller states.
+    unsafe {
+        guarded("writer", reply, || {
+            Ok(vec![B::default().writer().facts()?.to_text()])
         })
     }
 }
@@ -453,8 +461,8 @@ fn json_text(value: &Json, out: &mut String) {
     }
 }
 
-/// The text of the set from the merged answers of its kernels, in order (a JSON list): every unit's meta, and how many units
-/// each answer holds.
+/// The text of the set of the library file from the merged answers of its kernels, in order (a JSON list): every unit's meta, and how
+/// many units each answer holds.
 fn set_text_of(answers: &str) -> Result<String, Refusal> {
     let answers = Contract::parse(answers)?.0;
     let (mut metas, mut counts) = (Vec::new(), Vec::new());
@@ -516,7 +524,8 @@ unsafe extern "C" fn link<B: Backend>(
     }
 }
 
-/// Publishes a build: the record crate's publish writes the build into `folder` and answers its record.
+/// Publishes a build: the record crate's publish writes the build into its place under the root `folder` names and answers its
+/// record with the place.
 ///
 /// # Safety
 /// `inputs` holds `inputs_len` bytes, `folder` is NULL or NUL-terminated; `reply` as [`guarded`] takes it.
@@ -582,33 +591,13 @@ unsafe extern "C" fn raise<B: Backend>(
     // SAFETY: as the caller states.
     unsafe {
         guarded("raise", reply, || {
-            Ok(vec![crate::raise::raise(
-                &B::default(),
-                bytes(request, request_len, "request")?,
-            )?])
+            Ok(vec![B::default().raise(bytes(
+                request,
+                request_len,
+                "request",
+            )?)?])
         })
     }
-}
-
-/// The correction planes of a kernel from their JSON text: an array of [correction plane, plane it corrects] pairs.
-fn correction_pairs(text: &str) -> Result<Vec<(String, String)>, Refusal> {
-    let pair = |item: &Json| match item.arr() {
-        [correction, corrected] => correction
-            .str()
-            .zip(corrected.str())
-            .map(|(a, b)| (a.to_string(), b.to_string())),
-        _ => None,
-    };
-    Contract::parse(text)?
-        .0
-        .arr()
-        .iter()
-        .map(|item| {
-            pair(item).ok_or_else(|| {
-                bad("companions: a pair of two texts, [correction plane, plane it corrects]")
-            })
-        })
-        .collect()
 }
 
 /// The author-form C++ text of the kernel whose statements are `roots`, nodes of the context.
@@ -638,16 +627,11 @@ unsafe extern "C" fn author(
             };
             let name = text(name, "name")?;
             let companions = bytes(companions, companions_len, "companions")?;
-            let companions = if companions.is_empty() {
-                vec![]
-            } else {
-                correction_pairs(companions)?
-            };
-            Ok(vec![aether_writers::author::kernel_text(
-                ctx_of(ctx).cast(),
+            Ok(vec![crate::writer_core::author_text(
+                lower::door_ctx(ctx_of(ctx)),
                 nodes,
                 name,
-                &companions,
+                companions,
             )?])
         })
     }
@@ -684,6 +668,7 @@ pub fn table<B: Backend>() -> ObTable {
         raise: raise::<B>,
         author,
         publish,
+        writer: writer::<B>,
     }
 }
 
@@ -783,13 +768,18 @@ mod tests {
         let work = dir.join("work").display().to_string();
         let inputs = CString::new(PUBLISH_INPUTS.replace("{work}", &work)).unwrap();
         let folder = dir.join("builds").join("c3".repeat(32));
-        let at = CString::new(folder.display().to_string()).unwrap();
+        let at = CString::new(dir.display().to_string()).unwrap();
         let (status, code, text) =
             published_through_the_table(inputs.as_ptr(), inputs.as_bytes().len(), &at);
         assert_eq!((status, code.as_str()), (RX_OK, ""));
+        let record = std::fs::read_to_string(folder.join("published.json")).unwrap();
         assert_eq!(
             text,
-            std::fs::read_to_string(folder.join("published.json")).unwrap()
+            format!(
+                r#"{},"place":"{}"}}"#,
+                &record[..record.len() - 1],
+                folder.display()
+            )
         );
         assert!(text.starts_with(&format!(r#"{{"key":"{}""#, "c3".repeat(32))));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -802,7 +792,7 @@ mod tests {
         assert_eq!((status, code.as_str()), (RX_REFUSED, "bad_request"));
         assert_eq!(
             text,
-            "the publish inputs' name is absent or of another kind"
+            "the publish inputs' where is absent or of another kind"
         );
     }
 
@@ -812,7 +802,7 @@ mod tests {
         let work = dir.join("work").display().to_string();
         let inputs = CString::new(PUBLISH_INPUTS.replace("{work}", &work)).unwrap();
         let folder = dir.join("builds").join("c3".repeat(32));
-        let at = CString::new(folder.display().to_string()).unwrap();
+        let at = CString::new(dir.display().to_string()).unwrap();
         let cut = inputs.as_bytes().len() - 1;
         let (status, code, _) = published_through_the_table(inputs.as_ptr(), cut, &at);
         assert_eq!((status, code.as_str()), (RX_REFUSED, "bad_request"));

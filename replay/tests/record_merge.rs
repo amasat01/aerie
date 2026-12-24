@@ -5,18 +5,19 @@
 //! the order the answers are handed over in.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod merge_input;
+mod pins;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
-use aether_writers::contract::types::Target;
+use aerie_lowering::lower::unit_meta::TargetRecord;
+use aerie_replay::Target;
 
 /// The answers of the two libraries to the call, device first.
 fn both(call: &typed::Call) -> (KernelAnswer, KernelAnswer) {
-    let mut lead = typed::request_for(call, Target::Device, &[], false);
-    lead.companions = vec![Target::Host];
+    let lead = typed::request_for(call, Target::Device, false);
     let device =
         typed::run(call, &lead).unwrap_or_else(|why| panic!("{}: device: {why}", call.name));
-    let mut beside = typed::request_for(call, Target::Host, &[], false);
-    beside.peer = Some((Target::Device, device.peer.clone().expect("a record")));
+    let mut beside = typed::request_for(call, Target::Host, false);
+    beside.peer = Some(("cuda".into(), device.peer.clone().expect("a record")));
     let host = typed::run(call, &beside).unwrap_or_else(|why| panic!("{}: host: {why}", call.name));
     (device, host)
 }
@@ -45,7 +46,7 @@ fn every_call_of_the_fixture_merges_for_any_order_of_answers() {
             call.name
         );
         let merged = KernelAnswer::from_json(&merged).expect("the merged answer reads");
-        let alone = typed::lowered(call, &[], false);
+        let alone = typed::lowered(call, false);
         assert_eq!(merged.units.len(), alone.units.len(), "{}", call.name);
         for (unit, (d, h)) in merged
             .units
@@ -58,26 +59,42 @@ fn every_call_of_the_fixture_merges_for_any_order_of_answers() {
             };
             assert_eq!(*name, h.meta.name, "{}", call.name);
             assert_eq!(*name, d.meta.name, "{}", call.name);
-            // a unit with no text (a source unit) has no record of any target; the others are in the plan's order
-            let wanted: &[&str] = if d.texts.is_empty() && h.texts.is_empty() {
-                &[]
+            // a unit with no text (a source unit) has a record of a target only to state the plan that library
+            // lowers it to; the others have a record of each target, in the plan's order
+            let silent = d.texts.is_empty() && h.texts.is_empty();
+            let wanted: &[&str] = if silent { &[] } else { &order };
+            if silent {
+                assert!(
+                    unit.meta.targets.iter().all(|r| r.plan.is_some()),
+                    "{}: {name}: a record of a unit with no text states a plan",
+                    call.name
+                );
             } else {
-                &order
-            };
-            assert_eq!(ids(&unit.meta.targets), wanted, "{}: {name}", call.name);
-            // each library's own record survives the join as it was stated
-            assert_eq!(
-                unit.meta.record("cuda"),
-                d.meta.record("cuda"),
-                "{}: {name}",
-                call.name
-            );
-            assert_eq!(
-                unit.meta.record("host"),
-                h.meta.record("host"),
-                "{}: {name}",
-                call.name
-            );
+                assert_eq!(ids(&unit.meta.targets), wanted, "{}: {name}", call.name);
+            }
+            // each library's own record survives the join as it was stated, with its plan when the library lowers the unit
+            // differently from the unit's own meta
+            for (key, own) in [("cuda", &d.meta), ("host", &h.meta)] {
+                let mut joined = unit.meta.record(key).cloned();
+                let plan = joined.as_mut().and_then(|record| record.plan.take());
+                if silent {
+                    // only the plan is stated
+                    if let Some(record) = joined {
+                        assert_eq!(
+                            record,
+                            TargetRecord {
+                                key: key.into(),
+                                ..TargetRecord::default()
+                            }
+                        );
+                    }
+                } else {
+                    assert_eq!(joined.as_ref(), own.record(key), "{}: {name}", call.name);
+                }
+                if let Some(plan) = plan {
+                    assert_eq!(plan, own.plan(), "{}: {name}: the plan of {key}", call.name);
+                }
+            }
             let keys: Vec<&str> = unit.texts.iter().map(|t| t.key.as_str()).collect();
             assert_eq!(keys, wanted, "{}: {name}", call.name);
         }
@@ -137,16 +154,16 @@ fn a_merge_of_answers_that_cannot_be_one_is_refused_by_name() {
     empty.units.clear();
     let nameless = over(&[&d_text, &empty.to_json()]);
     assert!(nameless.contains("target \"\""), "{nameless}");
-    // answers that hold different numbers of units do not join
+    // a unit one answer lists that is no stage of a unit both list does not join
     let many = typed::calls()
         .into_iter()
         .map(|call| both(&call))
         .find(|(_, host)| host.units.len() > 1)
         .expect("a call with several units");
     let mut short = many.1.clone();
-    short.units.pop();
+    short.units.last_mut().unwrap().meta.name = "stranger".into();
     let uneven = over(&[&many.0.to_json(), &short.to_json()]);
-    assert!(uneven.contains("units"), "{uneven}");
+    assert!(uneven.contains("stranger"), "{uneven}");
     // a unit whose records name one target twice is refused whatever the order of the answers
     let mut relabelled = host.clone();
     for unit in &mut relabelled.units {
@@ -164,22 +181,18 @@ fn a_merge_of_answers_that_cannot_be_one_is_refused_by_name() {
 
 /// The digests of the unit texts the fixture's calls lowered to before the records were keyed by target id, one line per text:
 /// the call, the unit's place in the answer, the text's place in the unit, and the SHA-256 of the text.
-const TEXT_DIGESTS: &str = include_str!("data/unit_text_digests.txt");
+const TEXT_DIGESTS: &str = "unit_text_digests.txt";
 
 #[test]
 fn the_texts_of_every_call_of_the_fixture_are_the_ones_the_earlier_records_wrote() {
     let mut found = vec![];
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], false);
+        let answer = typed::lowered(&call, false);
         for (unit, held) in answer.units.iter().enumerate() {
             for (text, one) in held.texts.iter().enumerate() {
-                let digest = rcore::sha256::hex(one.text.as_bytes());
-                found.push(format!("{}.{unit}.{text} {digest}", call.name));
+                found.push((format!("{}.{unit}.{text}", call.name), one.text.clone()));
             }
         }
     }
-    let mut wanted: Vec<&str> = TEXT_DIGESTS.lines().collect();
-    wanted.sort_unstable();
-    found.sort_unstable();
-    assert_eq!(found, wanted);
+    pins::pinned(TEXT_DIGESTS, &pins::lines(found));
 }

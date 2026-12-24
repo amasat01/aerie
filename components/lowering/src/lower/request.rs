@@ -4,21 +4,25 @@
 //! records its kernels.
 use super::derived::DerivedKernel;
 use super::request_members::{
-    build_read, derivative_read, lanes_read, plane_facts_agree, reads_first_read, run_stores_read,
-    slots_stated_once,
+    build_read, derivative_read, lanes_read, plane_facts_agree, reads_first_read, refine_read,
+    run_stores_read, slots_stated_once,
 };
-pub use super::request_members::{BuildAsk, DerivativeTag, FusedLane, PlaneFacts, PlaneGroup};
+pub use super::request_members::{
+    BuildAsk, DerivativeTag, FusedLane, PlaneFacts, PlaneGroup, RefinePlanes,
+};
 use super::unit_meta::{Contraction, DispatchCosts, PeerRecord, StepsPair, UnitMeta, Wire};
 use crate::facts;
 use aerie_record::description::Description;
-use aether_writers::contract::types::{
-    Access, Dtype, FoldForm, Guard, MapBits, Role, Scalar, SinkPolicy, Target, ThreadBox,
+use aether_contract::answer::RowPlane;
+use aether_contract::answer::{CompanionFact, Facts, StepFacts, TeamAnswer};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, unknown, Refusal};
+use aether_contract::types::{
+    Access, Dtype, FoldForm, Guard, MapBits, Role, Scalar, SinkPolicy, ThreadBox,
 };
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, unknown, Refusal};
-use aether_writers::unit::sums::RowPlane;
-use aether_writers::unit::{CompanionFact, Facts, StepFacts};
+use aether_contract::wing::{Emulated, EMULATED};
 use raptor_wings::blocks::LinalgForm;
+use rcore::integers::{self, IndexWidth};
 use std::fmt::Debug;
 
 /// A slot the caller declares for a kernel's walk: the role and name the slot is keyed on and its type.
@@ -35,12 +39,12 @@ pub struct DeclaredSlot {
     /// The type's tag, when it has one.
     pub tag: Option<String>,
     /// The axes of a plane the slot declares, in storage order (empty for a plane declared without axes).
-    pub axes: Vec<LaneAxis>,
+    pub axes: Vec<SampleAxis>,
     /// Whether the slot is a written plane the runtime zeroes before the run.
     pub zeroed: bool,
     /// The plane this slot counts the appends into, when it is the one-element count of an appended plane.
     pub counts: Option<String>,
-    /// The plane this slot ranks, when it is the plane of winner lanes of a minimum or maximum taken in lane order.
+    /// The plane this slot ranks, when it is the plane of winner samples of a minimum or maximum taken in sample order.
     pub winner_of: Option<String>,
     /// The plane this slot holds the correction of, when it is the companion plane of a compensated accumulate or of a sum over
     /// samples.
@@ -48,7 +52,7 @@ pub struct DeclaredSlot {
     /// The plane whose extents this slot takes, when the run makes the slot itself: a scratch plane the kernel writes and
     /// reads in its own launches and no caller binds.
     pub like: Option<String>,
-    /// What the slot's plane states for a binder only (sorted, notes, group, refine role).
+    /// What the slot's plane states for a binder only (sorted, notes, group).
     pub facts: PlaneFacts,
 }
 
@@ -78,12 +82,12 @@ pub enum Body {
     Fused(Vec<Member>),
 }
 
-/// A set of lanes the caller builds: the launch runs lane `map[t]` for launch lane `t`, or lane `t` itself for a prefix.
+/// A set of samples the caller builds: the launch runs sample `map[t]` for launch sample `t`, or sample `t` itself for a prefix.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IndexSet {
     /// The word size of the map.
     pub bits: MapBits,
-    /// Whether the set is the first lanes up to a count, with no map.
+    /// Whether the set is the first samples up to a count, with no map.
     pub prefix: bool,
 }
 
@@ -98,8 +102,8 @@ pub struct RequestKind {
     /// caller. A set a caller asks for is built from the caller's mask and follows it; the runtime's has no mask to follow. The
     /// lowering sets it on the sweep's request alone: a request cannot state it.
     pub runtime_set: bool,
-    /// The index set of lanes the kind declares, when it does.
-    pub lanes: Option<IndexSet>,
+    /// The index set of samples the kind declares, when it does.
+    pub samples: Option<IndexSet>,
     /// How the sinks are summed.
     pub sink: SinkPolicy,
 }
@@ -113,7 +117,7 @@ pub enum WideForm {
     Auto,
     /// Each thread keeps its wide values.
     Thread,
-    /// A warp holds each lane's wide values.
+    /// A warp holds each sample's wide values.
     Team,
 }
 
@@ -124,9 +128,9 @@ pub struct Settings {
     pub fold_form: FoldForm,
     /// How wide values are held.
     pub wide_form: WideForm,
-    /// How the linear algebra of a lane is held: block sums kept for a team of threads, or written per entry.
+    /// How the linear algebra of a sample is held: block sums kept for a team of threads, or written per entry.
     pub linalg_form: LinalgForm,
-    /// Whether a keyed accumulate is routed to the ordered stages. A banded build routes whatever this says; for the other scalars it
+    /// Whether a keyed accumulate is routed to the ordered stages. An emulated build routes as its precision's sums are routed; for the other precisions it
     /// is as stated.
     pub route_to_ordered: bool,
     /// The launch bounds a device kernel states.
@@ -151,9 +155,9 @@ pub struct Settings {
     pub fast_entries: bool,
 }
 
-/// One axis the caller declares: its label and extent, each when it has one (a runtime axis has no extent).
+/// One axis of the sample space the caller declares: its label and extent, each when it has one (a runtime axis has no extent).
 #[derive(Debug, Clone, PartialEq)]
-pub struct LaneAxis {
+pub struct SampleAxis {
     /// The axis's label.
     pub label: Option<String>,
     /// The axis's extent, at least 1.
@@ -225,9 +229,9 @@ pub struct KernelRequest {
     /// The kernel's name.
     pub name: String,
     /// The scalar type.
-    pub scalar: Scalar,
-    /// The targets the bundle is built for.
-    pub targets: Vec<Target>,
+    pub precision: Scalar,
+    /// The id of the target the request is for: the one the library serves (`Backend::target_id`).
+    pub target: String,
     /// The kernel's kind.
     pub kind: RequestKind,
     /// The kernel's body.
@@ -246,35 +250,30 @@ pub struct KernelRequest {
     pub image_format: Option<String>,
     /// The steps of one launch, when the kernel finishes samples and the caller declares them.
     pub steps: Option<Steps>,
-    /// The kernel's lane axes.
-    pub lane_space: Vec<LaneAxis>,
-    /// The parameter planes the caller declares shared: one value for every lane.
+    /// The axes of the kernel's samples, in order.
+    pub sample_space: Vec<SampleAxis>,
+    /// The parameter planes the caller declares shared: one value for every sample.
     pub shared: Vec<String>,
-    /// The kernel's broadcast pattern: for a matrix plane or a table the kernel reads at lane indices, whether it varies along each lane
+    /// The kernel's broadcast pattern: for a matrix plane or a table the kernel reads at sample indices, whether it varies along each sample
     /// axis.
     pub broadcast: Vec<(String, Vec<bool>)>,
     /// The payload of each broadcast table: the extents of the table's own leading dimensions (none for a table of scalars), stated by
     /// the caller for the planes that are tables. A table with a pattern and no payload here is read as it always was.
     pub table_payloads: Vec<(String, Vec<i64>)>,
-    /// The data documents the request is lowered under in place of the library's files, by name (see `facts::CARD_NAMES`), each
-    /// the whole text of the document.
-    pub cards: Vec<(String, String)>,
-    /// The answer of the facts entry for each target of the request, passed back as it was given.
-    pub facts: Vec<(Target, String)>,
-    /// The machine answer of the library's own target, as its machine entry answered it (text), handed on unread into the build
-    /// asks; a request lowered from recorded facts alone states none, and its answer then makes no build.
-    pub machine: Option<String>,
+    /// The facts answer of the library for the request's target: no member of the request text, the door derives it from `machine`
+    /// (a replay tool states the one it recorded) and hands it to the lowering beside the text.
+    pub facts: String,
+    /// The machine answer of the library's own target (`{key, stated, tools_absent}`), as its machine entry answered it, handed on
+    /// unread into the build asks; a request lowered from recorded facts alone states none, and its answer then makes no build.
+    pub machine: Option<Json>,
     /// Whether the first kernel's host texts carry the self-check exports block. A set of kernels built into one host library asks
     /// every kernel with false and takes the block once from the set text; a text that is compiled alone asks with true. A device
     /// text always keeps its block (each device unit's image is a module of its own, and its layout self-check reads the block).
     /// No other part of any text changes.
     pub exports_block: bool,
-    /// The targets of the build that other libraries serve: the caller lists the request names of the other libraries of the build
-    /// (a library never lists its own target).
-    pub companions: Vec<Target>,
-    /// The record the leading library of the build answered with, keyed by the target it serves, handed in unread: the cut and the
-    /// numbers this library lowers to.
-    pub peer: Option<(Target, PeerRecord)>,
+    /// The record the leading library of the build answered with, under the id of the target it serves, handed in unread: the cut
+    /// and the numbers this library lowers to.
+    pub peer: Option<(String, PeerRecord)>,
     /// Kernel names the runtime reserves for its own units; a kernel or a derived kernel named after one is refused.
     pub reserved_names: Vec<String>,
     /// Every derived plane of the kernel and the plane it is derived from.
@@ -283,8 +282,14 @@ pub struct KernelRequest {
     pub derivative: Option<DerivativeTag>,
     /// The planes the kernel reads before it writes them, sorted.
     pub reads_first: Vec<String>,
+    /// The index width the kernel states, when the front end states one: the width of its sample index, of the address type its
+    /// units are compiled with and of the planes that hold a sample number. A derived kernel takes its primal's. Every record the
+    /// backend writes reads the width through [`KernelRequest::kernel_index_width`].
+    pub index_width: Option<IndexWidth>,
     /// The planes the kernel stores once for the whole run (a parameter's gradient): no sample owns them; sorted.
     pub run_stores: Vec<String>,
+    /// The planes of the refine entry, when the kernel declares a time step.
+    pub refine: Option<RefinePlanes>,
     /// The lanes of a fused entry.
     pub lanes: Vec<FusedLane>,
     /// What the build asks copy from the request.
@@ -294,8 +299,6 @@ pub struct KernelRequest {
 /// The text a unit has for one target, with the facts the caller reads back.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TargetText {
-    /// The target the text is for.
-    pub target: Target,
     /// The id of the target, as the library that serves it states it; the key of the unit's record for the target.
     pub key: String,
     /// The whole translation-unit text.
@@ -304,9 +307,9 @@ pub struct TargetText {
     pub body: String,
     /// The entry function's name.
     pub entry: String,
-    /// The scalar mode's id.
-    pub mode: String,
-    /// Whether the lane loop runs its lanes side by side.
+    /// The precision's id: `float64`, `float32` or `emulated`.
+    pub precision: String,
+    /// Whether the sample loop runs its samples side by side.
     pub vectorised: bool,
     /// The thread box, when the unit has one with an axis.
     pub thread_box: Option<ThreadBox>,
@@ -314,19 +317,74 @@ pub struct TargetText {
     pub facts: Facts,
 }
 
-/// The peer member of a request: one record under the name of the library that answered it.
-fn peer_read(json: &Json) -> Result<(Target, PeerRecord), Refusal> {
+/// The peer member of a request: one record under the id of the target the leading library serves.
+fn peer_read(json: &Json) -> Result<(String, PeerRecord), Refusal> {
     let Json::Obj(members) = json else {
         return Err(wrong("peer", "not an object"));
     };
     let [(leader, record)] = members.as_slice() else {
         return Err(wrong("peer", "names not exactly one library"));
     };
-    let target = target_of(leader, "peer")?;
-    Ok((target, PeerRecord::get(Some(record), "peer")?))
+    Ok((leader.clone(), PeerRecord::get(Some(record), "peer")?))
 }
 
+/// The stated property `name` of the writer record `record` of the library that serves `id`.
+fn property(record: &Json, id: &str, name: &str) -> Result<bool, Refusal> {
+    match record.get(name) {
+        Some(Json::Bool(value)) => Ok(*value),
+        _ => Err(bad(format!("the writer record of {id} states no {name}"))),
+    }
+}
+
+/// The number the writer record `record` of `id` states as `name`.
+fn count(record: &Json, id: &str, name: &str) -> Result<u32, Refusal> {
+    match record.get(name) {
+        Some(Json::Num(text)) => text
+            .parse()
+            .map_err(|_| bad(format!("the writer record of {id} states {name} as {text}"))),
+        _ => Err(bad(format!("the writer record of {id} states no {name}"))),
+    }
+}
+
+/// The facts of the emulated precision the writer record `record` of `id` states: the widths of what its planes store, whether a
+/// partial carries its compensation and whether its sums take the ordered route. No fact names how the precision is emulated.
+fn emulated_facts(record: &Json, id: &str) -> Result<Emulated, Refusal> {
+    Ok(Emulated {
+        cell_bytes: count(record, id, "cell_bytes")?,
+        partial_bytes: count(record, id, "partial_bytes")?,
+        partial_compensated: property(record, id, "partial_compensated")?,
+        sums_ordered: property(record, id, "sums_ordered")?,
+    })
+}
+
+/// The facts of the emulated precision the writer record `record` of `id` states, which are those aether states for it in this build:
+/// a library written against another cell would cost its placement by another width than the lowering does.
+fn held_emulated(record: &Json, id: &str) -> Result<Emulated, Refusal> {
+    let stated = emulated_facts(record, id)?;
+    if stated != EMULATED {
+        return Err(bad(format!(
+            "the writer record of {id} states the emulated precision as {stated:?}, the build holds {EMULATED:?}"
+        )));
+    }
+    Ok(stated)
+}
+
+/// The index width of a kernel that states none: such a kernel runs at most 2^31 - 1 samples.
+const UNSTATED_INDEX_BITS: i64 = 32;
+
 impl KernelRequest {
+    /// The kernel's index width: the one it states, else 32 bits. The one place the width of a request is decided; its stage
+    /// facts, its walk declarations and the dtype of its planes that hold a sample number take it from here.
+    ///
+    /// # Errors
+    /// A refusal when the integer table has no index row of 32 bits, which a kernel that states no width takes.
+    pub fn kernel_index_width(&self) -> Result<IndexWidth, Refusal> {
+        match self.index_width {
+            Some(width) => Ok(width),
+            None => IndexWidth::of_bits(UNSTATED_INDEX_BITS).map_err(bad),
+        }
+    }
+
     /// The plane `plane` is the `kind` of, when the request states a relation of that kind for it.
     #[must_use]
     pub fn derived_from(&self, plane: &str, kind: RelationKind) -> Option<&str> {
@@ -336,21 +394,60 @@ impl KernelRequest {
             .map(|r| r.of.as_str())
     }
 
-    /// Whether the build this request belongs to has no target but `target`.
-    pub fn alone_on(&self, target: Target) -> bool {
-        self.targets == [target] && self.companions.is_empty() && self.peer.is_none()
+    /// What the writers of the build's libraries state, as the decisions over the whole build read them (writer-door 3.6): this
+    /// library's from its facts answer, every other library's from its record in `writers`.
+    ///
+    /// # Errors
+    /// Refuses a facts answer that states no writer, and a writer record without one of the properties read.
+    pub fn build_writers(&self) -> Result<BuildWriters, Refusal> {
+        let own = Contract::parse(self.own_facts()?)?.0;
+        let own = own
+            .get("writer")
+            .ok_or_else(|| bad("the facts answer states no writer"))?;
+        Ok(BuildWriters {
+            own_unit_image: property(own, &self.target, "unit_image")?,
+            own_warp_form: property(own, &self.target, "writes_warp_form")?,
+            own_sample_per_thread: property(own, &self.target, "sample_per_thread")?,
+            own_emulated: property(own, &self.target, "writes_emulated")?,
+            own_box_lanes_max: i64::from(count(own, &self.target, "box_lanes_max")?),
+            emulated: held_emulated(own, &self.target)?,
+        })
     }
 
-    /// Whether the build this request belongs to has a library for `target`: the request's own targets, the companions the caller
-    /// lists, or the leader whose record the request carries.
-    pub fn build_has(&self, target: Target) -> bool {
-        self.targets.contains(&target)
-            || self.companions.contains(&target)
-            || self
-                .peer
-                .as_ref()
-                .is_some_and(|(leader, _)| *leader == target)
+    /// The facts answer of the library for the request's target.
+    ///
+    /// # Errors
+    /// Refuses a request lowered without one.
+    pub fn own_facts(&self) -> Result<&str, Refusal> {
+        match self.facts.as_str() {
+            "" => Err(bad(format!(
+                "no facts answer for the target {}",
+                self.target
+            ))),
+            answer => Ok(answer),
+        }
     }
+}
+
+/// What the writers of a build state, as the decisions over the whole build read them.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four independent stated properties"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildWriters {
+    /// Each unit of this library's writer is a loadable module of its own and keeps its exports block.
+    pub own_unit_image: bool,
+    /// This library's writer writes the warp form.
+    pub own_warp_form: bool,
+    /// This library's writer writes one sample per thread.
+    pub own_sample_per_thread: bool,
+    /// This library's writer writes the emulated precision.
+    pub own_emulated: bool,
+    /// The most lanes of a thread box this library's writer holds in one box; 0 for a writer that holds none.
+    pub own_box_lanes_max: i64,
+    /// The facts of the emulated precision this library's writer states.
+    pub emulated: Emulated,
 }
 
 /// The facts of a text as a value.
@@ -393,11 +490,31 @@ fn written_facts(facts: &Facts) -> Json {
     ];
     for (key, name) in [
         ("persist_function", &facts.persist_function),
+        ("persist_gate", &facts.persist_gate),
         ("range_function", &facts.range_function),
+        ("range_gate", &facts.range_gate),
     ] {
         if let Some(name) = name {
             o.push((key.into(), Json::Str(name.clone())));
         }
+    }
+    if let Some(slot) = facts.fault_slot {
+        o.push(("fault_slot".into(), Json::Num(slot.to_string())));
+    }
+    if let Some(team) = &facts.team {
+        o.push((
+            "team".into(),
+            Json::Obj(
+                [
+                    ("block", team.block),
+                    ("threads", team.threads),
+                    ("lanes", team.lanes),
+                    ("warps", team.warps),
+                ]
+                .map(|(key, n)| (key.into(), Json::Num(n.to_string())))
+                .into(),
+            ),
+        ));
     }
     if let Some(step) = &facts.step {
         o.push((
@@ -463,6 +580,32 @@ fn read_written_facts(json: &Json, symbol: String) -> Result<Facts, Refusal> {
         .opt("range_function")
         .map(|j| text_of(j, "range_function"))
         .transpose()?;
+    let persist_gate = k
+        .opt("persist_gate")
+        .map(|j| text_of(j, "persist_gate"))
+        .transpose()?;
+    let range_gate = k
+        .opt("range_gate")
+        .map(|j| text_of(j, "range_gate"))
+        .transpose()?;
+    let fault_slot = k
+        .opt("fault_slot")
+        .map(|j| int_of(j, "fault_slot"))
+        .transpose()?;
+    let team = k
+        .opt("team")
+        .map(|j| {
+            let mut t = Keys::of(j, "team")?;
+            let found = TeamAnswer {
+                block: int_of(t.req("block")?, "block")?,
+                threads: int_of(t.req("threads")?, "threads")?,
+                lanes: int_of(t.req("lanes")?, "lanes")?,
+                warps: int_of(t.req("warps")?, "warps")?,
+            };
+            t.done()?;
+            Ok(found)
+        })
+        .transpose()?;
     k.done()?;
     Ok(Facts {
         symbol,
@@ -472,7 +615,23 @@ fn read_written_facts(json: &Json, symbol: String) -> Result<Facts, Refusal> {
         mix_planes,
         persist_function,
         range_function,
+        persist_gate,
+        range_gate,
+        fault_slot,
+        team,
     })
+}
+
+/// The launch a form only one target writes fixes: the threads of a block and the team of the block, stated in the record of the
+/// target whose library wrote the form and never in the cut the targets share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnForm {
+    /// The threads of one block.
+    pub block: i64,
+    /// The lanes one block serves.
+    pub lanes: i64,
+    /// The warps of one block when it serves a single lane.
+    pub warps: i64,
 }
 
 /// One unit of the answer: its text per target and its typed meta (which names it and holds its digest).
@@ -482,6 +641,9 @@ pub struct UnitAnswer {
     pub texts: Vec<TargetText>,
     /// The unit's meta.
     pub meta: UnitMeta,
+    /// What the library states of the form only its target writes, for the record of its target: read by the description as it is
+    /// filled and none in an answer.
+    pub own_form: Option<OwnForm>,
     /// The defines the unit's compile for a target needs, as `(target, define)` pairs: a text that gates code behind a macro the
     /// request's settings turn on. The caller hands them to that target's build.
     pub defines: Vec<(String, String)>,
@@ -498,9 +660,10 @@ pub struct UnitAnswer {
 pub struct KernelAnswer {
     /// The units.
     pub units: Vec<UnitAnswer>,
-    /// The C source of the meta.
+    /// The C source of the meta of the library that lowered the answer (in a merged answer, the leading library's). What a linked
+    /// file registers is the set text, made once for the file.
     pub meta_source: String,
-    /// Bytes of per-lane storage the kernel's body declares for its library results (a chain or a fused body: all its members
+    /// Bytes of per-sample storage the kernel's body declares for its library results (a chain or a fused body: all its members
     /// together), under the fold threshold and form the lowering decided its rolled sites with.
     pub working_set_bytes: i64,
     /// The name of the device card's wide class whose thresholds placed the kernel's wide values: the class nearest the
@@ -524,8 +687,10 @@ pub struct KernelAnswer {
 /// One build of the merged answer: the backend that builds, the unit and the ask it is handed, unread by the caller.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildCall {
-    /// The backend that builds.
+    /// The machine name of the backend that builds.
     pub aerie: String,
+    /// The same backend as a user reads it.
+    pub backend: String,
     /// The unit's name.
     pub unit: String,
     /// The input of the backend's build entry.
@@ -578,27 +743,6 @@ impl UnitSet {
     }
 }
 
-/// The word a request uses for a kind of target: the one spelling [`target_of`] reads back.
-pub fn target_word(target: Target) -> &'static str {
-    match target {
-        Target::Host => "Host",
-        Target::Device => "Device",
-    }
-}
-
-/// The kind of target a request names (`Host` or `Device`), refused by name when it is neither.
-fn target_of(name: &str, what: &str) -> Result<Target, Refusal> {
-    [Target::Host, Target::Device]
-        .into_iter()
-        .find(|kind| target_word(*kind) == name)
-        .ok_or_else(|| unknown(format!("member {name} of {what}")))
-}
-
-/// The kind of target the member `key` of a request names.
-fn target_member(json: &Json, key: &str) -> Result<Target, Refusal> {
-    target_of(json.str().ok_or_else(|| wrong(key, "not a name"))?, key)
-}
-
 /// The members of a closed set, read by their names.
 fn pick<T: Debug + Copy>(all: &[T], name: &str, what: &str) -> Result<T, Refusal> {
     all.iter()
@@ -608,17 +752,38 @@ fn pick<T: Debug + Copy>(all: &[T], name: &str, what: &str) -> Result<T, Refusal
 }
 
 /// The members of each closed set a request names, in declaration order.
-pub const SCALARS: [Scalar; 3] = [Scalar::Float64, Scalar::Float32, Scalar::Banded];
-/// The element types.
-pub const DTYPES: [Dtype; 7] = [
-    Dtype::F64,
-    Dtype::F32,
-    Dtype::I32,
-    Dtype::I64,
-    Dtype::Int32,
-    Dtype::Uint32,
-    Dtype::Bool,
-];
+pub const SCALARS: [Scalar; 3] = [Scalar::Float64, Scalar::Float32, Scalar::Emulated];
+/// The element type the IR names `name`: a real, `bool`, or a row of the integer table (`integers::of`); `None` for any other name.
+#[must_use]
+pub fn dtype_named(name: &str) -> Option<Dtype> {
+    match name {
+        "f64" => Some(Dtype::F64),
+        "f32" => Some(Dtype::F32),
+        "bool" => Some(Dtype::Bool),
+        _ => integers::of(name).map(|row| Dtype::integer(row.dtype)),
+    }
+}
+
+/// The request's spelling of an element type: the IR's name with its first letter in capitals (`F64`, `I32`, `Uint64`), as the
+/// other closed sets are spelled.
+fn dtype_word(dtype: &Dtype) -> Json {
+    let name = dtype.name();
+    let mut letters = name.chars();
+    Json::Str(letters.next().map_or_else(String::new, |first| {
+        first.to_ascii_uppercase().to_string() + letters.as_str()
+    }))
+}
+
+/// Reads an element type by its request spelling; a word that names no element type is refused naming it.
+fn dtype_of(json: &Json, key: &str) -> Result<Dtype, Refusal> {
+    let word = json.str().ok_or_else(|| wrong(key, "not a name"))?;
+    let mut letters = word.chars();
+    letters
+        .next()
+        .filter(char::is_ascii_uppercase)
+        .and_then(|first| dtype_named(&(first.to_ascii_lowercase().to_string() + letters.as_str())))
+        .ok_or_else(|| unknown(format!("member {word} of {key}")))
+}
 /// The slot roles.
 pub const ROLES: [Role; 9] = [
     Role::Mutable,
@@ -733,20 +898,12 @@ pub(super) fn member_of<T: Debug + Copy>(all: &[T], json: &Json, key: &str) -> R
 /// request need not repeat; a request that states them anyway must state the same names, and one that disagrees is refused naming
 /// the first name it differs by. A request with no machine answer, or a machine that states none, keeps the request's own.
 fn reserved_names(
-    machine: Option<&str>,
+    machine: Option<&Json>,
     stated: Option<Vec<String>>,
 ) -> Result<Vec<String>, Refusal> {
-    let Some(machine) = machine else {
+    let Some(answer) = machine else {
         return Ok(stated.unwrap_or_default());
     };
-    let answer = Contract::parse(machine)
-        .map_err(|why| {
-            bad(format!(
-                "request key machine: not a JSON answer ({})",
-                why.reason
-            ))
-        })?
-        .0;
     let Some(list) = answer.get("stated").and_then(|s| s.get("reserved_names")) else {
         return Ok(stated.unwrap_or_default());
     };
@@ -800,35 +957,14 @@ fn relations_read(json: &Json) -> Result<Vec<Relation>, Refusal> {
     Ok(rows)
 }
 
-/// The facts answers of a request, one per target named.
-fn facts_read(json: &Json) -> Result<Vec<(Target, String)>, Refusal> {
-    let Json::Obj(items) = json else {
-        return Err(wrong("facts", "not an object"));
-    };
-    let answers: Vec<(Target, String)> = items
-        .iter()
-        .map(|(name, answer)| Ok((target_of(name, "facts")?, text_of(answer, "facts")?)))
-        .collect::<Result<_, Refusal>>()?;
-    let targets = answers.iter().map(|(target, _)| *target).collect();
-    distinct("facts", targets)?;
-    Ok(answers)
-}
-
-/// Refuses a list that names one target twice: a build lowers each target once, and a second entry would be lowered, merged and
-/// built as a second copy.
-fn distinct(key: &str, targets: Vec<Target>) -> Result<Vec<Target>, Refusal> {
-    match targets
-        .iter()
-        .enumerate()
-        .find(|&(at, target)| targets[..at].contains(target))
-    {
-        Some((_, twice)) => Err(bad(format!(
-            "request key {key}: the target {} is named twice",
-            target_word(*twice)
-        ))),
-        None => Ok(targets),
+/// The machine answer of a request: an object, the one the library's machine entry answered.
+fn machine_read(json: &Json) -> Result<Json, Refusal> {
+    match json {
+        Json::Obj(_) => Ok(json.clone()),
+        _ => Err(wrong("machine", "not the object of a machine answer")),
     }
 }
+
 /// The name of a kernel, which states its units: an empty one names none.
 fn kernel_name(json: &Json) -> Result<String, Refusal> {
     match text_of(json, "name")? {
@@ -882,12 +1018,12 @@ impl DeclaredSlot {
         let slot = DeclaredSlot {
             role: member_of(&ROLES, keys.req("role")?, "role")?,
             name: text_of(keys.req("name")?, "name")?,
-            dtype: member_of(&DTYPES, keys.req("dtype")?, "dtype")?,
+            dtype: dtype_of(keys.req("dtype")?, "dtype")?,
             shape: list_of(keys.req("shape")?, "shape", |n| int_of(n, "shape"))?,
             tag: keys.opt("tag").map(|t| text_of(t, "tag")).transpose()?,
             axes: keys
                 .opt("axes")
-                .map(|a| list_of(a, "axes", LaneAxis::read))
+                .map(|a| list_of(a, "axes", SampleAxis::read))
                 .transpose()?
                 .unwrap_or_default(),
             zeroed: keys
@@ -916,7 +1052,6 @@ impl DeclaredSlot {
             keys.opt("sorted"),
             keys.opt("notes"),
             keys.opt("group"),
-            keys.opt("refine"),
         )?;
         if facts.sorted && slot.tag.as_deref() != Some("index") {
             return Err(bad(format!(
@@ -938,7 +1073,7 @@ impl DeclaredSlot {
         let mut o = vec![
             ("role".into(), name_of(&self.role)),
             ("name".into(), Json::Str(self.name.clone())),
-            ("dtype".into(), name_of(&self.dtype)),
+            ("dtype".into(), dtype_word(&self.dtype)),
             ("shape".into(), ints(&self.shape)),
         ];
         if let Some(tag) = &self.tag {
@@ -947,7 +1082,7 @@ impl DeclaredSlot {
         if !self.axes.is_empty() {
             o.push((
                 "axes".into(),
-                Json::Arr(self.axes.iter().map(LaneAxis::write).collect()),
+                Json::Arr(self.axes.iter().map(SampleAxis::write).collect()),
             ))
         }
         if self.zeroed {
@@ -983,11 +1118,11 @@ pub(super) fn texts(values: &[String]) -> Json {
     Json::Arr(values.iter().map(|s| Json::Str(s.clone())).collect())
 }
 
-impl LaneAxis {
+impl SampleAxis {
     /// Reads an axis: both keys are optional, and an extent is at least 1.
-    fn read(json: &Json) -> Result<LaneAxis, Refusal> {
+    fn read(json: &Json) -> Result<SampleAxis, Refusal> {
         let mut keys = Keys::of(json, "axis")?;
-        let axis = LaneAxis {
+        let axis = SampleAxis {
             label: keys.opt("label").map(|l| text_of(l, "label")).transpose()?,
             extent: keys
                 .opt("extent")
@@ -1011,6 +1146,15 @@ impl LaneAxis {
         }
         Json::Obj(o)
     }
+}
+
+/// The index width a request states: a width of the integer table's index rows (32 or 64 bits), any other value refused naming
+/// the widths the table has.
+fn index_width_read(json: &Json) -> Result<IndexWidth, Refusal> {
+    let bits = json
+        .int()
+        .ok_or_else(|| wrong("index_width", "not an integer"))?;
+    IndexWidth::of_bits(bits).map_err(|why| wrong("index_width", &why))
 }
 
 /// The steps a request declares from its two keys: a count or `"auto"` (which needs `steps_max`), and the cap that only an auto
@@ -1077,7 +1221,7 @@ impl Member {
 }
 
 /// Reads the members of a request that belong to one kernel's own lowering (its kind, single step, group, planes, settings, steps,
-/// lane axes, sink axes, shared planes and broadcast pattern) into `into`, each left as it is when the request does not state it.
+/// sample axes, sink axes, shared planes and broadcast pattern) into `into`, each left as it is when the request does not state it.
 /// The kernel and each of its derived kernels are read by this one function.
 pub(super) fn read_part(keys: &mut Keys, into: &mut KernelRequest) -> Result<(), Refusal> {
     if let Some(kind) = keys.opt("kind") {
@@ -1110,8 +1254,8 @@ pub(super) fn read_part(keys: &mut Keys, into: &mut KernelRequest) -> Result<(),
     if steps.is_some() || max.is_some() {
         into.steps = steps_read(steps, max)?;
     }
-    if let Some(l) = keys.opt("lane_space") {
-        into.lane_space = list_of(l, "lane_space", LaneAxis::read)?;
+    if let Some(l) = keys.opt("sample_space") {
+        into.sample_space = list_of(l, "sample_space", SampleAxis::read)?;
     }
     if let Some(l) = keys.opt("shared") {
         into.shared = list_of(l, "shared", |n| text_of(n, "shared"))?;
@@ -1211,7 +1355,7 @@ impl Body {
 impl IndexSet {
     /// Reads an index set.
     fn read(json: &Json) -> Result<IndexSet, Refusal> {
-        let mut keys = Keys::of(json, "lanes")?;
+        let mut keys = Keys::of(json, "samples")?;
         let bits = match int_of(keys.req("bits")?, "bits")? {
             32 => MapBits::B32,
             64 => MapBits::B64,
@@ -1254,7 +1398,7 @@ impl RequestKind {
             guard,
             active_set: flag_of(keys.req("active_set")?, "active_set")?,
             runtime_set: false,
-            lanes: keys.opt("lanes").map(IndexSet::read).transpose()?,
+            samples: keys.opt("samples").map(IndexSet::read).transpose()?,
             sink: sink_of(keys.req("sink")?)?,
         };
         keys.done()?;
@@ -1286,8 +1430,8 @@ impl RequestKind {
             ("guard".into(), guard),
             ("active_set".into(), Json::Bool(self.active_set)),
             (
-                "lanes".into(),
-                self.lanes.map_or(Json::Null, |set| set.write()),
+                "samples".into(),
+                self.samples.map_or(Json::Null, |set| set.write()),
             ),
             ("sink".into(), sink),
         ])
@@ -1370,7 +1514,7 @@ impl Settings {
                 .transpose()?,
             warps: match keys.opt("warps") {
                 Some(w) => in_range("warps", int_of(w, "warps")?, 1, i64::from(i32::MAX))?,
-                None => aether_writers::contract::types::DEFAULT_WARPS,
+                None => aether_contract::types::DEFAULT_WARPS,
             },
             team_threads: match keys.opt("team_threads") {
                 Some(t) => in_range(
@@ -1419,7 +1563,7 @@ impl Settings {
         if let Some(k) = self.fold_rows {
             o.push(("fold_rows".into(), Json::Num(k.to_string())))
         }
-        if self.warps != aether_writers::contract::types::DEFAULT_WARPS {
+        if self.warps != aether_contract::types::DEFAULT_WARPS {
             o.push(("warps".into(), Json::Num(self.warps.to_string())))
         }
         if self.team_threads != 0 {
@@ -1450,25 +1594,18 @@ impl KernelRequest {
     pub fn from_json(source: &str) -> Result<KernelRequest, Refusal> {
         let parsed = Contract::parse(source)?;
         let mut keys = Keys::of(&parsed.0, "request")?;
+        if keys.opt("cards").is_some() {
+            return Err(bad(format!("lower: {}", facts::CARDS_COMPILED_IN)));
+        }
         let mut request = KernelRequest {
             name: kernel_name(keys.req("name")?)?,
-            scalar: member_of(&SCALARS, keys.req("scalar")?, "scalar")?,
-            targets: distinct(
-                "targets",
-                list_of(keys.req("targets")?, "targets", |t| {
-                    target_member(t, "targets").map_err(|_| {
-                        bad(format!(
-                            "a target this library does not serve: {}",
-                            t.str().unwrap_or("not a name")
-                        ))
-                    })
-                })?,
-            )?,
+            precision: member_of(&SCALARS, keys.req("precision")?, "precision")?,
+            target: text_of(keys.req("target")?, "target")?,
             kind: RequestKind::read(keys.req("kind")?)?,
             body: Body::read(keys.req("body")?)?,
             one_step: None,
             derived: vec![],
-            group: aether_writers::contract::types::DEFAULT_GROUP,
+            group: aether_contract::types::DEFAULT_GROUP,
             planes: vec![],
             settings: Settings::read(&Json::Obj(vec![]))?,
             image_format: keys
@@ -1476,30 +1613,15 @@ impl KernelRequest {
                 .map(|f| text_of(f, "image_format"))
                 .transpose()?,
             steps: None,
-            lane_space: vec![],
+            sample_space: vec![],
             shared: vec![],
             broadcast: vec![],
             table_payloads: vec![],
-            cards: keys
-                .opt("cards")
-                .map(|value| facts::cards_from_json(value).map_err(bad))
-                .transpose()?
-                .unwrap_or_default(),
-            facts: facts_read(keys.req("facts")?)?,
-            machine: keys
-                .opt("machine")
-                .map(|m| text_of(m, "machine"))
-                .transpose()?,
+            facts: String::new(),
+            machine: keys.opt("machine").map(machine_read).transpose()?,
             exports_block: match keys.opt("exports_block") {
                 Some(flag) => flag_of(flag, "exports_block")?,
                 None => true,
-            },
-            companions: match keys.opt("companions") {
-                Some(list) => distinct(
-                    "companions",
-                    list_of(list, "companions", |t| target_member(t, "companions"))?,
-                )?,
-                None => vec![],
             },
             peer: keys.opt("peer").map(peer_read).transpose()?,
             reserved_names: vec![],
@@ -1513,11 +1635,13 @@ impl KernelRequest {
                 .map(reads_first_read)
                 .transpose()?
                 .unwrap_or_default(),
+            index_width: keys.opt("index_width").map(index_width_read).transpose()?,
             run_stores: keys
                 .opt("run_stores")
                 .map(run_stores_read)
                 .transpose()?
                 .unwrap_or_default(),
+            refine: keys.opt("refine").map(refine_read).transpose()?,
             lanes: keys
                 .opt("lanes")
                 .map(lanes_read)
@@ -1533,25 +1657,13 @@ impl KernelRequest {
             .opt("reserved_names")
             .map(|list| list_of(list, "reserved_names", |n| text_of(n, "reserved_names")))
             .transpose()?;
-        request.reserved_names = reserved_names(request.machine.as_deref(), stated)?;
+        request.reserved_names = reserved_names(request.machine.as_ref(), stated)?;
         read_part(&mut keys, &mut request)?;
         if let Some(list) = keys.opt("derived") {
             request.derived = derived_read(list, &request)?;
         }
         keys.done()?;
-        for target in &request.targets {
-            request.facts_for(*target)?;
-        }
         Ok(request)
-    }
-
-    /// The facts answer the request holds for a target; a request that names a target without its answer is refused.
-    pub fn facts_for(&self, target: Target) -> Result<&str, Refusal> {
-        self.facts
-            .iter()
-            .find(|(named, _)| *named == target)
-            .map(|(_, answer)| answer.as_str())
-            .ok_or_else(|| bad(format!("no facts answer for the target {target:?}")))
     }
 
     /// The members of the request that belong to one kernel's own lowering, as `read_part` reads them.
@@ -1563,7 +1675,7 @@ impl KernelRequest {
         if !self.planes.is_empty() {
             o.push(("planes".into(), texts(&self.planes)))
         }
-        if self.group != aether_writers::contract::types::DEFAULT_GROUP {
+        if self.group != aether_contract::types::DEFAULT_GROUP {
             o.push(("group".into(), Json::Num(self.group.to_string())))
         }
         match self.steps {
@@ -1574,9 +1686,9 @@ impl KernelRequest {
             }
             None => {}
         }
-        if !self.lane_space.is_empty() {
-            let axes = self.lane_space.iter().map(LaneAxis::write).collect();
-            o.push(("lane_space".into(), Json::Arr(axes)))
+        if !self.sample_space.is_empty() {
+            let axes = self.sample_space.iter().map(SampleAxis::write).collect();
+            o.push(("sample_space".into(), Json::Arr(axes)))
         }
         if !self.shared.is_empty() {
             o.push(("shared".into(), texts(&self.shared)))
@@ -1605,11 +1717,8 @@ impl KernelRequest {
     pub fn to_json(&self) -> String {
         let mut o: Vec<(String, Json)> = vec![
             ("name".into(), Json::Str(self.name.clone())),
-            ("scalar".into(), name_of(&self.scalar)),
-            (
-                "targets".into(),
-                Json::Arr(self.targets.iter().map(name_of).collect()),
-            ),
+            ("precision".into(), name_of(&self.precision)),
+            ("target".into(), Json::Str(self.target.clone())),
             ("kind".into(), self.kind.write()),
             ("body".into(), self.body.write()),
         ];
@@ -1623,34 +1732,16 @@ impl KernelRequest {
             o.push(("image_format".into(), Json::Str(form.clone())))
         }
         o.extend(self.part_members());
-        if !self.cards.is_empty() {
-            let documents = self
-                .cards
-                .iter()
-                .map(|(name, text)| (name.clone(), Json::Str(text.clone())))
-                .collect();
-            o.push(("cards".into(), Json::Obj(documents)))
-        }
-        let answers = self
-            .facts
-            .iter()
-            .map(|(target, answer)| (format!("{target:?}"), Json::Str(answer.clone())))
-            .collect();
-        o.push(("facts".into(), Json::Obj(answers)));
         if let Some(machine) = &self.machine {
-            o.push(("machine".into(), Json::Str(machine.clone())))
+            o.push(("machine".into(), machine.clone()))
         }
         if !self.exports_block {
             o.push(("exports_block".into(), Json::Bool(false)))
         }
-        if !self.companions.is_empty() {
-            let names = self.companions.iter().map(name_of).collect();
-            o.push(("companions".into(), Json::Arr(names)))
-        }
         if let Some((leader, record)) = &self.peer {
             o.push((
                 "peer".into(),
-                Json::Obj(vec![(format!("{leader:?}"), record.put())]),
+                Json::Obj(vec![(leader.clone(), record.put())]),
             ))
         }
         if !self.reserved_names.is_empty() {
@@ -1672,8 +1763,14 @@ impl KernelRequest {
         if !self.reads_first.is_empty() {
             o.push(("reads_first".into(), texts(&self.reads_first)))
         }
+        if let Some(width) = self.index_width {
+            o.push(("index_width".into(), Json::Num(width.bits().to_string())));
+        }
         if !self.run_stores.is_empty() {
             o.push(("run_stores".into(), texts(&self.run_stores)))
+        }
+        if let Some(refine) = &self.refine {
+            o.push(("refine".into(), refine.write()));
         }
         if !self.lanes.is_empty() {
             o.push((
@@ -1693,13 +1790,12 @@ impl KernelAnswer {
     pub fn to_json(&self) -> String {
         let text = |t: &TargetText| {
             let mut o: Vec<(String, Json)> = vec![
-                ("target".into(), name_of(&t.target)),
                 ("key".into(), Json::Str(t.key.clone())),
                 ("text".into(), Json::Str(t.text.clone())),
                 ("body".into(), Json::Str(t.body.clone())),
                 ("entry".into(), Json::Str(t.entry.clone())),
                 ("symbol".into(), Json::Str(t.facts.symbol.clone())),
-                ("mode".into(), Json::Str(t.mode.clone())),
+                ("precision".into(), Json::Str(t.precision.clone())),
                 ("vectorised".into(), Json::Bool(t.vectorised)),
             ];
             o.push(("facts".into(), written_facts(&t.facts)));
@@ -1772,6 +1868,7 @@ impl KernelAnswer {
             let calls = self.builds.iter().map(|call| {
                 Json::Obj(vec![
                     ("aerie".into(), Json::Str(call.aerie.clone())),
+                    ("backend".into(), Json::Str(call.backend.clone())),
                     ("unit".into(), Json::Str(call.unit.clone())),
                     ("ask".into(), call.ask.clone()),
                 ])
@@ -1802,13 +1899,12 @@ impl KernelAnswer {
             };
             let symbol = text_of(k.req("symbol")?, "symbol")?;
             let text = TargetText {
-                target: target_member(k.req("target")?, "target")?,
                 key: text_of(k.req("key")?, "key")?,
                 text: text_of(k.req("text")?, "text")?,
                 body: text_of(k.req("body")?, "body")?,
                 entry: text_of(k.req("entry")?, "entry")?,
                 facts: read_written_facts(k.req("facts")?, symbol)?,
-                mode: text_of(k.req("mode")?, "mode")?,
+                precision: text_of(k.req("precision")?, "precision")?,
                 vectorised: flag_of(k.req("vectorised")?, "vectorised")?,
                 thread_box,
             };
@@ -1827,6 +1923,7 @@ impl KernelAnswer {
                 }
             }
             let unit = UnitAnswer {
+                own_form: None,
                 texts: list_of(k.req("texts")?, "texts", read_text)?,
                 meta: UnitMeta::get(k.opt("meta"), "meta")?,
                 defines,
@@ -1869,6 +1966,7 @@ impl KernelAnswer {
                 let mut k = Keys::of(call, "build call")?;
                 let found = BuildCall {
                     aerie: text_of(k.req("aerie")?, "aerie")?,
+                    backend: text_of(k.req("backend")?, "backend")?,
                     unit: text_of(k.req("unit")?, "unit")?,
                     ask: k.req("ask")?.clone(),
                 };
@@ -1902,13 +2000,13 @@ mod tests {
     fn request() -> KernelRequest {
         KernelRequest {
             name: "k".into(),
-            scalar: Scalar::Float64,
-            targets: vec![Target::Host],
+            precision: Scalar::Float64,
+            target: "host".into(),
             kind: RequestKind {
                 guard: Guard::Masks(vec!["m".into()]),
                 active_set: false,
                 runtime_set: false,
-                lanes: None,
+                samples: None,
                 sink: SinkPolicy::Plain,
             },
             body: Body::Plain(Member {
@@ -1927,11 +2025,11 @@ mod tests {
                     winner_of: None,
                     companion_of: None,
                     axes: vec![
-                        LaneAxis {
+                        SampleAxis {
                             label: Some("i".into()),
                             extent: None,
                         },
-                        LaneAxis {
+                        SampleAxis {
                             label: Some("k".into()),
                             extent: Some(3),
                         },
@@ -1947,21 +2045,21 @@ mod tests {
             settings: Settings::read(&Json::Obj(vec![])).unwrap(),
             image_format: None,
             steps: None,
-            lane_space: vec![],
+            sample_space: vec![],
             shared: vec![],
             broadcast: vec![],
             table_payloads: vec![],
-            cards: vec![],
-            facts: vec![(Target::Host, "{}".into())],
+            facts: String::new(),
             machine: None,
             exports_block: true,
-            companions: vec![],
             peer: None,
             reserved_names: vec![],
             relations: vec![],
             derivative: None,
             reads_first: vec![],
+            index_width: None,
             run_stores: vec![],
+            refine: None,
             lanes: vec![],
             build: BuildAsk::default(),
         }
@@ -1972,9 +2070,37 @@ mod tests {
         let slot = DeclaredSlot {
             like: Some("bar_y".into()),
             winner_of: Some("bar_y_run".into()),
-            ..DeclaredSlot::lookup("bar_y_winner", Dtype::Uint32)
+            ..DeclaredSlot::lookup("bar_y_winner", Dtype::integer("uint32"))
         };
         assert_eq!(DeclaredSlot::read(&slot.write()).unwrap(), slot);
+    }
+
+    /// Oracle: the integer table, which has a `uint64` plane row: a winner plane of 64-bit sample numbers reads back as written, and a
+    /// dtype word that names no row is refused naming the word.
+    #[test]
+    fn a_winner_plane_of_64_bit_sample_numbers_reads_back_and_an_unknown_dtype_word_is_refused_by_name(
+    ) {
+        let slot = DeclaredSlot {
+            like: Some("bar_y".into()),
+            winner_of: Some("bar_y_run".into()),
+            ..DeclaredSlot::lookup("bar_y_winner", Dtype::integer("uint64"))
+        };
+        assert_eq!(DeclaredSlot::read(&slot.write()).unwrap(), slot);
+        let Json::Obj(members) = slot.write() else {
+            panic!("a slot is written as an object")
+        };
+        for word in ["Uint16", "uint64", "Integer"] {
+            let unknown = members
+                .iter()
+                .cloned()
+                .map(|(key, value)| match key.as_str() {
+                    "dtype" => (key, Json::Str(word.into())),
+                    _ => (key, value),
+                })
+                .collect();
+            let refused = DeclaredSlot::read(&Json::Obj(unknown)).unwrap_err();
+            assert!(refused.reason.contains(word), "{}", refused.reason);
+        }
     }
 
     #[test]
@@ -2001,24 +2127,18 @@ mod tests {
     }
 
     #[test]
-    fn the_cards_member_round_trips_and_an_unknown_document_is_refused_by_name() {
-        let mut stated = request();
-        stated.cards = vec![("numbers.json".into(), "{}".into())];
-        assert_eq!(KernelRequest::from_json(&stated.to_json()).unwrap(), stated);
-        stated.cards = vec![("numbers.jsn".into(), "{}".into())];
-        let named = KernelRequest::from_json(&stated.to_json()).unwrap();
-        let docs = crate::facts::CardSet::new(
-            &crate::testing::shipped(),
-            &named.cards,
-            crate::testing::ALL_CARDS,
+    fn a_request_that_states_cards_is_refused_by_name() {
+        let stated =
+            request()
+                .to_json()
+                .replacen('{', "{\"cards\": {\"numbers.json\": \"{}\"}, ", 1);
+        let why = KernelRequest::from_json(&stated).unwrap_err();
+        assert!(
+            why.reason.contains(crate::facts::CARDS_COMPILED_IN),
+            "{}",
+            why.reason
         );
-        let why = docs.check_stated().unwrap_err().refusal();
-        assert!(why.reason.contains("numbers.jsn"), "{}", why.reason);
-        assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
-        stated.cards = vec![("numbers.json".into(), "{}".into())];
-        let numbered = stated.to_json().replace("\"{}\"", "{}");
-        let why = KernelRequest::from_json(&numbered).unwrap_err();
-        assert!(why.reason.contains("numbers.json"), "{}", why.reason);
+        assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
     }
 
     #[test]
@@ -2039,7 +2159,7 @@ mod tests {
         let mut full = request();
         full.steps = Some(Steps::Auto { max: 64 });
         full.image_format = Some("Blob".into());
-        full.lane_space = vec![LaneAxis {
+        full.sample_space = vec![SampleAxis {
             label: Some("a".into()),
             extent: Some(3),
         }];
@@ -2111,7 +2231,7 @@ mod tests {
             let mut bad = request();
             set(&mut bad.settings);
             let why = KernelRequest::from_json(&bad.to_json()).unwrap_err();
-            assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
+            assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
             assert!(
                 why.reason.contains(member) && why.reason.contains(value),
                 "{}",
@@ -2133,12 +2253,16 @@ mod tests {
         let table = crate::door::table::<crate::testing::TestHost>();
         // SAFETY: `ctx_new` takes nothing and answers a context this test frees once.
         let ctx = unsafe { (table.ctx_new)() }.cast::<raptor_ir::record::Ctx>();
-        let dir = crate::testing::shipped();
-        let why =
-            crate::lower::lower(&crate::testing::TestHost, ctx, &bad.to_json(), &dir).unwrap_err();
+        let why = crate::lower::lower(
+            &crate::testing::TestHost,
+            ctx,
+            &bad.to_json(),
+            &crate::testing::host_writer_facts(),
+        )
+        .unwrap_err();
         // SAFETY: `ctx` came from this table's `ctx_new` and is freed once.
         unsafe { (table.ctx_free)(ctx.cast()) };
-        assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
+        assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
         assert!(
             why.reason.contains("sinks") && why.reason.contains('7'),
             "{}",
@@ -2210,14 +2334,18 @@ mod tests {
             member.sinks = vec![looped];
             member.declared.clear();
         }
-        let dir = crate::testing::shipped();
-        let why = crate::lower::lower(&crate::testing::TestHost, ctx, &asked.to_json(), &dir)
-            .unwrap_err();
+        let why = crate::lower::lower(
+            &crate::testing::TestHost,
+            ctx,
+            &asked.to_json(),
+            &crate::testing::host_writer_facts(),
+        )
+        .unwrap_err();
         // SAFETY: `ctx` came from this table's `ctx_new` and is freed once.
         unsafe { (table.ctx_free)(ctx.cast()) };
         assert_ne!(
             why.kind,
-            aether_writers::refuse::RefusalKind::Fault,
+            aether_contract::refuse::RefusalKind::Fault,
             "{}",
             why.reason
         );
@@ -2233,15 +2361,18 @@ mod tests {
     fn a_scalar_the_library_does_not_know_is_refused_by_name() {
         let text = |scalar: &str| {
             format!(
-                r#"{{"name": "k", "scalar": "{scalar}", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+                r#"{{"name": "k", "precision": "{scalar}", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}}}"#
             )
         };
-        for known in ["Float64", "Float32", "Banded"] {
+        for known in ["Float64", "Float32", "Emulated"] {
             KernelRequest::from_json(&text(known)).unwrap();
         }
         let why = KernelRequest::from_json(&text("Float128")).unwrap_err();
-        assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
-        assert_eq!(why.reason, "not in this build: member Float128 of scalar");
+        assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
+        assert_eq!(
+            why.reason,
+            "not in this build: member Float128 of precision"
+        );
     }
 
     #[test]
@@ -2265,6 +2396,7 @@ mod tests {
                 machine: Some("{}".into()),
                 builds: vec![BuildCall {
                     aerie: "lib".into(),
+                    backend: "lib".into(),
                     unit: "k".into(),
                     ask: Json::Obj(vec![]),
                 }],
@@ -2281,7 +2413,7 @@ mod tests {
         let contraction = |route: ContractionRoute| Contraction {
             route: route.word().into(),
             products: Gemm {
-                lane_fanin: 0,
+                sample_fanin: 0,
                 calls: vec![GemmCall {
                     a_rows: 8,
                     a_cols: 5,
@@ -2298,6 +2430,7 @@ mod tests {
         for route in [ContractionRoute::Gemm, ContractionRoute::Direct] {
             let answer = KernelAnswer {
                 units: vec![UnitAnswer {
+                    own_form: None,
                     texts: vec![],
                     meta: UnitMeta::default(),
                     defines: vec![],
@@ -2380,7 +2513,8 @@ mod tests {
     fn the_reserved_names_are_the_machine_answers_and_a_request_that_disagrees_is_refused_by_name()
     {
         let mut set = request();
-        set.machine = Some(r#"{"stated":{"reserved_names":["eg_run","eg_step"]}}"#.into());
+        let answer = |text: &str| Some(Contract::parse(text).unwrap().0);
+        set.machine = answer(r#"{"stated":{"reserved_names":["eg_run","eg_step"]}}"#);
         let read = KernelRequest::from_json(&set.to_json()).unwrap();
         assert_eq!(read.reserved_names, ["eg_run", "eg_step"]);
         set.reserved_names = vec!["eg_run".into(), "eg_step".into()];
@@ -2392,9 +2526,9 @@ mod tests {
             "{why}"
         );
         // a machine that states none leaves the request's own
-        set.machine = Some(r#"{"stated":{}}"#.into());
+        set.machine = answer(r#"{"stated":{}}"#);
         assert_eq!(KernelRequest::from_json(&set.to_json()), Ok(set.clone()));
-        set.machine = Some("not json".into());
+        set.machine = Some(Json::Str("not an answer".into()));
         let why = KernelRequest::from_json(&set.to_json()).unwrap_err().reason;
         assert!(why.contains("machine"), "{why}");
     }
@@ -2480,28 +2614,89 @@ mod tests {
         assert!(KernelRequest::from_json(&chain.to_json()).is_ok());
         chain.body = Body::Chain(vec![member("a"), member("b"), member("a")]);
         let why = KernelRequest::from_json(&chain.to_json()).unwrap_err();
-        assert_eq!(why.kind, aether_writers::refuse::RefusalKind::BadRequest);
+        assert_eq!(why.kind, aether_contract::refuse::RefusalKind::BadRequest);
         assert!(why.reason.contains("named a"), "{}", why.reason);
     }
 
     #[test]
-    fn a_target_the_library_does_not_serve_is_refused_by_name() {
-        let text = request().to_json().replace("\"Host\"]", "\"c\"]");
-        let why = KernelRequest::from_json(&text).unwrap_err().reason;
-        assert!(why.contains("does not serve: c"), "{why}");
+    fn a_request_that_states_the_retired_targets_or_facts_members_is_refused_by_name() {
+        let good = request().to_json();
+        for (retired, member) in [
+            ("targets", r#""targets":["Host"],"#),
+            ("facts", r#""facts":{"Host":"{}"},"#),
+        ] {
+            let text = good.replacen('{', &format!("{{{member}"), 1);
+            assert_eq!(
+                KernelRequest::from_json(&text),
+                Err(unknown(format!("request key {retired}")))
+            );
+        }
     }
 
     #[test]
-    fn a_target_without_its_facts_answer_is_refused() {
+    fn the_target_is_read_as_an_id_and_the_machine_as_an_answer_object() {
         let mut both = request();
-        both.targets = vec![Target::Host, Target::Device];
-        let why = KernelRequest::from_json(&both.to_json())
+        both.machine = Some(
+            Contract::parse(r#"{"key":"k1","stated":{},"tools_absent":[]}"#)
+                .unwrap()
+                .0,
+        );
+        let read = KernelRequest::from_json(&both.to_json()).unwrap();
+        assert_eq!(read.target, "host");
+        assert_eq!(read.machine, both.machine);
+        let mut text_machine = both.clone();
+        text_machine.machine = Some(Json::Str(r#"{"key":"k1"}"#.into()));
+        let why = KernelRequest::from_json(&text_machine.to_json())
             .unwrap_err()
             .reason;
-        assert!(
-            why.contains("no facts answer for the target Device"),
-            "{why}"
-        );
+        assert!(why.contains("request key machine"), "{why}");
+    }
+
+    /// The facts answer that states the writer of the test backend `backend`, as its wing answers it, and nothing else.
+    fn writer_facts(backend: &impl crate::backend::Backend) -> String {
+        let record = backend.writer().facts().unwrap();
+        Json::Obj(vec![("writer".into(), record)]).to_text()
+    }
+
+    /// A request for `target` whose own writer is `own`'s.
+    fn build_of(own: &impl crate::backend::Backend, target: &str) -> KernelRequest {
+        let mut asked = request();
+        asked.target = target.into();
+        let mut read = KernelRequest::from_json(&asked.to_json()).unwrap();
+        read.facts = writer_facts(own);
+        read
+    }
+
+    /// Oracle: writer-door 3.6, each decision of a text is the own writer's: one sample per thread, the emulated precision, the warp form.
+    #[test]
+    fn the_build_values_are_formed_from_the_own_writer() {
+        use crate::testing::{TestDevice, TestHost};
+        let values = |w: BuildWriters| (w.own_sample_per_thread, w.own_emulated, w.own_warp_form);
+        let device = build_of(&TestDevice, "accel").build_writers().unwrap();
+        assert_eq!(values(device), (true, true, true));
+        let host = build_of(&TestHost, "host").build_writers().unwrap();
+        assert_eq!(values(host), (false, false, false));
+    }
+
+    /// A request that states what only the build knew of another library, its writer record or its id, is refused by the member:
+    /// no library reads another's.
+    #[test]
+    fn a_request_that_states_the_writers_or_companions_of_other_libraries_is_refused_by_the_member()
+    {
+        let good = request().to_json();
+        for member in ["companions", "writers"] {
+            let text = good.replacen('{', &format!("{{\"{member}\":[],"), 1);
+            assert_eq!(
+                KernelRequest::from_json(&text),
+                Err(unknown(format!("request key {member}")))
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_lowered_without_its_facts_answer_is_refused_naming_its_target() {
+        let why = request().own_facts().unwrap_err().reason;
+        assert_eq!(why, "no facts answer for the target host");
     }
 
     #[test]
@@ -2521,9 +2716,9 @@ mod tests {
         let member = good.replacen("\"Float64\"", "\"Float16\"", 1);
         assert_eq!(
             KernelRequest::from_json(&member),
-            Err(unknown("member Float16 of scalar"))
+            Err(unknown("member Float16 of precision"))
         );
-        let missing = good.replacen("\"name\":\"k\",\"scalar\"", "\"scalar\"", 1);
+        let missing = good.replacen("\"name\":\"k\",\"precision\"", "\"precision\"", 1);
         assert_eq!(
             KernelRequest::from_json(&missing),
             Err(unknown("request key name missing in request"))

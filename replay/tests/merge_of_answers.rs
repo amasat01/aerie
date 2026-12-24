@@ -2,12 +2,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod typed;
 use aerie_lowering::lower::request::KernelRequest;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
+use aerie_replay::Target;
+use aether_contract::json::{Contract, Json};
 
 /// The request of a call for the host, with the member `key` replaced by `value`.
 fn with_member(call: &typed::Call, key: &str, value: Json) -> String {
-    let good = typed::request_for(call, Target::Host, &[], false);
+    let good = typed::request_for(call, Target::Host, false);
     let Json::Obj(mut members) = Contract::parse(&good.to_json()).unwrap().0 else {
         panic!("a request is an object");
     };
@@ -17,23 +17,23 @@ fn with_member(call: &typed::Call, key: &str, value: Json) -> String {
 }
 
 #[test]
-fn a_target_named_twice_is_refused_by_name_in_targets_companions_and_facts() {
+fn the_retired_members_of_a_request_are_refused_by_name() {
     let call = typed::calls().into_iter().next().unwrap();
-    let twice = || Json::Arr(vec![Json::Str("Host".into()), Json::Str("Host".into())]);
-    for key in ["targets", "companions"] {
-        let why = KernelRequest::from_json(&with_member(&call, key, twice())).unwrap_err();
+    let targets = Json::Arr(vec![Json::Str("Host".into())]);
+    let facts = Json::Obj(vec![("Host".into(), Json::Str("{}".into()))]);
+    let others = Json::Arr(vec![Json::Str("cuda".into())]);
+    let records = Json::Obj(vec![("cuda".into(), Json::Str("{}".into()))]);
+    for (key, value) in [
+        ("targets", targets),
+        ("facts", facts),
+        ("companions", others),
+        ("writers", records),
+    ] {
+        let why = KernelRequest::from_json(&with_member(&call, key, value)).unwrap_err();
         assert!(
-            why.reason.contains(&format!("request key {key}"))
-                && why.reason.contains("named twice"),
+            why.reason.contains(&format!("request key {key}")),
             "{key}: {}",
             why.reason
         );
     }
-    let answer = Json::Str("{}".into());
-    let facts = Json::Obj(vec![
-        ("Host".into(), answer.clone()),
-        ("Host".into(), answer),
-    ]);
-    let why = KernelRequest::from_json(&with_member(&call, "facts", facts)).unwrap_err();
-    assert!(why.reason.contains("request key facts"), "{}", why.reason);
 }

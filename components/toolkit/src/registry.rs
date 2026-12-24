@@ -4,7 +4,7 @@
 use crate::discover::{Env, Machine};
 use crate::refusal::Done;
 use crate::runtime::Runtime;
-use rcore::json::J;
+use codec::json::J;
 
 /// A reading of text (a tool's output) or of an image's bytes into a record; the grammar decides which of the two it reads.
 pub type Grammar = fn(text: &str, image: &[u8]) -> J;

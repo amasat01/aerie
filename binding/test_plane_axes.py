@@ -46,7 +46,7 @@ class Host:
         ctx, nodes, sinks = graph
         request = {
             **e2.REQUEST,
-            "machine": {"Host": self.machine},
+            "machine": self.machine,
             "exports_block": False,
             "body": {
                 "Plain": {"name": e2.REQUEST["name"], "sinks": sinks, "declared": [], "exempt": []}
@@ -54,7 +54,7 @@ class Host:
         }
         answer = json.loads(ctx.backend_lower(self.lib, ctx.dump(nodes), "", json.dumps(request)))
         unit = answer["units"][0]
-        text = next(t for t in unit["texts"] if t["target"] == "Host")["text"]
+        text = next(t for t in unit["texts"] if t["key"] == "host")["text"]
         asked = json.dumps(
             {"name": unit["meta"]["name"], "text": text, "machine": json.dumps(self.machine)}
         )

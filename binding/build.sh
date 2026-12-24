@@ -3,7 +3,7 @@
 # interpreter's own extension name when it is free-threaded (ci/wheels.py extension names it; template/module.h picks the API).
 # Needs PYTHON (an interpreter whose headers the extension is built against; PY_INCLUDE names another header directory, e.g. of an
 # interpreter whose sysconfig points nowhere) and cargo on PATH. A regular interpreter gets the stable-ABI module (Python 3.12 and later); a free-threaded one gets the same sources built against its own API.
-# AERIE_SANITIZE=thread builds the module with ThreadSanitizer (the race gate of hawk loads it into a ThreadSanitizer interpreter; the
+# AERIE_SANITIZE=thread builds the module with ThreadSanitizer (ci/binding_tsan.sh loads it into a ThreadSanitizer interpreter; the
 # libraries of ci/dist.sh read the same variable); any other value is refused. The Rust static library stays uninstrumented.
 # RAPTOR is the raptor checkout (default: the sibling folder of this repository); RX_LIB and RX_INC override its library and header.
 set -e
@@ -51,7 +51,7 @@ cargo_build - --manifest-path "$repo/Cargo.toml" -p aerie_manifest
 manifest_lib=$repo/target/release/libaerie_manifest.a
 module=$here/build/$("$PYTHON" "$repo/ci/wheels.py" extension)
 mkdir -p "$here/build"
-"$gen" $hdrs --header "$repo/contract/aerie.h" --generated "$here/build/_aerie.c"
+"$gen" $hdrs --header "$repo/contract/aerie.h" --door-header "$eagle/eagle/door/eg_door.h" --generated "$here/build/_aerie.c"
 # check 8: the door header's layouts against its door number; writes the assertions compiled below and compares the Rust types
 "$gen" --layout --door "$repo/contract/aerie.h" --layouts "$here/gen/abi_layouts.txt" --header-check "$here/build/header_check.c" \
   --rust "$repo/components/record/src/abi/aerie_h.rs"
@@ -105,6 +105,11 @@ fi
 mkdir -p "$here/build/abi1"
 printf '{"name": "abi1", "version": "0.0.0", "targets": []}\n' > "$here/build/abi1/aerie.json"
 clang $shared -fPIC -std=c11 -I"$repo/contract" -I"$inc" -o "$here/build/abi1/libaerie_abi1.$ext" "$here/fixture/abi1.c"
+# a third backend's folder: a library of its own name serving one target, for the rows that find a backend by path
+mkdir -p "$here/build/third"
+printf '{"name": "third", "version": "0.0.0", "targets": [{"request": "tpu", "about": "a third-party target", "cut": "follows", "entry": "host", "format": "host"}]}\n' \
+  > "$here/build/third/aerie.json"
+clang $shared -fPIC -std=c11 -Wall -Wextra -Werror -I"$repo/contract" -I"$inc" -o "$here/build/third/libaerie_third.$ext" "$here/fixture/third.c"
 # the unit libraries of the door's own fixtures (units; a recorded loop and its reverse; a recorded graph and its reverse; matrix-product units), for the binding's tests of the door calls
 clang $shared -fPIC -std=c11 -I"$eagle" -o "$here/build/libfixture_unit.$ext" "$eagle/eagle/door/test/fixture_unit.c"
 clang $shared -fPIC -std=c11 -I"$eagle" -o "$here/build/libfixture_reverse.$ext" "$eagle/eagle/door/test/fixture_reverse.c"
@@ -121,11 +126,16 @@ for line in sys.stdin:
             if name == "AERIE_CUDA_TOOLKIT_ROOT":
                 print(value)' < "$here/build/cuda_messages.json")
 if [ -n "$cuda_root" ]; then
-  make -C "$eagle/eagle/door" CUDA="$cuda_root" CXX="${CXX:-g++}" OUT="$here/build" "$here/build/libfixture_device.$ext" "$here/build/libfixture_gemm.$ext"
+  make -C "$eagle/eagle/door" CUDA="$cuda_root" CXX="${CXX:-g++}" INTEGERS_DIR="$raptor/rs/core/include" OUT="$here/build" "$here/build/libfixture_device.$ext" "$here/build/libfixture_gemm.$ext"
 else
   clang $shared -fPIC -std=c11 -I"$eagle" -o "$here/build/libfixture_gemm.$ext" "$eagle/eagle/door/test/fixture_gemm.c"
 fi
 "$gen" --check $hdrs --header "$repo/contract/aerie.h" --door-header "$eagle/eagle/door/eg_door.h" --door-source "$here/template/door.c" \
   --template "$here/template" --generated "$here/build/_aerie.c" --ext "$module"
-# the module must load: a link gap fails here, not in a later caller
-PYTHONPATH="$here/build" "$PYTHON" -c "import _aerie"
+# the module must load: a link gap fails here, not in a later caller. On macOS a module built with ThreadSanitizer loads only into
+# an interpreter started with the sanitizer's runtime: ci/binding_tsan.sh starts one so and loads it there first.
+if [ -n "$san" ] && [ "$(uname -s)" = Darwin ]; then
+  echo "build.sh: the sanitized module is loaded by ci/binding_tsan.sh"
+else
+  PYTHONPATH="$here/build" "$PYTHON" -c "import _aerie"
+fi

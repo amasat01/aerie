@@ -3,10 +3,10 @@
 #![warn(missing_docs)]
 use aerie_lowering::aerie_h::ObTable;
 
-/// The build script's reader of the door's source list; here only so that its tests run with the crate's.
+/// The build script's device code-generation flags; here only so that their tests run with the crate's.
 #[cfg(test)]
-#[path = "../object_list.rs"]
-mod object_list;
+#[path = "../gencode.rs"]
+mod gencode;
 
 #[no_mangle]
 /// The one symbol of the library: the entry table.

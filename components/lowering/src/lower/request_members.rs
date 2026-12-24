@@ -2,8 +2,8 @@
 //! planes it reads before it writes them, the lanes of a fused entry, and what each build ask copies from the request. The
 //! lowering decides nothing from them; it copies them into the description and the build asks.
 use super::request::{list_of, text_of, texts, wrong, DeclaredSlot};
-use aether_writers::contract::Json;
-use aether_writers::refuse::{bad, Refusal};
+use aether_contract::json::Json;
+use aether_contract::refuse::{bad, Refusal};
 
 /// The kinds of derivative a kernel can be.
 const DERIVATIVE_KINDS: [&str; 2] = ["Vjp", "Jvp"];
@@ -50,9 +50,8 @@ pub struct BuildAsk {
     pub block: Option<i64>,
 }
 
-/// The macros that set the width of the address type, which the unit states and a user's define must not.
-const ADDRESS_WIDTH_MACROS: [&str; 3] =
-    ["RAPTOR_ADDRESS_BITS", "AETHER_INDEX_T", "EAGLE_ABI_INDEX_T"];
+/// The one macro that sets the width of the address type, which the unit states and a user's define must not.
+const ADDRESS_WIDTH_MACRO: &str = "RAPTOR_ADDRESS_BITS";
 
 /// Refuses a define that names no macro, and one that sets the address width: the name of the macro of `define`, with or without a
 /// leading `-D` and a value.
@@ -64,7 +63,7 @@ fn refuse_address_width(define: &str) -> Result<(), Refusal> {
     if name.is_empty() {
         return Err(bad(format!("lower: the define '{define}' names no macro")));
     }
-    if ADDRESS_WIDTH_MACROS.contains(&name) {
+    if name == ADDRESS_WIDTH_MACRO {
         return Err(bad(format!(
             "lower: the define '{define}' sets the address width, which the unit states (address_bytes); state index_width=64 on the kernel"
         )));
@@ -137,12 +136,11 @@ fn sorted_names(json: &Json, key: &str) -> Result<Vec<String>, Refusal> {
 /// The forms a group of declared planes takes: the fields of one record parameter, or the offsets and values of one rows
 /// parameter.
 const GROUP_FORMS: [&str; 2] = ["Record", "Rows"];
-/// The roles a declared plane plays in the refine entry of a kernel that declares a time step: the time plane, the step plane,
-/// the time at the launch's start and the partial step.
-const REFINE_ROLES: [&str; 4] = ["Time", "Step", "TimeAtStart", "PartialStep"];
+/// The members of the request's `refine`: the time plane, the step plane, the time at the launch's start and the partial step.
+const REFINE_MEMBERS: [&str; 4] = ["time", "step", "t0", "tau"];
 
-/// What a declared plane states for a binder only: whether it is a sorted index input, its opaque notes, the parameter group it
-/// is a field of, and its role in the refine entry. The lowering copies these into the description and reads only `sorted`.
+/// What a declared plane states for a binder only: whether it is a sorted index input, its opaque notes and the parameter group
+/// it is a field of. The lowering copies these into the description and reads only `sorted`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PlaneFacts {
     /// Whether the plane is an index input declared sorted.
@@ -151,8 +149,6 @@ pub struct PlaneFacts {
     pub notes: Vec<(String, String)>,
     /// The parameter and field the plane is, when it is one field of a grouped parameter, and the group's form.
     pub group: Option<PlaneGroup>,
-    /// The plane's role in the refine entry, when it has one.
-    pub refine: Option<String>,
 }
 
 /// One field of a grouped parameter: the parameter, the field and the form of the group (`Record` or `Rows`).
@@ -166,14 +162,64 @@ pub struct PlaneGroup {
     pub form: String,
 }
 
+/// The planes of the refine entry of a kernel that declares a time step, as the caller names them. None of them need be a plane
+/// the kernel binds: they are names a binder reads, never slots, and the lowering copies them into the description unread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefinePlanes {
+    /// The time plane.
+    pub time: String,
+    /// The step plane.
+    pub step: String,
+    /// The time at the launch's start.
+    pub t0: String,
+    /// The partial step.
+    pub tau: String,
+}
+
+/// The request's `refine`: the four plane names, each stated and none empty.
+pub(super) fn refine_read(json: &Json) -> Result<RefinePlanes, Refusal> {
+    let items = members(json, "refine", &REFINE_MEMBERS, &REFINE_MEMBERS)?;
+    let name = |key: &str| {
+        let at = format!("refine {key}");
+        let plane = text_of(member(items, key).unwrap_or(&Json::Null), &at)?;
+        if plane.is_empty() {
+            return Err(wrong(&at, "names no plane"));
+        }
+        Ok(plane)
+    };
+    Ok(RefinePlanes {
+        time: name("time")?,
+        step: name("step")?,
+        t0: name("t0")?,
+        tau: name("tau")?,
+    })
+}
+
+impl RefinePlanes {
+    /// The request member's spelling.
+    pub(super) fn write(&self) -> Json {
+        let pairs = [
+            ("time", &self.time),
+            ("step", &self.step),
+            ("t0", &self.t0),
+            ("tau", &self.tau),
+        ];
+        Json::Obj(
+            pairs
+                .into_iter()
+                .map(|(key, plane)| (key.to_string(), Json::Str(plane.clone())))
+                .collect(),
+        )
+    }
+}
+
 impl PlaneFacts {
-    /// The facts the declared slot `name` states under the members `sorted`, `notes`, `group` and `refine` (each optional).
+    /// The facts the declared slot `name` states under the members `sorted`, `notes` and `group` (each optional).
     pub(super) fn read(
         name: &str,
         sorted: Option<&Json>,
         notes: Option<&Json>,
         group: Option<&Json>,
-        refine: Option<&Json>,
     ) -> Result<PlaneFacts, Refusal> {
         let at = |member: &str| format!("slot {name:?} {member}");
         let sorted = match sorted {
@@ -215,24 +261,10 @@ impl PlaneFacts {
                 })
             })
             .transpose()?;
-        let refine = refine
-            .map(|json| {
-                let role = text_of(json, &at("refine"))?;
-                if REFINE_ROLES.contains(&role.as_str()) {
-                    Ok(role)
-                } else {
-                    Err(wrong(
-                        &at("refine"),
-                        &format!("the role {role:?} is not one of {REFINE_ROLES:?}"),
-                    ))
-                }
-            })
-            .transpose()?;
         Ok(PlaneFacts {
             sorted,
             notes,
             group,
-            refine,
         })
     }
 
@@ -257,9 +289,6 @@ impl PlaneFacts {
                     ("form".into(), Json::Str(g.form.clone())),
                 ]),
             ));
-        }
-        if let Some(role) = &self.refine {
-            o.push(("refine".into(), Json::Str(role.clone())));
         }
     }
 }

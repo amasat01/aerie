@@ -1,29 +1,41 @@
-//! The library's identity, abi number and target id, fixed at build time: a C unit includes nothing of ours, so no header tree is
-//! embedded. The target id is the canonical spelling of the `request` of the manifest source, so the word the library checks a
-//! caller's target against is the one its manifest states.
+//! The embedded-c library's build facts: its identity over the inputs `inputs.txt` states, the abi number of the door's header,
+//! and its target id. A C unit includes nothing of ours, so no header tree is embedded. The target id is the canonical spelling
+//! of the `request` of the manifest source, as the manifest reader states it, so the word the library checks a caller's
+//! target against is the one its manifest states.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "a build script stops the build by panicking, and the message is what cargo prints"
 )]
 
-include!("../../components/lowering/build_support.rs");
+use std::path::PathBuf;
 
 fn main() {
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    write_build_facts(&here);
-    let manifest_path = here.join("aerie.json");
-    println!("cargo:rerun-if-changed={}", manifest_path.display());
-    let manifest = std::fs::read_to_string(manifest_path).unwrap();
-    let request = manifest
-        .split("\"request\": \"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .expect("aerie.json states a request");
-    let id = aerie_manifest::target::canonical(request).unwrap();
-    std::fs::write(
-        PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("target.txt"),
-        id,
-    )
-    .unwrap();
+    // the folder that holds the checkouts: three folders up from backends/embedded_c, counted on the path as cargo gave it
+    let root = here
+        .ancestors()
+        .nth(3)
+        .expect("the backend sits three folders below the checkouts");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let stated = toolkit::inputs::read_stated(&here.join("inputs.txt"), root)
+        .unwrap_or_else(|why| panic!("{why}"));
+    toolkit::inputs::write_build_facts(&stated, root, &out).unwrap_or_else(|why| panic!("{why}"));
+    toolkit::embed::write_documents(&here.join("facts"), &out.join("documents.rs"))
+        .unwrap_or_else(|why| panic!("{why}"));
+    let manifest = aerie_manifest::manifest::read(&here).unwrap_or_else(|why| panic!("{why}"));
+    let rows = manifest
+        .get("targets")
+        .map_or_else(Default::default, codec::json::J::arr);
+    let [row] = rows else {
+        panic!(
+            "the embedded-c manifest states one target; it states {}",
+            rows.len()
+        )
+    };
+    let id = row
+        .get("request")
+        .and_then(codec::json::J::str)
+        .expect("a checked manifest row states its request");
+    std::fs::write(out.join("target.txt"), id).unwrap();
 }

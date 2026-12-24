@@ -158,6 +158,7 @@ jobs:
               sh ci/release_build.sh /w/out base /opt/python/cp312-cp312/bin/python /opt/python/cp314-cp314t/bin/python /opt/python/cp315-cp315t/bin/python'
           mkdir -p fixtures
           cp aerie/binding/build/lib* fixtures/
+          cp -R aerie/binding/build/abi1 fixtures/
 
       - name: Toolchain on macOS
         if: runner.os == 'macOS' && steps.cached.outputs.cache-hit != 'true'
@@ -198,6 +199,7 @@ jobs:
           sh ci/release_build.sh "$GITHUB_WORKSPACE/out" base "$PY312" "$PY314T" "$PY315T"
           mkdir -p "$GITHUB_WORKSPACE/fixtures"
           cp binding/build/lib* "$GITHUB_WORKSPACE/fixtures/"
+          cp -R binding/build/abi1 "$GITHUB_WORKSPACE/fixtures/"
 
       - uses: actions/upload-artifact@v7
         with:

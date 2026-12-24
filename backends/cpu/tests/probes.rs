@@ -2,8 +2,8 @@
 //! declare with C linkage, a witness program built and run, its verdict kept in the store, and a witness that cannot be built.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::scratch;
-use rcore::json::J;
 use toolkit::{wire, Env, HeaderTree, Toolkit};
 
 const OWN: HeaderTree = HeaderTree {

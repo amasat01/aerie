@@ -20,7 +20,9 @@ fn with_fake(dir: &Path, process_env: bool) -> Toolkit {
             ("PATH", "/bin:/usr/bin"),
         ])
     };
-    Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env).unwrap()
+    Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env)
+        .unwrap()
+        .with_library("the library under test")
 }
 
 /// The body of a child process of the process tests: builds the one unit in the folders its environment names.
@@ -56,9 +58,9 @@ fn a_second_build_of_one_unit_runs_no_compiler() {
     let tk = with_fake(&dir, false);
     let first = tk.build(&unit("u", "int x;"), &dir.join("store")).unwrap();
     let second = tk.build(&unit("u", "int x;"), &dir.join("store")).unwrap();
-    assert!(matches!(member(&first, "hit"), rcore::json::J::Bool(false)));
+    assert!(matches!(member(&first, "hit"), codec::json::J::Bool(false)));
     assert_eq!(runs(&dir), 1);
-    assert!(matches!(member(&second, "hit"), rcore::json::J::Bool(true)));
+    assert!(matches!(member(&second, "hit"), codec::json::J::Bool(true)));
     assert_eq!(output_of(&first), output_of(&second));
     assert_eq!(fs::read_to_string(output_of(&second)).unwrap(), "built\n");
     // a changed text is another unit
@@ -128,7 +130,7 @@ fn a_writer_killed_mid_compile_leaves_no_slot_and_the_next_build_completes() {
         "scratch of the dead writer was kept"
     );
     let again = tk.build(&unit("u", "int x;"), &store).unwrap();
-    assert!(matches!(member(&again, "hit"), rcore::json::J::Bool(true)));
+    assert!(matches!(member(&again, "hit"), codec::json::J::Bool(true)));
     assert_eq!(runs(&dir), 2);
 }
 

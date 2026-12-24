@@ -2,8 +2,8 @@
 //! host compiler of a device build read from a flag in the environment, and the environment a tool then runs under.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{fake_compiler, member, scratch, script};
-use rcore::json::J;
 use std::fs;
 use toolkit::{wire, Env, Toolkit};
 
@@ -196,7 +196,9 @@ fn a_device_table_finds_the_host_compiler_in_a_flag_and_runs_tools_in_the_adjust
         ("TOOL_FLAGS", &flags),
         ("PATH", "/bin:/usr/bin"),
     ]);
-    let tk = Toolkit::new(DEVICE_TABLE, &[], env).unwrap();
+    let tk = Toolkit::new(DEVICE_TABLE, &[], env)
+        .unwrap()
+        .with_library("the library under test");
     let answer = ask(&tk);
     let tools = answer.get("stated").unwrap().get("tools").unwrap();
     let compiler = tools.get("compiler").unwrap();

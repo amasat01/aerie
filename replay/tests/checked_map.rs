@@ -1,4 +1,4 @@
-//! A kernel over a set of lanes the caller builds is lowered as a checked unit: its map read is range-checked, it declares the
+//! A kernel over a set of samples the caller builds is lowered as a checked unit: its map read is range-checked, it declares the
 //! two fault cells the door makes, and its record states their slot. A prefix set and a kernel without a set state none.
 #![allow(
     clippy::unwrap_used,
@@ -9,23 +9,23 @@
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
 use aerie_lowering::lower::unit_meta::{SlotRole, SLOT_SHARED, UNIT_CHECKED};
-use aether_writers::contract::Contract;
+use aether_contract::json::{Contract, Json};
 
-/// The fixture's lane kernel lowered over the set `lanes` states (a request member text), or as it is when none is given.
-fn lowered_over(lanes: Option<&str>) -> KernelAnswer {
-    call_over("square_over_c_host", lanes)
+/// The fixture's sample kernel lowered over the set `samples` states (a request member text), or as it is when none is given.
+fn lowered_over(samples: Option<&str>) -> KernelAnswer {
+    call_over("square_over_c_host", samples)
 }
 
-/// The fixture's call `name` lowered over the set `lanes` states (a request member text), or as it is when none is given.
-fn call_over(name: &str, lanes: Option<&str>) -> KernelAnswer {
+/// The fixture's call `name` lowered over the set `samples` states (a request member text), or as it is when none is given.
+fn call_over(name: &str, samples: Option<&str>) -> KernelAnswer {
     let call = typed::calls()
         .into_iter()
         .find(|call| call.name == name)
         .expect("the fixture line");
     typed::lowered_after(&call, &|members| {
-        if let Some(lanes) = lanes {
+        if let Some(samples) = samples {
             let kind = format!(
-                r#"{{"guard":"Default","active_set":false,"lanes":{lanes},"sink":"Plain"}}"#
+                r#"{{"guard":"Default","active_set":false,"samples":{samples},"sink":"Plain"}}"#
             );
             members.retain(|(name, _)| name != "kind");
             members.push(("kind".into(), Contract::parse(&kind).unwrap().0));
@@ -71,9 +71,27 @@ fn a_caller_map_unit_declares_the_fault_cells_and_states_their_slot() {
             text.contains(&format!("compare_exchange_strong(hawk_unclaimed, {map})")),
             "{text}"
         );
-        // the description lists nothing the caller binds for the cells
-        let description = unit.description.as_deref().unwrap();
-        assert!(!description.contains("active_fault"), "{description}");
+        // the description lists nothing the caller binds for the cells and states them as the planes the door makes
+        let description = Contract::parse(unit.description.as_deref().unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(
+            description.get("door_made").map(Json::to_text).as_deref(),
+            Some(r#"["active_fault"]"#)
+        );
+        for member in [
+            "arg_spec",
+            "planes",
+            "plane_names",
+            "slots",
+            "arg_widths",
+            "arg_shapes",
+        ] {
+            let stated = description
+                .get(member)
+                .map_or_else(Default::default, Json::to_text);
+            assert!(!stated.contains("active_fault"), "{member}: {stated}");
+        }
     }
 }
 
@@ -100,8 +118,8 @@ fn the_unit_that_lists_the_stages_of_a_sum_over_a_caller_map_is_checked() {
 
 #[test]
 fn a_prefix_unit_and_a_kernel_without_a_set_are_unchecked() {
-    for lanes in [Some(r#"{"bits":32,"prefix":true}"#), None] {
-        let answer = lowered_over(lanes);
+    for samples in [Some(r#"{"bits":32,"prefix":true}"#), None] {
+        let answer = lowered_over(samples);
         assert!(!answer.meta_source.contains("EG_UNIT_CHECKED"));
         assert!(answer.meta_source.contains("fault_slot, -1)"));
         for unit in &answer.units {
@@ -139,4 +157,21 @@ fn a_kernel_without_a_set_may_name_a_parameter_after_the_fault_cells() {
         let description = unit.description.as_deref().unwrap();
         assert!(description.contains("active_fault"), "{description}");
     }
+}
+
+#[test]
+fn a_kind_stating_its_set_as_lanes_is_refused_naming_the_member() {
+    let call = typed::calls()
+        .into_iter()
+        .find(|call| call.name == "square_over_c_host")
+        .expect("the fixture line");
+    let why = typed::lowered_after(&call, &|members| {
+        let kind = r#"{"guard":"Default","active_set":false,"lanes":{"bits":32,"prefix":true},"sink":"Plain"}"#;
+        members.retain(|(name, _)| name != "kind");
+        members.push(("kind".into(), Contract::parse(kind).unwrap().0));
+    })
+    .expect_err("a kind with lanes is refused");
+    assert!(why.contains("lanes"), "{why}");
+    let accepted = lowered_over(Some(r#"{"bits":32,"prefix":true}"#));
+    assert!(!accepted.meta_source.contains("EG_UNIT_CHECKED"));
 }

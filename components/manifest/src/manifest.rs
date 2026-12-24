@@ -1,7 +1,7 @@
 //! Reading and checking the manifest `aerie.json` of one AERIE folder.
-use crate::target::{canonical, not_an_id};
+use crate::target::{canonical, not_an_id, shown};
 use aerie_record::json::name;
-use rcore::json::{parse, J};
+use codec::json::{parse, J};
 use std::path::Path;
 
 /// The file a folder holds its manifest in.
@@ -10,6 +10,13 @@ pub const FILE: &str = "aerie.json";
 const MEMBERS: [&str; 3] = ["name", "version", "targets"];
 /// The members every row of `targets` states.
 const ROW_MEMBERS: [&str; 5] = ["request", "about", "cut", "entry", "format"];
+/// The members a row may state: `retired`, the request words the target was once asked by, which a request may no longer use.
+const OPTIONAL_ROW_MEMBERS: [&str; 2] = ["retired", "class"];
+/// Whether `word` can be a row's `class`: one lowercase word naming the kind of machine the target runs on, which a user may type
+/// where a target is named. The rows state the words, the base holds none. A target of no class (freestanding C source) states none.
+fn is_class_word(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase())
+}
 /// The words a row's `cut` states: whether the target leads the lowering of a build or follows the target that does.
 const CUTS: [&str; 2] = ["leads", "follows"];
 /// The words a row's `entry` states: how the target's build is entered.
@@ -24,7 +31,8 @@ fn lacking<'a>(object: &J, wanted: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-/// The checked row for `row` of the manifest at `path`: every member present, the request in its canonical spelling.
+/// The checked row for `row` of the manifest at `path`: every member present and the request in its canonical spelling, the
+/// word a user reads and types.
 fn checked_row(path: &str, row: &J) -> Result<J, String> {
     let J::Obj(members) = row else {
         return Err(format!("{path}: a target row is not an object"));
@@ -39,12 +47,14 @@ fn checked_row(path: &str, row: &J) -> Result<J, String> {
     }
     if let Some((unknown, _)) = members
         .iter()
-        .find(|(k, _)| !ROW_MEMBERS.contains(&k.as_str()))
+        .find(|(k, _)| !ROW_MEMBERS.contains(&&**k) && !OPTIONAL_ROW_MEMBERS.contains(&&**k))
     {
         return Err(format!(
-            "{path}: a target row states {} (the members are {}); a misspelt member is refused, never ignored",
+            "{path}: a target row states {} (the members are {}, and optionally {}); a misspelt member is refused, never \
+             ignored",
             aerie_record::json::quote(unknown),
-            aerie_record::json::python_list(&ROW_MEMBERS)
+            aerie_record::json::python_list(&ROW_MEMBERS),
+            aerie_record::json::python_list(&OPTIONAL_ROW_MEMBERS)
         ));
     }
     for (member, words) in [("cut", &CUTS[..]), ("entry", &ENTRIES[..])] {
@@ -57,25 +67,54 @@ fn checked_row(path: &str, row: &J) -> Result<J, String> {
             ));
         }
     }
+    if let Some(class) = row.get("class") {
+        if !class.str().is_some_and(is_class_word) {
+            return Err(format!(
+                "{path}: the target row member class is {}; it is one lowercase word",
+                name(class)
+            ));
+        }
+    }
     let request = match row.get("request") {
         Some(J::Str(text)) => canonical(text),
         other => Err(not_an_id(&other.map_or_else(|| "None".to_string(), name))),
     }
     .map_err(|why| format!("{path}: the target request: {why}"))?;
-    let pairs = members
+    retired_refusal(path, row)?;
+    let pairs: Vec<_> = members
         .iter()
         .map(|(k, v)| {
             (
                 k.clone(),
                 if k == "request" {
-                    J::Str(request.clone())
+                    J::Str(request.clone().into())
                 } else {
                     v.clone()
                 },
             )
         })
         .collect();
-    Ok(J::Obj(pairs))
+    Ok(J::Obj(pairs.into()))
+}
+
+/// Refuses a row whose `retired` member is not a list of request words, each a target id.
+fn retired_refusal(path: &str, row: &J) -> Result<(), String> {
+    let Some(retired) = row.get("retired") else {
+        return Ok(());
+    };
+    let J::Arr(words) = retired else {
+        return Err(format!(
+            "{path}: the target row member retired is not a list of request words"
+        ));
+    };
+    for word in words.iter() {
+        match word {
+            J::Str(text) => canonical(text).map(|_| ()),
+            other => Err(not_an_id(&name(other))),
+        }
+        .map_err(|why| format!("{path}: the retired request words: {why}"))?;
+    }
+    Ok(())
 }
 
 /// The refusal for a manifest whose members or keys are not those of an AERIE, or `None` when its shape is right.
@@ -94,7 +133,7 @@ fn shape_refusal(path: &str, manifest: &J) -> Option<String> {
     }
     let mut unknown: Vec<&str> = pairs
         .iter()
-        .map(|(k, _)| k.as_str())
+        .map(|(k, _)| &**k)
         .filter(|k| !MEMBERS.contains(k))
         .collect();
     unknown.sort_unstable();
@@ -107,8 +146,8 @@ fn shape_refusal(path: &str, manifest: &J) -> Option<String> {
     })
 }
 
-/// The manifest of `folder`, checked, as the object `{"folder", "name", "version", "targets"}` whose target requests are in their
-/// canonical spelling. The door number and the runtime door are the library's to state, so a manifest that states either is refused
+/// The manifest of `folder`, checked, as the object `{"folder", "name", "version", "targets", "shown"}` whose target requests are in
+/// their canonical spelling and whose `shown` is the name as a user reads it ([`shown`]). The door number and the runtime door are the library's to state, so a manifest that states either is refused
 /// as one that states an unknown member.
 ///
 /// # Errors
@@ -146,14 +185,17 @@ pub fn read(folder: &Path) -> Result<J, String> {
             aerie_record::json::quote(twice)
         ));
     }
-    let mut checked = vec![("folder".to_string(), J::Str(folder.display().to_string()))];
+    let mut checked = vec![("folder".into(), J::Str(folder.display().to_string().into()))];
     for member in MEMBERS {
         let value = if member == "targets" {
-            J::Arr(rows.clone())
+            J::Arr(rows.clone().into())
         } else {
             manifest.get(member).cloned().unwrap_or(J::Null)
         };
-        checked.push((member.to_string(), value));
+        checked.push((member.into(), value));
     }
-    Ok(J::Obj(checked))
+    // the machine name stems the library's file, its entry point and its folder; `shown` is the form a user reads
+    let name = manifest.get("name").and_then(J::str).unwrap_or_default();
+    checked.push(("shown".into(), J::Str(shown(name).into())));
+    Ok(J::Obj(checked.into()))
 }

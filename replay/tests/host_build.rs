@@ -9,6 +9,10 @@
 //!    `-o {object}`), element by element;
 //!  * `link` for each system is the compiler, the old link-only elements in their order, and `{objects}`.
 //!
+//! The one difference the rule allows: in the shape `roots` the new compile command carries the include root of the IR's
+//! headers (`ADDED`), which the old command did not need. The test removes exactly those elements, in their stated place,
+//! before it compares.
+//!
 //! A line the old code refused (an unknown profile or level, a vector profile its compiler cannot build) must be refused by the
 //! facts question too. Nothing is adjusted: a difference is printed and fails the test.
 #![allow(
@@ -17,7 +21,7 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
-use aether_writers::contract::{Contract, Json};
+use aether_contract::json::{Contract, Json};
 
 /// The recorded old argv, one JSON line for each combination: fixed reference data of the build rules, which no tool of this tree
 /// writes again.
@@ -69,20 +73,32 @@ fn stated(row: &Json) -> String {
 
 /// The commands a facts answer states for a recorded line, or why it refused.
 fn asked(row: &Json) -> Result<Json, String> {
-    let dir = aerie_replay::merged_facts();
     let state = aerie_replay::host_stated(&stated(row)).map_err(String::from)?;
-    let answer = aerie_replay::answer_host(
-        &dir,
-        &identity(row),
-        &aerie_cpu_lib::host_state::probe(),
-        &state,
-    )
-    .map_err(String::from)?;
+    let answer =
+        aerie_replay::answer_host(&identity(row), &aerie_cpu_lib::host_state::probe(), &state)
+            .map_err(String::from)?;
     let machine = Contract::parse(&answer).unwrap().0;
     Ok(machine
         .get("host_build")
         .expect("a host_build record")
         .clone())
+}
+
+/// The elements the new command adds to the old one in the header shape `roots`: the include root of the IR's headers, as the pair
+/// `-I {include:raptor}`, directly after the include root of eagle's headers. The recorded old command lacks them; nothing else
+/// differs. The shape `served` has one served folder and no such roots: its command is the old one unchanged.
+const ADDED: [&str; 2] = ["-I", "{include:raptor}"];
+
+/// The command without the elements `ADDED` names: in the shape `roots` (it states `{include:eagle}`) they must stand exactly
+/// once, directly after it; in the other shape they must not stand at all. None when the command breaks that.
+fn without_added(argv: Vec<String>) -> Option<Vec<String>> {
+    let added = argv.windows(2).filter(|w| w == &ADDED).count();
+    let Some(eagle) = argv.iter().position(|a| a == "{include:eagle}") else {
+        return (added == 0).then_some(argv);
+    };
+    let at = eagle + 1;
+    let after_eagle = argv.get(at..at + 2).is_some_and(|w| w == ADDED);
+    (added == 1 && after_eagle).then(|| [&argv[..at], &argv[at + 2..]].concat())
 }
 
 /// Whether the old argv and the commands the answer states agree, by the rule above.
@@ -114,7 +130,10 @@ fn agree(old: &[String], defines: &[String], build: &Json) -> bool {
         let middle: Vec<String> = argv[1..objects.unwrap_or(argv.len())].to_vec();
         argv[0] == "{compiler}" && middle == link && objects == Some(argv.len() - 1)
     });
-    compile == unit_compile && linked
+    if without_added(unit_compile.clone()).as_ref() != Some(&compile) {
+        eprintln!("OLD {compile:?}\nNEW {unit_compile:?}");
+    }
+    without_added(unit_compile).is_some_and(|unit_compile| compile == unit_compile) && linked
 }
 
 #[test]
@@ -159,11 +178,9 @@ fn the_commands_of_every_recorded_combination_are_the_old_ones() {
 
 #[test]
 fn a_stated_gcc_release_decides_the_masked_call_flag() {
-    let dir = aerie_replay::merged_facts();
     let flag = |release: &str, witness: &str| {
         let text = format!("{{\"headers\":\"roots\",\"isa\":\"x86_64\",\"vector_isa\":\"avx2\",\"host_profile\":\"native-vector-math\",\"gcc\":true,\"gcc_release\":\"{release}\",\"masked_call_witness\":\"{witness}\"}}");
         let answer = aerie_replay::answer_host(
-            &dir,
             "g++ || g++ || 0",
             &aerie_cpu_lib::host_state::probe(),
             &aerie_replay::host_stated(&text).unwrap(),
@@ -180,11 +197,9 @@ fn a_stated_gcc_release_decides_the_masked_call_flag() {
 
 #[test]
 fn headers_are_required_and_closed() {
-    let dir = aerie_replay::merged_facts();
     let refusal = |record: &str| -> String {
         let state = aerie_replay::host_stated(record).unwrap();
         aerie_replay::answer_host(
-            &dir,
             "c++ || clang version 17.0.1 || 0",
             &aerie_cpu_lib::host_state::probe(),
             &state,
@@ -200,9 +215,7 @@ fn headers_are_required_and_closed() {
 #[test]
 fn the_unit_and_the_set_compile_each_have_one_place_for_defines() {
     let state = aerie_replay::host_stated(r#"{"headers":"served","gcc":false}"#).unwrap();
-    let dir = aerie_replay::merged_facts();
     let answer = aerie_replay::answer_host(
-        &dir,
         "c++ || clang version 17.0.1 || 0",
         &aerie_cpu_lib::host_state::probe(),
         &state,

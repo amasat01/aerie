@@ -16,18 +16,17 @@
 mod common;
 mod typed;
 use aerie_lowering::lower::request::KernelRequest;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
+use aerie_replay::Target;
+use aether_contract::json::{Contract, Json};
 use std::sync::Mutex;
 
 /// Where each panic of the sweep happened, as `file:line` and the message.
 static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The members that carry a node handle, a target or a name: the classes the mutations are made in.
-const CLASSES: [&str; 8] = [
+const CLASSES: [&str; 7] = [
     "sinks",
-    "targets",
-    "companions",
+    "target",
     "planes",
     "shared",
     "reserved_names",
@@ -128,20 +127,6 @@ fn mutants(request: &Json) -> Vec<(String, Json)> {
     out
 }
 
-/// The request with its `facts` answers (texts of JSON) left as they are: only the request's own members are mutated.
-fn without_facts(request: &Json) -> Json {
-    let Json::Obj(members) = request else {
-        unreachable!("an object")
-    };
-    Json::Obj(
-        members
-            .iter()
-            .filter(|(k, _)| k != "facts")
-            .cloned()
-            .collect(),
-    )
-}
-
 /// Every fixture request, changed one member at a time, is refused or lowered and never panics.
 #[test]
 fn no_mutated_request_panics() {
@@ -159,18 +144,14 @@ fn no_mutated_request_panics() {
         } else {
             Target::Host
         };
-        let good = typed::request_for(&call, target, &[], false);
+        let good = typed::request_for(&call, target, false);
         assert!(
             typed::run(&call, &good).is_ok(),
             "{}: the unmutated request lowers",
             call.name
         );
         let whole = Contract::parse(&good.to_json()).unwrap().0;
-        let facts = whole.get("facts").unwrap().clone();
-        for (what, mut mutant) in mutants(&without_facts(&whole)) {
-            if let Json::Obj(members) = &mut mutant {
-                members.push(("facts".into(), facts.clone()));
-            }
+        for (what, mutant) in mutants(&whole) {
             let text = mutant.to_text();
             tried += 1;
             let done = std::panic::catch_unwind(|| {
@@ -262,16 +243,18 @@ fn a_negative_body_sink_is_refused() {
     );
 }
 
-/// A request for no target is not a request for one build.
+/// A request for an empty target id is not a request for one build.
 #[test]
 fn a_request_for_no_target_is_refused() {
-    refusal(&["targets"], &Json::Arr(vec![]));
+    let why = refusal(&["target"], &Json::Str(String::new()));
+    assert!(why.contains("serves the target host"), "{why}");
 }
 
-/// A target no library serves is refused.
+/// A target id this library does not serve is refused by name.
 #[test]
 fn a_target_no_library_serves_is_refused() {
-    refusal(&["targets"], &Json::Arr(vec![Json::Str("Tpu".into())]));
+    let why = refusal(&["target"], &Json::Str("tpu".into()));
+    assert!(why.contains("not tpu"), "{why}");
 }
 
 /// A derived member that bears the kernel's own name would make two units of one name.
@@ -296,13 +279,11 @@ fn a_derived_member_sink_past_the_nodes_is_refused() {
     );
 }
 
-/// The same target twice is not a request for one build.
+/// A target stated as a list is not a request for one build.
 #[test]
-fn a_target_asked_twice_is_refused() {
-    refusal(
-        &["targets"],
-        &Json::Arr(vec![Json::Str("Host".into()), Json::Str("Host".into())]),
-    );
+fn a_target_stated_as_a_list_is_refused() {
+    let why = refusal(&["target"], &Json::Arr(vec![Json::Str("host".into())]));
+    assert!(why.contains("target"), "{why}");
 }
 
 /// A kernel without a name has none to state its units by.
@@ -323,4 +304,18 @@ fn a_plane_stated_twice_is_refused() {
                 .collect(),
         ),
     );
+}
+
+#[test]
+fn a_request_states_its_sample_space_and_refuses_the_retired_member_by_name() {
+    let call = typed::calls()
+        .into_iter()
+        .find(|call| call.name == "matrix_item_device")
+        .expect("a kernel of the fixture");
+    let text = typed::request_for(&call, Target::Device, false).to_json();
+    assert!(text.contains("\"sample_space\""), "{text}");
+    assert!(!text.contains("lane_space"), "{text}");
+    let retired = text.replace("\"sample_space\"", "\"lane_space\"");
+    let refusal = KernelRequest::from_json(&retired).expect_err("the retired member");
+    assert!(refusal.reason.contains("lane_space"), "{}", refusal.reason);
 }

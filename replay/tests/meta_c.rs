@@ -147,6 +147,7 @@ fn targets_of(table: &StepsTable) -> Vec<TargetRecord> {
                 number("ptx_isa", 85),
                 text("range_function", "u_range"),
             ],
+            plan: None,
         },
         TargetRecord {
             key: "host".into(),
@@ -160,6 +161,7 @@ fn targets_of(table: &StepsTable) -> Vec<TargetRecord> {
             realisations: vec![ScratchRealisation::Plane, ScratchRealisation::Local],
             steps_reverse: Some(table.clone()),
             facts: vec![],
+            plan: None,
         },
     ]
 }
@@ -218,13 +220,13 @@ fn full_tree() -> UnitMeta {
         }],
         keyed: vec![keyed],
         team_planes: vec![TeamPlane {
-            dtype: WireDtype::BandPartial,
+            dtype: WireDtype::EmulatedPartial,
             unit: PlaneUnit::Target,
             layout: PlaneLayout::PlaneMajor,
             wide: WideLayout::WarpTiled,
             keyed: Some(0),
             target_slot: Some(1),
-            per_lane: 5,
+            size: 5,
             fill: -1,
             name: "tp".into(),
             target_stage: Some(1),
@@ -243,6 +245,7 @@ fn full_tree() -> UnitMeta {
                 branches: vec![reference.clone(), reference.clone()],
                 sweep: None,
                 branch_costs: vec![],
+                ..Dispatch::default()
             },
             Dispatch {
                 strategy: DispatchStrategy::Segmented,
@@ -256,6 +259,7 @@ fn full_tree() -> UnitMeta {
                 branches: vec![reference.clone(), reference.clone()],
                 sweep: Some(reference.clone()),
                 branch_costs: vec![],
+                ..Dispatch::default()
             },
             Dispatch {
                 strategy: DispatchStrategy::Auto,
@@ -304,7 +308,7 @@ fn full_tree() -> UnitMeta {
         name: "u".into(),
         digest,
         pattern: Pattern::Pure,
-        scalar_type: ScalarType::Banded,
+        precision: Precision::Emulated,
         address_bytes: 4,
         stages: vec![Stage {
             unit: reference,
@@ -322,8 +326,8 @@ fn full_tree() -> UnitMeta {
             index_map_slot: Some(0),
             index_count_slot: Some(1),
             group: 4,
-            lane_labels: vec![Some("key".into()), None],
-            lane_extents: vec![-1, 5],
+            sample_labels: vec![Some("key".into()), None],
+            sample_extents: vec![-1, 5],
             plane_axes: vec![PlaneAxes {
                 slot: 0,
                 labels: vec![Some("k".into())],
@@ -344,17 +348,17 @@ fn full_tree() -> UnitMeta {
         }),
         targets: targets_of(&table),
         gemm: Some(Gemm {
-            lane_fanin: 6,
+            sample_fanin: 6,
             calls: vec![GemmCall {
                 flags: GEMM_TRANS_A | GEMM_ACCUMULATE,
                 a_slot: 1,
                 b_slot: 0,
                 c_slot: 2,
                 a_rows: 8,
-                a_cols: GEMM_PER_LANE,
+                a_cols: GEMM_PER_SAMPLE,
                 b_rows: 8,
                 b_cols: 6,
-                c_rows: GEMM_PER_LANE,
+                c_rows: GEMM_PER_SAMPLE,
                 c_cols: 6,
             }],
         }),
@@ -415,7 +419,7 @@ fn full_tree() -> UnitMeta {
 #[test]
 fn the_records_cross_the_wire_unchanged() {
     let unit = full_tree();
-    let json = aether_writers::contract::Contract::parse(&unit.put().to_text())
+    let json = aether_contract::json::Contract::parse(&unit.put().to_text())
         .unwrap()
         .0;
     assert_eq!(UnitMeta::get(Some(&json), "meta").unwrap(), unit);
@@ -458,7 +462,7 @@ fn every_closed_set_and_name_is_the_headers() {
     }
     sets!(
         Pattern,
-        ScalarType,
+        Precision,
         SlotRole,
         WireDtype,
         Access,
@@ -548,7 +552,7 @@ int main(void) {
     }
     const struct eg_unit_meta* unit = eg_unit_library_meta()->units[0];
     const struct eg_unit_gemm* gemm = unit->gemm;
-    printf("gemm %d fanin %lld host_entry %s\n", gemm ? gemm->n_calls : -1, gemm ? (long long)gemm->lane_fanin : -1,
+    printf("gemm %d fanin %lld host_entry %s\n", gemm ? gemm->n_calls : -1, gemm ? (long long)gemm->sample_fanin : -1,
            unit->n_targets && unit->targets[0]->entry ? "kept" : "dropped");
     if (gemm) {
         const struct eg_unit_gemm_call* c = gemm->calls[0];
@@ -609,7 +613,7 @@ fn a_c_reader_of_the_compiled_record_sees_the_branch_costs_and_the_products_that
         // a unit with the member keeps its kernel: a host plan runs it, and a device plan the door cannot route does
         "gemm 1 fanin 6 host_entry kept\n",
         "call flags 9 slots 1 0 2 shape 8 -1 8 6 -1 6\n",
-        // the group record: AXES over lane axis 1, bound 5, one scratch of 3-value rows (15 scalars, 120 bytes) and the work array of a
+        // the group record: AXES over sample axis 1, bound 5, one scratch of 3-value rows (15 scalars, 120 bytes) and the work array of a
         // reduce (5 scalars, 40 bytes)
         "group 1 phases 2 key -1 count 0 max 5 bound 0 bytes 160 axes 1 first 1 scratch 2\n",
         "scratch t kind 0 dtype 0 rank 1 shape 3 elements 15 bytes 120\n",
@@ -683,7 +687,7 @@ fn lowered_kernels_of_every_shape_write_sources_that_compile() {
     let dir = scratch("typed_kernels");
     let mut metas = vec![];
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], true);
+        let answer = typed::lowered(&call, true);
         std::fs::write(dir.join(format!("{}.c", call.name)), &answer.meta_source)
             .expect("the source");
         metas.extend(answer.units.into_iter().map(|unit| unit.meta));
@@ -748,4 +752,20 @@ fn lowered_kernels_of_every_shape_write_sources_that_compile() {
     for (member, knows) in NOT_COMPUTED {
         println!("not computed yet: {member} -> {knows}");
     }
+}
+
+#[test]
+fn the_meta_text_names_the_axes_of_the_sample_space() {
+    let mut seen = 0;
+    for call in typed::calls() {
+        let text = typed::lowered(&call, false).meta_source;
+        for word in ["n_sample_axes", "sample_labels", "sample_extents"] {
+            assert!(text.contains(word), "{}: no {word}", call.name);
+        }
+        for word in ["n_lane_axes", "lane_labels", "lane_extents"] {
+            assert!(!text.contains(word), "{}: still {word}", call.name);
+        }
+        seen += 1;
+    }
+    assert!(seen >= 25, "{seen} calls");
 }

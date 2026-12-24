@@ -3,8 +3,8 @@
 //! found, the program calls, headers served from memory, the same store and refusals, and the figures read off the image.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{build_shared, elf_image, member, output_of, runs, scratch, script};
-use rcore::json::J;
 use std::fs;
 use std::path::Path;
 use toolkit::{wire, Env, HeaderTree, Kind, Toolkit};

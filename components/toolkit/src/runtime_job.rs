@@ -8,8 +8,8 @@ use crate::runtime::Runtime;
 use crate::store::{self, Built, Entry, Store};
 use crate::toolkit::Toolkit;
 use crate::wire;
-use rcore::json::J;
-use rcore::sha256;
+use codec::json::J;
+use codec::sha256;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -97,7 +97,8 @@ impl Toolkit {
         }
         let trees = self.trees_named(&runtime.trees)?;
         let mut parts = vec![
-            "toolkit.runtime/2".to_string(),
+            self.library_identity()?.to_string(),
+            "toolkit.runtime/3".to_string(),
             library.identity()?,
             job.text.clone(),
             job.name.clone(),

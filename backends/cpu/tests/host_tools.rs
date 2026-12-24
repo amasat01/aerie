@@ -2,8 +2,8 @@
 //! the machine limits (address space, source size, time) the table reads from the `HAWK_COMPILE_*` variables.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{fake_compiler, scratch, unit};
-use rcore::json::J;
 use std::fs;
 use std::path::{Path, PathBuf};
 use toolkit::{wire, Env, Kind, Toolkit};

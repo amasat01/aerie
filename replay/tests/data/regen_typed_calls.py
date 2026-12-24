@@ -9,20 +9,21 @@ machine of its own (the tests do) and the file is the same on every machine. The
 build does (no self-check block in the unit texts); a reader that wants the texts of a single kernel
 sets `exports_block` to true.
 
-The kernels cover what the tests that read the file need: a plain kernel under a lane broadcast, a
-split kernel, an events kernel, a sum over every lane, an ordered sum over rows, a chain of four
-kernels, and a mutable matrix and an index-lane kernel on the device. Further kernels state one
+The kernels cover what the tests that read the file need: a plain kernel under a sample broadcast, a
+split kernel, an events kernel, a sum over every sample, an ordered sum over rows, a chain of four
+kernels, and a mutable matrix and an index-sample kernel on the device. Further kernels state one
 property each of the units the lowering writes: the stages of a split kernel (a mean and a standard
 score, a centred vector), the block sums of a key, a sorted index, a dense contraction, an automatic
-dispatch group (static and state-dependent selector, and inside a fused loop on both targets) and
-a segmented one whose branch units place wide values.
+dispatch group (static and state-dependent selector, and inside a fused loop on both targets), a
+segmented one whose branch units place wide values, and a plain wide kernel the device writes as a
+warp per sample.
 
 Regenerate when the request format changes, from a folder that holds no Python module named like the
 standard library, with the front end and the built libraries it loads on the path: `python
 regen_typed_calls.py`.
 """
 
-# The kernels are written in the front end's kernel language: a kernel names its lane axes inside an
+# The kernels are written in the front end's kernel language: a kernel names its sample axes in an
 # annotation, assigns its output parameter and needs no docstring, which the checker reads as
 # undefined names and unused locals.
 # ruff: noqa: F821, F841, D103
@@ -97,22 +98,22 @@ BATCH, N_IN, SLOT_ROW, G, K = 256, 8, 9, 5, 2
 FEAT_ROW = N_IN * BATCH
 
 
-def _feat(feat, slot, lane):
-    return feat.at(slot * FEAT_ROW + lane)
+def _feat(feat, slot, sample):
+    return feat.at(slot * FEAT_ROW + sample)
 
 
-def _edge(feat, th, lane, b):
-    i = m.index(_feat(feat, 0, lane), G)
+def _edge(feat, th, sample, b):
+    i = m.index(_feat(feat, 0, sample), G)
     acc = 0.0
     for r in range(K + 1):
-        acc = acc + _feat(feat, 1 + r, lane) * th.at(b + 2 + i + r)
+        acc = acc + _feat(feat, 1 + r, sample) * th.at(b + 2 + i + r)
     return acc
 
 
 @kernel
-def forward_edges(lane: Index, feat: Table[Scalar], th: Table[Scalar], y: Mutable[Scalar]):
+def forward_edges(sample: Index, feat: Table[Scalar], th: Table[Scalar], y: Mutable[Scalar]):
     j, s = m.split_index(BATCH)
-    acc = 0.0 * m.real(lane)
+    acc = 0.0 * m.real(sample)
     for e in range(N_IN):
         at = e * BATCH + s
         b = (j * N_IN + e) * SLOT_ROW
@@ -145,7 +146,7 @@ LONG = 4100
 
 
 @kernel
-def ordered_sum(lane: Grid["key", "row":ROWS], j: Vector[LONG], r: Scalar) -> Vector[LONG]:
+def ordered_sum(sample: Grid["key", "row":ROWS], j: Vector[LONG], r: Scalar) -> Vector[LONG]:
     return hawk.sum(j * r, over="row", contract="ordered")
 
 
@@ -170,14 +171,14 @@ def scaled_vector(a: Vector[3], b: Scalar, y: Mutable[Vector[3]]):
 
 
 @kernel
-def square_lanes(lane: Grid["a", "b":4, "c":6], x: Scalar) -> Scalar:
+def square_samples(sample: Grid["a", "b":4, "c":6], x: Scalar) -> Scalar:
     return x * x
 
 
 def square_over_c() -> Kernel:
-    """`square_lanes` with `x` given along `c` only, as the twin that reads its compact plane."""
-    kept = _broadcast.kept_axes((6,), (), square_lanes.lane_space, 3)
-    return _broadcast.twin(square_lanes, {"x": kept})
+    """`square_samples` with `x` given along `c` only, as the twin that reads its compact plane."""
+    kept = _broadcast.kept_axes((6,), (), square_samples.sample_space, 3)
+    return _broadcast.twin(square_samples, {"x": kept})
 
 
 @kernel
@@ -198,12 +199,12 @@ BLOCK = 8
 
 
 @kernel
-def gram(lane: Grid["key", "row":BLOCK], j: Vector[BLOCK]) -> Matrix[BLOCK, BLOCK]:
+def gram(sample: Grid["key", "row":BLOCK], j: Vector[BLOCK]) -> Matrix[BLOCK, BLOCK]:
     return hawk.sum(m.outer(j, j), over="row")
 
 
 @kernel
-def grad(lane: Grid["key", "row":BLOCK], j: Vector[BLOCK], r: Scalar) -> Vector[BLOCK]:
+def grad(sample: Grid["key", "row":BLOCK], j: Vector[BLOCK], r: Scalar) -> Vector[BLOCK]:
     return hawk.sum(j * r, over="row")
 
 
@@ -314,6 +315,14 @@ def _mask_vec(tbl, n):
 
 
 @kernel
+def fill_mask(a: Scalar, swg: Table["i":WIDE], bf: Mutable[Vector[WIDE]]):
+    r = _wide_zeros(WIDE)
+    for j in range(WIDE):
+        r[j] = a * (j + 1.5)
+    bf = r * _mask_vec(swg, WIDE)
+
+
+@kernel
 def fill_mask_seg(
     k: Mutable[Index],
     a: Scalar,
@@ -372,6 +381,7 @@ def calls() -> list:
         ("keyed_store_reversed_host", keyed_store, "host", None),
         ("whole_sum_reversed_host", whole_sum, "host", None),
         ("double_device", double, "cuda", None),
+        ("fill_mask_device", fill_mask, "cuda", None),
     ]
 
 
