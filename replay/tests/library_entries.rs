@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod merge_input;
 mod typed;
-use aerie_lowering::lower::request::KernelAnswer;
+use aerie_lowering::lower::request::{KernelAnswer, WideForm};
 use aerie_lowering::lower::set_text;
 use aerie_lowering::lower::unit_meta::Wire;
 use aerie_replay::Target;
@@ -184,4 +184,79 @@ fn every_target_of_a_file_finds_by_its_own_digest_the_unit_its_library_registers
     assert!(teamed > 0, "no entry holds the team of a stage");
     assert!(split > 0, "no unit has two entries");
     assert!(shared > 0, "no unit shares one entry between the targets");
+}
+
+/// The device answer and the host answer to a call, both asked with the thread form and `launch_bounds` of 128 threads; the host
+/// writes no exports block into its text, as a text that is compiled alone does not ask for one, the device keeps its own.
+fn bounded(call: &typed::Call) -> [KernelAnswer; 2] {
+    let ask = |target: Target, exports_block: bool| {
+        let mut request = typed::request_for(call, target, exports_block);
+        request.settings.wide_form = WideForm::Thread;
+        request.settings.launch_bounds = Some((128, 2));
+        request
+    };
+    let device = typed::run_on(call, &ask(Target::Device, true), Some("sm_75")).unwrap();
+    // the host card declares no launch bounds: the library resets them
+    let host = typed::run(call, &ask(Target::Host, false)).unwrap();
+    [device, host]
+}
+
+/// A build of a host and a device with `launch_bounds` links in both orders: the device's block is the device's and the host's is
+/// the host's own, two entries of the unit under one digest, each with its own block.
+#[test]
+fn a_host_and_a_device_with_launch_bounds_link_with_each_targets_own_block() {
+    let (mut refused, mut both_blocks) = (vec![], 0);
+    for call in typed::calls().into_iter().chain(typed::finishing_calls()) {
+        let [device, host] = bounded(&call);
+        for order in [["cuda", "host"], ["host", "cuda"]] {
+            let texts = match order[0] {
+                "cuda" => [device.to_json(), host.to_json()],
+                _ => [host.to_json(), device.to_json()],
+            };
+            let merged =
+                aerie_lowering::lower::merge(&merge_input::input(&order, &[&texts[0], &texts[1]]))
+                    .unwrap();
+            let merged = KernelAnswer::from_json(&merged).unwrap();
+            match set_text(&input(&merged)) {
+                Err(why) => refused.push(format!("{} {order:?}: {}", call.name, why.reason)),
+                Ok(text) => {
+                    if text.contains("M(block, 128)") && text.contains("M(block, 0)") {
+                        both_blocks += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(refused, Vec::<String>::new());
+    assert!(both_blocks > 0, "an entry states 128 and another 0");
+}
+
+/// Two targets whose entries differ in a member the digest covers, under one digest, are still refused at link.
+#[test]
+fn two_targets_that_differ_in_what_the_digest_covers_under_one_digest_are_refused_at_link() {
+    let call = typed::calls().into_iter().next().unwrap();
+    let device = typed::request_for(&call, Target::Device, true);
+    let device = typed::run_on(&call, &device, Some("sm_75")).unwrap();
+    let host = typed::request_for(&call, Target::Host, true);
+    let host = typed::run(&call, &host).unwrap();
+    let texts = [device.to_json(), host.to_json()];
+    let merged = aerie_lowering::lower::merge(&merge_input::input(
+        &["cuda", "host"],
+        &[&texts[0], &texts[1]],
+    ))
+    .unwrap();
+    let mut merged = KernelAnswer::from_json(&merged).unwrap();
+    set_text(&input(&merged)).expect("the build links as it is");
+    let unit = &mut merged.units[0];
+    let mut plan = unit.meta.plan();
+    plan.launch.group += 7;
+    let record = unit
+        .meta
+        .targets
+        .iter_mut()
+        .find(|record| record.key == "host")
+        .unwrap();
+    record.plan = Some(plan);
+    let why = set_text(&input(&merged)).unwrap_err().reason;
+    assert!(why.contains("states one digest for both"), "{why}");
 }
