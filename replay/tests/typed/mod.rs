@@ -24,6 +24,20 @@ pub struct Call {
     pub dump: String,
 }
 
+/// A call of the name `name` whose request is the object `request` and whose nodes are the dump text `dump`: a kernel the fixture file
+/// does not hold, stated as a front end would state it.
+#[allow(
+    dead_code,
+    reason = "only the file that builds chains of its own uses it"
+)]
+pub fn stated(name: &str, request: Json, dump: String) -> Call {
+    Call {
+        name: name.into(),
+        request,
+        dump,
+    }
+}
+
 /// The call with its plane `from` named `to` in the request and in the nodes, as a front end that names it so would state it.
 pub fn renamed(call: &Call, from: &str, to: &str) -> Call {
     let request = Contract::parse(

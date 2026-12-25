@@ -1,6 +1,6 @@
 //! The chain step: a chain of kernels is one kernel when the fusion rule fuses every boundary between its members, else a unit per
 //! piece, each piece reading what an earlier piece handed on in a plane the runtime makes per sample. The IR decisions (the
-//! composition, the cuts, the pieces) come from the wing analysis; this module reads the fusion row of the build's target from the facts and
+//! composition, the cuts, the pieces) come from the wing analysis; this module reads the fusion row of the library's own card and
 //! hands the pieces to the steps that follow as pending units.
 use super::request::{DeclaredSlot, KernelRequest, Member};
 use super::stage_block::{PlaneRecord, StageRecord, StageSpace};
@@ -59,28 +59,6 @@ fn declared_by_members(members: &[Member]) -> Result<Vec<DeclaredSlot>, Refusal>
     Ok(declared)
 }
 
-/// The build's one fusion row: the leader's when this library lowers beside one, else the device's when the target is a device,
-/// else this host's.
-pub(super) fn fusion_row(
-    request: &KernelRequest,
-    cards: &dyn super::card::TargetCards,
-    docs: &CardSet,
-) -> Result<facts::FusionRow, Refusal> {
-    if let Some((leader, peer)) = &request.peer {
-        return peer
-            .fusion
-            .as_ref()
-            .map(super::peer::fusion_row)
-            .ok_or_else(|| {
-                bad(format!(
-                    "{:?}: the {leader:?} library states no fusion row for a chain",
-                    request.name
-                ))
-            });
-    }
-    cards.fusion_row(request, docs)
-}
-
 /// The unit that lists the pieces of a cut chain: the whole chain composed as one kernel, so its slots are every plane the caller
 /// binds over the chain, whichever piece reads or writes it.
 fn source_of(
@@ -112,7 +90,7 @@ pub(super) fn expand(
     members: &[Member],
     (cards, docs): (&dyn super::card::TargetCards, &CardSet),
 ) -> Result<Vec<Pending>, Refusal> {
-    let row = fusion_row(request, cards, docs)?;
+    let row = cards.fusion_row(request, docs)?;
     let named: Vec<ChainMember> = members
         .iter()
         .map(|m| ChainMember {

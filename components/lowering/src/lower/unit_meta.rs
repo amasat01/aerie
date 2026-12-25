@@ -1121,21 +1121,6 @@ record! {
     }
 }
 record! {
-    /// The fusion row the leading library cut a chain with.
-    pub struct PeerFusion {
-        /// The registers a kernel uses before any value.
-        pub regs_base: i64,
-        /// The register file.
-        pub regs_file: i64,
-        /// The cost of one more launch, in microseconds.
-        pub launch_us: Option<f64>,
-        /// The cost of one byte through a plane, in microseconds.
-        pub plane_us_per_byte: Option<f64>,
-        /// The cost of a byte of local frame over a byte of plane.
-        pub local_over_plane: Option<f64>,
-    }
-}
-record! {
     /// The numbers the steps of the lowering decided the cut on.
     pub struct PeerNumbers {
         /// The most elements a fold stays unrolled over.
@@ -1159,14 +1144,11 @@ record! {
     }
 }
 record! {
-    /// What a library that lowers the same build beside the leading one must match: the numbers the cut was decided on, the fusion
-    /// row of a chain, whether the leader runs a contraction directly, the build setting keys its target declares and the names of
+    /// What a library that lowers the same build beside the leading one must match: the numbers the cut was decided on, whether the leader runs a contraction directly, the build setting keys its target declares and the names of
     /// its units in order (the cut). The caller hands it unread into the other libraries' requests.
     pub struct PeerRecord {
         /// The numbers the steps decided on.
         pub numbers: PeerNumbers,
-        /// The fusion row, stated for a chain of kernels.
-        pub fusion: Option<PeerFusion>,
         /// Whether a dense contraction is run directly instead of as a matrix product.
         pub direct_contraction: bool,
         /// The build setting keys the leader's target declares: a companion accepts a stated setting its own card does not name

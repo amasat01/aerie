@@ -1,10 +1,9 @@
 //! The record that lets several libraries lower one build to the same cut: what a library states of its own decisions
-//! (`record`), how a library that lowers beside it takes them over (`lay_over`, `fusion_row`) and the check that its units are the
+//! (`record`), how a library that lowers beside it takes them over (`lay_over`) and the check that its units are the
 //! units the leader named (`check_cut`).
 use super::card::BuildNumbers;
 use super::request::KernelRequest;
-use super::unit_meta::{PeerFusion, PeerNumbers, PeerRecord, UnitMeta};
-use crate::facts::FusionRow;
+use super::unit_meta::{PeerNumbers, PeerRecord, UnitMeta};
 use aether_contract::refuse::{bad, Refusal};
 
 /// The numbers the steps of a lowering decide on, as a card states them.
@@ -39,41 +38,23 @@ pub(super) fn lay_over(card: BuildNumbers, peer: &PeerNumbers) -> BuildNumbers {
     }
 }
 
-/// The fusion row a leader stated, as the chain step reads it.
-pub(super) fn fusion_row(row: &PeerFusion) -> FusionRow {
-    FusionRow {
-        regs_base: row.regs_base,
-        regs_file: row.regs_file,
-        launch_us: row.launch_us,
-        plane_us_per_byte: row.plane_us_per_byte,
-        local_over_plane: row.local_over_plane,
-    }
-}
-
 /// The record a library states of a lowering it has done: the numbers it decided on, the fusion row of a chain (none for another
 /// body), whether its contraction runs directly, the setting keys its target declares, and the names of its units.
 pub(super) fn record(
     deciding: &BuildNumbers,
-    fusion: Option<&FusionRow>,
     (direct_contraction, settings): (bool, &[String]),
     units: &[&UnitMeta],
 ) -> PeerRecord {
     PeerRecord {
         numbers: numbers_of(deciding),
-        fusion: fusion.map(|row| PeerFusion {
-            regs_base: row.regs_base,
-            regs_file: row.regs_file,
-            launch_us: row.launch_us,
-            plane_us_per_byte: row.plane_us_per_byte,
-            local_over_plane: row.local_over_plane,
-        }),
         direct_contraction,
         settings: settings.to_vec(),
         units: units.iter().map(|u| u.name.clone()).collect(),
     }
 }
 
-/// Whether `name` is a unit the stage split of the kernel `entry` makes: its source unit or a numbered stage.
+/// Whether `name` is a unit the library's own split of the kernel `entry` makes: its source unit, or a numbered one (a stage, or a piece
+/// of a chain its own fusion row cut).
 pub(super) fn is_stage_of(entry: &str, name: &str) -> bool {
     name.strip_prefix(entry)
         .and_then(|rest| rest.strip_prefix('_'))

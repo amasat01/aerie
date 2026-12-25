@@ -374,17 +374,8 @@ pub fn lower<B: Backend>(
     let metas: Vec<&unit_meta::UnitMeta> = units.iter().map(|u| &u.meta).collect();
     peer::check_cut(&request, &metas)?;
     let meta_source = meta_c::source(&metas)?;
-    let fusion = match request.body {
-        Body::Chain(_) => Some(chain::fusion_row(&request, cards.target.as_ref(), docs)?),
-        _ => None,
-    };
     let direct = cards.contraction_route(&request)? == card::ContractionRoute::Direct;
-    let peer = peer::record(
-        &cards.deciding,
-        fusion.as_ref(),
-        (direct, cards.target.settings()),
-        &metas,
-    );
+    let peer = peer::record(&cards.deciding, (direct, cards.target.settings()), &metas);
     Ok(KernelAnswer {
         working_set_bytes: working_set(ctx, &request, &cards)?,
         wide_class: cards.target.wide_class().map(String::from),
