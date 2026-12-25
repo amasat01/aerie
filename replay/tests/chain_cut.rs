@@ -147,15 +147,6 @@ fn names(answer: &KernelAnswer) -> Vec<String> {
     answer.units.iter().map(|u| u.meta.name.clone()).collect()
 }
 
-/// The texts of the units an answer holds, in order.
-fn texts(answer: &KernelAnswer) -> Vec<String> {
-    answer
-        .units
-        .iter()
-        .flat_map(|u| u.texts.iter().map(|t| t.text.clone()))
-        .collect()
-}
-
 /// What the device library answers to the call, what the host library answers alone, and the merge of the two answers: the build of
 /// both targets.
 fn answers(call: &typed::Call) -> (KernelAnswer, KernelAnswer, KernelAnswer) {
@@ -170,7 +161,8 @@ fn answers(call: &typed::Call) -> (KernelAnswer, KernelAnswer, KernelAnswer) {
     (device, alone, KernelAnswer::from_json(&merged).unwrap())
 }
 
-/// The names of the units the host target lists in a merged answer and the texts it writes for them.
+/// The names of the units the host target lists in an answer (the units whose description has an entry of the host) and the texts
+/// it writes for them.
 fn host_pieces(merged: &KernelAnswer) -> (Vec<String>, Vec<String>) {
     let lists_host = |unit: &&aerie_lowering::lower::request::UnitAnswer| {
         let text = unit.description.as_ref().expect("a description");
@@ -200,7 +192,7 @@ fn the_chain_pieces_of_a_library_in_a_build_of_two_targets_are_its_pieces_built_
             names(&alone)
         );
         let (mut pieces, mut written) = host_pieces(&merged);
-        let (mut own, mut own_texts) = (names(&alone), texts(&alone));
+        let (mut own, mut own_texts) = host_pieces(&alone);
         // the merge lists the units both libraries list first
         for list in [&mut pieces, &mut written, &mut own, &mut own_texts] {
             list.sort();

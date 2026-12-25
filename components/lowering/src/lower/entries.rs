@@ -29,15 +29,6 @@ fn only_a_plan(record: &TargetRecord) -> bool {
     record.plan.is_some() && *record == bare
 }
 
-/// The meta of a unit without its launch block, which the target's own text decides and the unit's digest does not cover. Two
-/// entries under one digest must agree in the rest.
-fn the_digest_covers(meta: &UnitMeta) -> UnitMeta {
-    let mut covered = meta.clone();
-    covered.targets.clear();
-    covered.launch.block = 0;
-    covered
-}
-
 /// The entries of every unit of a set, found one unit at a time with its primal's entries first.
 struct Table<'a> {
     /// The set the entries are of.
@@ -147,8 +138,6 @@ pub(super) fn of_set(set: &UnitSet) -> Result<Vec<UnitMeta>, Refusal> {
                 .position(|other| other.meta.digest == entry.meta.digest)
             {
                 let (held, shared) = (&entries[first], &entry.meta);
-                // two targets that differ only in what their own text decides (the launch block) are two entries each
-                // with its own block, which their records tell apart
                 let alike = held.meta.name == shared.name
                     && UnitMeta {
                         targets: vec![],
@@ -157,37 +146,18 @@ pub(super) fn of_set(set: &UnitSet) -> Result<Vec<UnitMeta>, Refusal> {
                         targets: vec![],
                         ..shared.clone()
                     };
-                // a derived unit under two primal entries that differ only so is one unit to the digest, as the primal is
-                let primals = table.primal_of(at).map(|primal| {
-                    let entry_of = |keys: &[String]| {
-                        per_unit[primal]
-                            .iter()
-                            .find(|other| keys.iter().any(|key| other.keys.contains(key)))
-                    };
-                    (entry_of(&held.keys), entry_of(&entry.keys))
-                });
-                let split_by_primal = match &primals {
-                    Some((Some(a), Some(b))) => {
-                        the_digest_covers(&a.meta) != the_digest_covers(&b.meta)
-                    }
-                    _ => alike,
+                let why = if alike {
+                    "its primal has an entry for each and the unit states one digest for both"
+                } else {
+                    "it lowers differently for each and states one digest for both"
                 };
-                let differs = !alike && the_digest_covers(&held.meta) != the_digest_covers(shared);
-                if differs || (alike && split_by_primal) {
-                    let alike = alike && split_by_primal;
-                    let why = if alike {
-                        "its primal has an entry for each and the unit states one digest for both"
-                    } else {
-                        "it lowers differently for each and states one digest for both"
-                    };
-                    return Err(bad(format!(
-                        "the unit {} for {} and for {}: {why} ({})",
-                        shared.name,
-                        held.keys.join(", "),
-                        entry.keys.join(", "),
-                        shared.digest
-                    )));
-                }
+                return Err(bad(format!(
+                    "the unit {} for {} and for {}: {why} ({})",
+                    shared.name,
+                    held.keys.join(", "),
+                    entry.keys.join(", "),
+                    shared.digest
+                )));
             }
             let mut meta = entry.meta.clone();
             if let (Some(derived), Some(primal)) = (meta.derived.as_mut(), table.primal_of(at)) {

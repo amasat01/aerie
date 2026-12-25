@@ -10,7 +10,7 @@ use aerie_lowering::lower::request::{KernelAnswer, WideForm};
 use aerie_lowering::lower::set_text;
 use aerie_lowering::lower::unit_meta::Wire;
 use aerie_replay::Target;
-use aether_contract::json::Json;
+use aether_contract::json::{Contract, Json};
 
 /// The input of the set text over the units of one answer.
 fn input(answer: &KernelAnswer) -> String {
@@ -201,34 +201,187 @@ fn bounded(call: &typed::Call) -> [KernelAnswer; 2] {
     [device, host]
 }
 
+/// The merge of the two answers over a plan of `order`, the answers in that order.
+fn merged_in(order: [&str; 2], device: &KernelAnswer, host: &KernelAnswer) -> KernelAnswer {
+    let texts = match order[0] {
+        "cuda" => [device.to_json(), host.to_json()],
+        _ => [host.to_json(), device.to_json()],
+    };
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&order, &[&texts[0], &texts[1]])).unwrap();
+    KernelAnswer::from_json(&merged).unwrap()
+}
+
+/// The digest the description of `unit` states for the target `key`: the target's plan's, else the top level's.
+fn described_digest(
+    unit: &aerie_lowering::lower::request::UnitAnswer,
+    key: &str,
+) -> Option<String> {
+    let described = Contract::parse(unit.description.as_ref()?).unwrap().0;
+    let own = described.get("targets")?.get(key)?;
+    let plan = own.get("plan").and_then(|plan| plan.get("digest"));
+    let held = plan.or_else(|| described.get("digest"))?;
+    held.str().map(String::from)
+}
+
+/// Every (name, digest) of a linked table once.
+fn once_each(text: &str) -> Vec<String> {
+    let mut seen: Vec<(String, Vec<u8>)> = vec![];
+    let mut twice = vec![];
+    for entry in entries(text) {
+        let pair = (entry.name.clone(), entry.digest.clone());
+        if seen.contains(&pair) {
+            twice.push(entry.name);
+        }
+        seen.push(pair);
+    }
+    twice
+}
+
 /// A build of a host and a device with `launch_bounds` links in both orders: the device's block is the device's and the host's is
-/// the host's own, two entries of the unit under one digest, each with its own block.
+/// the host's own, two entries of the unit under two digests, each target's plan and description naming its own.
 #[test]
-fn a_host_and_a_device_with_launch_bounds_link_with_each_targets_own_block() {
-    let (mut refused, mut both_blocks) = (vec![], 0);
+fn a_host_and_a_device_with_launch_bounds_link_with_each_targets_own_digest_and_block() {
+    let (mut wrong, mut apart) = (vec![], 0);
     for call in typed::calls().into_iter().chain(typed::finishing_calls()) {
         let [device, host] = bounded(&call);
         for order in [["cuda", "host"], ["host", "cuda"]] {
-            let texts = match order[0] {
-                "cuda" => [device.to_json(), host.to_json()],
-                _ => [host.to_json(), device.to_json()],
+            let merged = merged_in(order, &device, &host);
+            let who = format!("{} {order:?}", call.name);
+            let text = match set_text(&input(&merged)) {
+                Ok(text) => text,
+                Err(why) => {
+                    wrong.push(format!("{who}: {}", why.reason));
+                    continue;
+                }
             };
-            let merged =
-                aerie_lowering::lower::merge(&merge_input::input(&order, &[&texts[0], &texts[1]]))
-                    .unwrap();
-            let merged = KernelAnswer::from_json(&merged).unwrap();
-            match set_text(&input(&merged)) {
-                Err(why) => refused.push(format!("{} {order:?}: {}", call.name, why.reason)),
-                Ok(text) => {
-                    if text.contains("M(block, 128)") && text.contains("M(block, 0)") {
-                        both_blocks += 1;
+            wrong.extend(
+                once_each(&text)
+                    .into_iter()
+                    .map(|n| format!("{who}: {n} twice")),
+            );
+            for unit in &merged.units {
+                let (d, h) = (unit.meta.for_target("cuda"), unit.meta.for_target("host"));
+                if d.launch.block == h.launch.block {
+                    continue;
+                }
+                apart += 1;
+                if d.digest == h.digest {
+                    wrong.push(format!(
+                        "{who}: {} states one digest for two blocks",
+                        d.name
+                    ));
+                }
+                for (key, own) in [("cuda", &d), ("host", &h)] {
+                    if let Some(stated) = described_digest(unit, key) {
+                        if stated != own.digest {
+                            wrong.push(format!("{who}: {} {key} describes another digest", d.name));
+                        }
                     }
                 }
             }
         }
     }
-    assert_eq!(refused, Vec::<String>::new());
-    assert!(both_blocks > 0, "an entry states 128 and another 0");
+    assert_eq!(wrong, Vec::<String>::new());
+    assert!(
+        apart > 0,
+        "a unit has a block on the device and none on the host"
+    );
+}
+
+/// Each text key taken by one target of a build only (the other asked without it) links with every (name, digest) once.
+#[test]
+fn every_text_key_taken_by_one_target_links_with_every_name_and_digest_once() {
+    use aether_contract::types::FoldForm;
+    type Taker = fn(&mut aerie_lowering::lower::request::Settings);
+    let keys: [(&str, Taker); 8] = [
+        ("fold_form", |s| s.fold_form = FoldForm::Rolled),
+        ("exports", |s| s.exports = Some([4096; 5])),
+        ("literal_table", |s| s.literal_table = true),
+        ("team_threads", |s| s.team_threads = 64),
+        ("launch_bounds", |s| s.launch_bounds = Some((128, 2))),
+        ("fold_rows", |s| s.fold_rows = Some(4)),
+        ("warps", |s| s.warps = 8),
+        ("fast_entries", |s| s.fast_entries = true),
+    ];
+    let mut wrong = vec![];
+    for (key, take) in keys {
+        for call in typed::calls().into_iter().chain(typed::finishing_calls()) {
+            for taker in [Target::Device, Target::Host] {
+                let ask = |target: Target| {
+                    let mut request = typed::request_for(&call, target, true);
+                    request.settings.wide_form = WideForm::Thread;
+                    if target == taker {
+                        take(&mut request.settings);
+                    }
+                    request
+                };
+                let (Ok(device), Ok(host)) = (
+                    typed::run_on(&call, &ask(Target::Device), Some("sm_75")),
+                    typed::run(&call, &ask(Target::Host)),
+                ) else {
+                    continue;
+                };
+                let merged = merged_in(["cuda", "host"], &device, &host);
+                let who = format!("{key} by {taker:?} for {}", call.name);
+                match set_text(&input(&merged)) {
+                    Err(why) => wrong.push(format!("{who}: {}", why.reason)),
+                    Ok(text) => wrong.extend(
+                        once_each(&text)
+                            .into_iter()
+                            .map(|n| format!("{who}: {n} twice")),
+                    ),
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// The stage and dispatch references of a target's unit name the digest of the referenced unit's entry for that same target.
+#[test]
+fn the_references_of_a_target_name_the_digest_of_its_own_entry() {
+    let (mut wrong, mut checked) = (vec![], 0);
+    for call in typed::calls().into_iter().chain(typed::finishing_calls()) {
+        let [device, host] = bounded(&call);
+        let merged = merged_in(["cuda", "host"], &device, &host);
+        for unit in &merged.units {
+            for key in ["cuda", "host"] {
+                let meta = unit.meta.for_target(key);
+                let dispatched = meta.body.dispatches.iter().flat_map(|group| {
+                    group
+                        .classify
+                        .iter()
+                        .chain(&group.branches)
+                        .chain(group.sweep.iter())
+                });
+                let named = meta
+                    .stages
+                    .iter()
+                    .map(|stage| &stage.unit)
+                    .chain(dispatched);
+                for reference in named {
+                    let Some(target) = merged.units.iter().find(|u| u.meta.name == reference.name)
+                    else {
+                        continue;
+                    };
+                    checked += 1;
+                    let own = target.meta.for_target(key).digest;
+                    if reference.digest != own {
+                        wrong.push(format!(
+                            "{} {key} names {} by another digest",
+                            call.name, reference.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    assert!(
+        checked > 0,
+        "a unit of the corpus has a stage or a dispatch reference"
+    );
 }
 
 /// Two targets whose entries differ in a member the digest covers, under one digest, are still refused at link.

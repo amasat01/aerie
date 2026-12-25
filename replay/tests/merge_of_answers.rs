@@ -78,9 +78,16 @@ fn viewed(description: &Json, key: &str) -> Json {
             }
         }
     }
+    // what the target's entry states of its own text; an entry that states nothing (a unit the target writes no text for) is no
+    // entry
     if let Some(Json::Obj(own)) = entry {
-        let own = own.iter().filter(|(name, _)| name != "plan").cloned();
-        view.push(("@target".into(), Json::Obj(own.collect())));
+        let stated = |(name, member): &&(String, Json)| {
+            name != "plan" && *member != Json::Null && *member != Json::Obj(vec![])
+        };
+        let own: Vec<(String, Json)> = own.iter().filter(stated).cloned().collect();
+        if !own.is_empty() {
+            view.push(("@target".into(), Json::Obj(own)));
+        }
     }
     for (_, member) in view.iter_mut().filter(|(name, _)| name == "stages") {
         let Json::Arr(stages) = member else { continue };
@@ -333,6 +340,22 @@ const SURFACE: [&str; 44] = [
     "keyed",
 ];
 
+/// `value` without the `digest` members of its objects: a unit a description names is named by its digest, which each target states
+/// for its own entry.
+fn without_digests(value: &Json) -> Json {
+    match value {
+        Json::Obj(members) => Json::Obj(
+            members
+                .iter()
+                .filter(|(name, _)| name != "digest")
+                .map(|(name, member)| (name.clone(), without_digests(member)))
+                .collect(),
+        ),
+        Json::Arr(items) => Json::Arr(items.iter().map(without_digests).collect()),
+        other => other.clone(),
+    }
+}
+
 /// The caller surface of an answer built alone: the unit names and, of each unit's top-level description, the members of `SURFACE`.
 fn surface_of(target: &str, answer: &str) -> Json {
     let alone = merged(&[target], &[answer]).unwrap();
@@ -342,18 +365,14 @@ fn surface_of(target: &str, answer: &str) -> Json {
             .iter()
             .filter_map(|name| {
                 top.get(name)
-                    .map(|member| ((*name).to_string(), member.clone()))
+                    .map(|member| ((*name).to_string(), without_digests(member)))
             })
             .collect();
-        // the stage list: each stage's unit and the digest of its description
+        // the stage list: each stage's unit (its digest is the target's own, as the top level's is)
         if let Some(Json::Arr(stages)) = top.get("stages") {
-            let listed = stages.iter().map(|stage| {
-                let digest = stage.get("description").and_then(|d| d.get("digest"));
-                Json::Arr(vec![
-                    stage.get("kernel").cloned().unwrap_or(Json::Null),
-                    digest.cloned().unwrap_or(Json::Null),
-                ])
-            });
+            let listed = stages
+                .iter()
+                .map(|s| s.get("kernel").cloned().unwrap_or(Json::Null));
             held.push(("stages".into(), Json::Arr(listed.collect())));
         }
         (unit.meta.name.clone(), Json::Obj(held))

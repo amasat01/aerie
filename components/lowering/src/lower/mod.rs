@@ -325,6 +325,7 @@ pub fn lower<B: Backend>(
     if !request.derived.is_empty() {
         units.extend(derived_units(ctx, &request, &cards, docs, &units)?);
     }
+    meta_fill::derived_digests(&mut units);
     meta_fill::unit_digests(&mut units);
     relations_name_planes(&request, &units)?;
     run_stores_name_planes(&request, &units)?;

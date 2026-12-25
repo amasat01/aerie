@@ -899,8 +899,49 @@ pub(super) fn unit(parts: &Parts) -> Result<(m::UnitMeta, Option<m::Contraction>
         },
         ..m::UnitMeta::default()
     };
+    meta.digest = with_block(&meta.digest, meta.launch.block);
     meta.targets = target_records(parts, &meta)?;
     Ok((meta, contraction))
+}
+
+/// The digest of a unit launched with `block` threads: the walk's digest when the runtime chooses the block (0), else the digest of
+/// the walk's digest and the block, so two targets whose entries of a unit differ in their block state two digests.
+fn with_block(walk: &str, block: i64) -> String {
+    if block == 0 {
+        return walk.to_string();
+    }
+    codec::sha256::hex(format!("{walk}|block|{block}").as_bytes())
+}
+
+/// States in the digest of each derived unit whose primal has a launch block the digest of that primal: a derived unit is loaded
+/// under the entry of its primal for the same target, and two targets whose primals differ in their block have two entries of it.
+pub(super) fn derived_digests(units: &mut [UnitAnswer]) {
+    for at in 0..units.len() {
+        let Some(of) = units[at]
+            .meta
+            .derived
+            .as_ref()
+            .map(|derived| derived.of_unit)
+        else {
+            continue;
+        };
+        let Some(primal) = units.get(of).filter(|primal| primal.meta.launch.block != 0) else {
+            continue;
+        };
+        let (old, own) = (units[at].meta.digest.clone(), primal.meta.digest.clone());
+        let new = codec::sha256::hex(format!("{old}|primal|{own}").as_bytes());
+        let meta = &mut units[at].meta;
+        meta.digest.clone_from(&new);
+        for plan in meta
+            .targets
+            .iter_mut()
+            .filter_map(|record| record.plan.as_mut())
+        {
+            if plan.digest == old {
+                plan.digest.clone_from(&new);
+            }
+        }
+    }
 }
 
 /// The cells with the compensation slots of their sums: each row plane of a sum cell names the companion slot that compensates it,

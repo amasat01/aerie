@@ -68,8 +68,16 @@ pub fn merge(input: &str) -> Result<String, Refusal> {
         .map(|answer| (key_of(answer), answer.machine.clone()))
         .collect();
     settings_agree(&found)?;
+    let shared: Vec<String> = found
+        .iter()
+        .flat_map(|answer| answer.units.iter().map(|unit| unit.meta.name.clone()))
+        .filter(|name| {
+            let lists = |answer: &&KernelAnswer| answer.units.iter().any(|u| u.meta.name == *name);
+            found.iter().filter(lists).count() > 1
+        })
+        .collect();
     for answer in &mut found {
-        surfaced(answer)?;
+        surfaced(answer, &shared)?;
     }
     let mut merged = found.remove(0);
     for next in found {
@@ -194,11 +202,27 @@ fn drop_cells_between_stages(surface: &mut [(String, J)], own: &J) {
     }
 }
 
+/// The members of the unit `own` that differ from the `surface` its caller binds: the plan of its targets. The unit's name and
+/// digest are the entry's own, not the source unit's, and stand in the surface.
+fn plan_of(surface: &mut [(String, J)], own: &J) -> Vec<(String, J)> {
+    let mut plan = vec![];
+    for (name, member) in own.obj().iter().filter(|(name, _)| name != "targets") {
+        let held = surface.iter().position(|(held, _)| held == name);
+        match held {
+            Some(at) if name == "kernel" || name == "digest" => surface[at].1 = member.clone(),
+            Some(at) if surface[at].1 == *member => {}
+            _ => plan.push((name.to_string(), member.clone())),
+        }
+    }
+    plan
+}
+
 /// States in the description of every unit what a caller binds at its top level and what its target makes of the unit as the
 /// target's plan. The caller's planes are the unit's source unit's when a stage split made the unit the entry of its stages, else
 /// the unit's own; the scratch planes the target's placement made and the launch's wide layout are no plane of the caller. The
-/// members of the unit that differ from that surface (its stage list, its scratch, its cells) are the plan of its targets.
-fn surfaced(answer: &mut KernelAnswer) -> Result<(), Refusal> {
+/// members of the unit that differ from that surface (its stage list, its scratch, its cells) are the plan of its targets. `shared`
+/// names the units more than one answer of the build lists.
+fn surfaced(answer: &mut KernelAnswer, shared: &[String]) -> Result<(), Refusal> {
     let key = key_of(answer);
     let described: Vec<(String, String)> = answer
         .units
@@ -251,21 +275,13 @@ fn surfaced(answer: &mut KernelAnswer) -> Result<(), Refusal> {
             }
         }
         drop_cells_between_stages(&mut surface, &own_value);
-        let mut plan = vec![];
-        for (name, member) in own_value.obj().iter().filter(|(name, _)| name != "targets") {
-            let held = surface.iter().position(|(held, _)| held == name);
-            match held {
-                // the unit's name is the entry's, not the source unit's
-                Some(at) if name == "kernel" => surface[at].1 = member.clone(),
-                // the digest is each target's: the library loads the unit by it
-                Some(at) if name == "digest" => surface[at].1 = member.clone(),
-                Some(at) if surface[at].1 == *member => {}
-                _ => plan.push((name.to_string(), member.clone())),
-            }
-        }
+        let plan = plan_of(&mut surface, &own_value);
         let mut stated = own;
-        // every unit a target lists has that target's entry, a unit with no text for it included: its entry states no `entry`
-        let missing = !key.is_empty() && !stated.targets.iter().any(|(id, _)| *id == key);
+        // a unit several targets list has the entry of every one of them, one with no text for it included (its entry states no
+        // `entry`), for each target's members of it are stated there; a unit one target lists is described as that target built alone
+        let missing = !key.is_empty()
+            && shared.contains(&unit.meta.name)
+            && !stated.targets.iter().any(|(id, _)| *id == key);
         if missing {
             stated.targets.push((key.clone(), textless_entry()));
             stated.targets.sort_by(|a, b| a.0.cmp(&b.0));
@@ -668,11 +684,12 @@ fn differs(a: &UnitMeta, b: &UnitMeta) -> Option<&'static str> {
         .map(|(member, _)| member)
 }
 
-/// The members of a description that only the target's own library states: the stage list and the units a split makes, and the
-/// cells, team planes and wide inputs of its text.
+/// The members of a description that only the target's own library states: the stage list and the units a split makes, the digests
+/// of the derived units its entries load, and the cells, team planes and wide inputs of its text.
 /// Also the counts of the finishing step that only a library's own text gives (a host text counts none).
-const PLAN_MEMBERS: [&str; 9] = [
+const PLAN_MEMBERS: [&str; 10] = [
     "contractions",
+    "derived",
     "stages",
     "source",
     "cells",
