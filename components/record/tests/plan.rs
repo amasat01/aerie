@@ -1,11 +1,11 @@
-//! The plan over the roster: who lowers first, who follows, who links and loads; and the rows it refuses by name.
+//! The plan over the roster: the steps in target-id order, who links and loads; and the rows it refuses by name.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 use aerie_record::plan::{plan, Plan};
 use aerie_record::refusal::Kind;
 
-/// A row of target `id` that `cut`s and enters as `entry`.
-fn row(id: &str, cut: &str, entry: &str) -> String {
-    format!(r#"{{"request":"{id}","cut":"{cut}","entry":"{entry}","about":"a"}}"#)
+/// A row of target `id` that enters as `entry`.
+fn row(id: &str, entry: &str) -> String {
+    format!(r#"{{"request":"{id}","entry":"{entry}","about":"a"}}"#)
 }
 
 /// The roster of the AERIEs `aeries`, each `(name, rows)`, as the manifest component answers it.
@@ -26,18 +26,12 @@ fn roster(aeries: &[(&str, &[String])]) -> String {
     )
 }
 
-/// The usual roster: a leading device target, a host target, a second device target that follows, a source target.
+/// The usual roster: a device target, a host target, a source target.
 fn usual() -> String {
     roster(&[
-        ("lead", &[row("dev", "leads", "device")]),
-        (
-            "base",
-            &[
-                row("host", "follows", "host"),
-                row("dev2", "follows", "device"),
-            ],
-        ),
-        ("text", &[row("src", "follows", "source")]),
+        ("lead", &[row("dev", "device")]),
+        ("base", &[row("host", "host")]),
+        ("text", &[row("src", "source")]),
     ])
 }
 
@@ -50,40 +44,34 @@ fn refusal(roster: &str, targets: &str) -> String {
 
 #[test]
 fn a_plan_reads_back_what_it_writes() {
-    let text = plan(&usual(), r#"["host","dev","dev2"]"#).unwrap();
+    let text = plan(&usual(), r#"["host","dev"]"#).unwrap();
     assert_eq!(Plan::from_json(&text).unwrap().to_json(), text);
 }
 
 #[test]
-fn the_leader_is_the_first_step_and_the_others_follow_it_in_the_order_asked() {
-    let text = plan(&usual(), r#"["host","src","dev","dev2"]"#).unwrap();
+fn the_steps_are_in_target_id_order_whatever_the_order_asked() {
+    let asked = plan(&usual(), r#"["host","src","dev"]"#).unwrap();
     assert_eq!(
-        text,
+        asked,
         concat!(
-            r#"{"steps":[{"target":"dev","aerie":"lead","backend":"lead","companions":["host","dev2"],"follows":null},"#,
-            r#"{"target":"host","aerie":"base","backend":"base","companions":["dev","dev2"],"follows":"dev"},"#,
-            r#"{"target":"dev2","aerie":"base","backend":"base","companions":["dev","host"],"follows":"dev"}],"#,
+            r#"{"steps":[{"target":"dev","aerie":"lead","backend":"lead"},"#,
+            r#"{"target":"host","aerie":"base","backend":"base"}],"#,
             r#""linker":"base","linker_backend":"base","loads":"base","loads_backend":"base","#,
             r#""alone":[{"target":"src","aerie":"text","backend":"text"}],"stored":true}"#
         )
     );
+    assert_eq!(plan(&usual(), r#"["dev","src","host"]"#).unwrap(), asked);
 }
 
 #[test]
-fn a_plan_with_two_leading_rows_is_refused_naming_both() {
+fn two_device_targets_are_refused_naming_both() {
     let two = roster(&[
-        ("lead", &[row("dev", "leads", "device")]),
-        (
-            "other",
-            &[
-                row("dev3", "leads", "device"),
-                row("host", "follows", "host"),
-            ],
-        ),
+        ("lead", &[row("dev", "device")]),
+        ("other", &[row("dev3", "device"), row("host", "host")]),
     ]);
     assert_eq!(
         refusal(&two, r#"["host","dev","dev3"]"#),
-        "the targets 'dev' (served by 'lead') and 'dev3' (served by 'other') both lead; one step of a build leads"
+        "the targets 'dev' (served by 'lead') and 'dev3' (served by 'other') both enter on the device; a build holds one device target"
     );
     // each alone is a plan
     assert!(plan(&two, r#"["host","dev"]"#).is_ok());
@@ -92,10 +80,7 @@ fn a_plan_with_two_leading_rows_is_refused_naming_both() {
 
 #[test]
 fn two_host_entries_are_refused_naming_both() {
-    let two = roster(&[
-        ("one", &[row("h1", "follows", "host")]),
-        ("two", &[row("h2", "follows", "host")]),
-    ]);
+    let two = roster(&[("one", &[row("h1", "host")]), ("two", &[row("h2", "host")])]);
     assert_eq!(
         refusal(&two, r#"["h1","h2"]"#),
         "the targets 'h1' (served by 'one') and 'h2' (served by 'two') both enter on the host; one step of a build does"
@@ -103,25 +88,11 @@ fn two_host_entries_are_refused_naming_both() {
 }
 
 #[test]
-fn without_a_host_step_the_first_step_links_and_loads() {
-    let text = plan(&usual(), r#"["dev2","dev"]"#).unwrap();
-    let read = Plan::from_json(&text).unwrap();
+fn without_a_host_step_the_device_step_links_and_loads() {
+    let read = Plan::from_json(&plan(&usual(), r#"["dev"]"#).unwrap()).unwrap();
     assert_eq!(read.steps[0].target, "dev");
     assert_eq!(read.linker, "lead");
     assert_eq!(read.loads.as_deref(), Some("lead"));
-}
-
-#[test]
-fn without_a_leader_every_step_follows_none_in_the_order_asked() {
-    let text = plan(&usual(), r#"["dev2","host"]"#).unwrap();
-    let read = Plan::from_json(&text).unwrap();
-    let order: Vec<(&str, Option<&str>)> = read
-        .steps
-        .iter()
-        .map(|s| (s.target.as_str(), s.follows.as_deref()))
-        .collect();
-    assert_eq!(order, [("dev2", None), ("host", None)]);
-    assert_eq!(read.linker, "base");
 }
 
 #[test]
@@ -129,7 +100,7 @@ fn a_build_of_source_rows_alone_has_them_as_steps_linked_by_their_library_and_lo
     let text = plan(&usual(), r#"["src"]"#).unwrap();
     assert_eq!(
         text,
-        r#"{"steps":[{"target":"src","aerie":"text","backend":"text","companions":[],"follows":null}],"linker":"text","linker_backend":"text","loads":null,"loads_backend":null,"alone":[],"stored":false}"#
+        r#"{"steps":[{"target":"src","aerie":"text","backend":"text"}],"linker":"text","linker_backend":"text","loads":null,"loads_backend":null,"alone":[],"stored":false}"#
     );
 }
 
@@ -146,24 +117,19 @@ fn source_rows_asked_with_linked_rows_stay_alone_and_the_build_is_stored() {
 
 #[test]
 fn rows_and_asks_outside_the_rules_are_refused_by_name() {
-    let no_cut = roster(&[("one", &[r#"{"request":"h","entry":"host"}"#.to_string()])]);
+    let no_entry = roster(&[("one", &[r#"{"request":"h"}"#.to_string()])]);
     assert_eq!(
-        refusal(&no_cut, r#"["h"]"#),
-        "the row of target 'h' (served by 'one') states no cut"
+        refusal(&no_entry, r#"["h"]"#),
+        "the row of target 'h' (served by 'one') states no entry"
     );
-    let bad = roster(&[("one", &[row("h", "joins", "host")])]);
-    assert_eq!(
-        refusal(&bad, r#"["h"]"#),
-        "the row of target 'h' (served by 'one') states cut 'joins'; a row leads or follows"
-    );
-    let bad = roster(&[("one", &[row("h", "follows", "remote")])]);
+    let bad = roster(&[("one", &[row("h", "remote")])]);
     assert_eq!(
         refusal(&bad, r#"["h"]"#),
         "the row of target 'h' (served by 'one') states entry 'remote'; a row enters as host, device or source"
     );
     assert_eq!(
         refusal(&usual(), r#"["nowhere"]"#),
-        "target 'nowhere' is served by no backend found; the served targets are ('dev', 'host', 'dev2', 'src') (searched: no folder)"
+        "target 'nowhere' is served by no backend found; the served targets are ('dev', 'host', 'src') (searched: no folder)"
     );
     assert_eq!(refusal(&usual(), "[]"), "a plan is asked for no target");
     assert_eq!(
@@ -179,8 +145,8 @@ fn rows_and_asks_outside_the_rules_are_refused_by_name() {
 #[test]
 fn a_plan_states_each_backend_as_its_machine_name_and_as_the_word_a_user_reads() {
     let usual = roster(&[
-        ("lead_c", &[row("dev", "leads", "device")]),
-        ("base_c", &[row("host", "follows", "host")]),
+        ("lead_c", &[row("dev", "device")]),
+        ("base_c", &[row("host", "host")]),
     ]);
     let text = plan(&usual, r#"["host","dev"]"#).unwrap();
     let read = Plan::from_json(&text).unwrap();
@@ -193,7 +159,37 @@ fn a_plan_states_each_backend_as_its_machine_name_and_as_the_word_a_user_reads()
 
 #[test]
 fn a_row_of_an_aerie_that_states_no_shown_name_is_refused_by_name() {
-    let bare = r#"{"aeries":[{"name":"lead","version":"0","targets":[{"request":"dev","cut":"leads","entry":"device","about":"a"}]}],"refused":{},"searched":[]}"#;
+    let bare = r#"{"aeries":[{"name":"lead","version":"0","targets":[{"request":"dev","entry":"device","about":"a"}]}],"refused":{},"searched":[]}"#;
     let why = plan(bare, r#"["dev"]"#).expect_err("refused");
     assert!(why.message.contains("shown"), "{}", why.message);
+}
+
+#[test]
+fn a_plan_stating_a_member_outside_its_record_is_refused_by_the_member() {
+    let step = r#"{"target":"h","aerie":"b","backend":"b"}"#;
+    let text = |step: &str| {
+        format!(
+            r#"{{"steps":[{step}],"linker":"b","linker_backend":"b","loads":"b","loads_backend":"b","alone":[],"stored":true}}"#
+        )
+    };
+    assert!(Plan::from_json(&text(step)).is_ok());
+    for (stated, named) in [
+        (
+            r#","companions":[],"follows":null}"#,
+            "'companions', 'follows'",
+        ),
+        (r#","follows":"h"}"#, "'follows'"),
+    ] {
+        let why = Plan::from_json(&text(&step.replace('}', stated))).expect_err("refused");
+        assert_eq!(
+            why.message,
+            format!("a step of the plan states {named}; a step states target, aerie and backend")
+        );
+    }
+    let why = Plan::from_json(&text(step).replace(r#""stored""#, r#""order":"h","stored""#))
+        .expect_err("refused");
+    assert_eq!(
+        why.message,
+        "the plan states 'order'; a plan states steps, linker, linker_backend, loads, loads_backend, alone and stored"
+    );
 }

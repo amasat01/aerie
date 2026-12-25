@@ -297,6 +297,26 @@ pub fn run_on(
     done.map_err(|why| why.reason)
 }
 
+/// What `library` answers to the request over the nodes of the call's dump, as the library of the target the request names would, when
+/// its data documents are not the shipped ones: the facts are the shipped library's own for the test's machine.
+#[allow(
+    dead_code,
+    reason = "only the file that lowers with a card of its own uses it"
+)]
+pub fn run_by<B: aerie_lowering::backend::Backend>(
+    call: &Call,
+    request: &KernelRequest,
+    library: &B,
+    arch: Option<&str>,
+) -> Result<KernelAnswer, String> {
+    let facts = facts_stating(served_by(&request.target), arch);
+    let ctx = loaded(call);
+    let done = aerie_lowering::lower::lower(library, ctx, &request.to_json(), &facts);
+    // SAFETY: `ctx` is not used again.
+    unsafe { rx_ctx_free(ctx) };
+    done.map_err(|why| why.reason)
+}
+
 /// What the embedded-c library answers to the call, asked for the machine answer `machine` that library gave: the request of the
 /// call for the host with its target and machine replaced, the facts derived from the machine as the door derives them.
 pub fn run_embedded(call: &Call, machine: &Json) -> Result<KernelAnswer, String> {

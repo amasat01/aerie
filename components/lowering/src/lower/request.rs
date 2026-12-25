@@ -10,7 +10,7 @@ use super::request_members::{
 pub use super::request_members::{
     BuildAsk, DerivativeTag, FusedLane, PlaneFacts, PlaneGroup, RefinePlanes,
 };
-use super::unit_meta::{Contraction, DispatchCosts, PeerRecord, StepsPair, UnitMeta, Wire};
+use super::unit_meta::{Contraction, DispatchCosts, StepsPair, UnitMeta, Wire};
 use crate::facts;
 use aerie_record::description::Description;
 use aether_contract::answer::RowPlane;
@@ -271,9 +271,6 @@ pub struct KernelRequest {
     /// text always keeps its block (each device unit's image is a module of its own, and its layout self-check reads the block).
     /// No other part of any text changes.
     pub exports_block: bool,
-    /// The record the leading library of the build answered with, under the id of the target it serves, handed in unread: the cut
-    /// and the numbers this library lowers to.
-    pub peer: Option<(String, PeerRecord)>,
     /// Kernel names the runtime reserves for its own units; a kernel or a derived kernel named after one is refused.
     pub reserved_names: Vec<String>,
     /// Every derived plane of the kernel and the plane it is derived from.
@@ -315,17 +312,6 @@ pub struct TargetText {
     pub thread_box: Option<ThreadBox>,
     /// What the writer decided about the unit that its meta states.
     pub facts: Facts,
-}
-
-/// The peer member of a request: one record under the id of the target the leading library serves.
-fn peer_read(json: &Json) -> Result<(String, PeerRecord), Refusal> {
-    let Json::Obj(members) = json else {
-        return Err(wrong("peer", "not an object"));
-    };
-    let [(leader, record)] = members.as_slice() else {
-        return Err(wrong("peer", "names not exactly one library"));
-    };
-    Ok((leader.clone(), PeerRecord::get(Some(record), "peer")?))
 }
 
 /// The stated property `name` of the writer record `record` of the library that serves `id`.
@@ -660,8 +646,8 @@ pub struct UnitAnswer {
 pub struct KernelAnswer {
     /// The units.
     pub units: Vec<UnitAnswer>,
-    /// The C source of the meta of the library that lowered the answer (in a merged answer, the leading library's). What a linked
-    /// file registers is the set text, made once for the file.
+    /// The C source of the meta of the library that lowered the answer; a merged answer states none. What a linked file registers
+    /// is the set text, made once for the file.
     pub meta_source: String,
     /// Bytes of per-sample storage the kernel's body declares for its library results (a chain or a fused body: all its members
     /// together), under the fold threshold and form the lowering decided its rolled sites with.
@@ -673,8 +659,8 @@ pub struct KernelAnswer {
     pub steps_reverse: StepsPair,
     /// The costs a dispatch of the served device target is priced with, read by the runtime; none for a host.
     pub dispatch_costs: Option<DispatchCosts>,
-    /// What a library that lowers the same build beside this one must match.
-    pub peer: Option<PeerRecord>,
+    /// The setting keys the request stated that this library's cards left or took as surface; none in a merged answer.
+    pub settings_left: Option<SettingsLeft>,
     /// What the build asks copy from the request, handed on to the merge.
     pub build: BuildAsk,
     /// The machine answer the library lowered under, handed on to the merge; none in a merged answer.
@@ -682,6 +668,36 @@ pub struct KernelAnswer {
     /// The builds of the merged answer, in link order: per unit with texts, per step, the order of the plan. Empty in the answer of
     /// one library.
     pub builds: Vec<BuildCall>,
+}
+
+/// The build setting keys of a request that a library's cards do not take as they are stated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsLeft {
+    /// The keys the request states that none of the library's card documents declare; the library reset them.
+    pub undeclared: Vec<String>,
+    /// The keys the library took that its card states as `surface`: they change what a caller binds.
+    pub surface: Vec<String>,
+}
+
+impl SettingsLeft {
+    /// The record as an answer states it.
+    fn put(&self) -> Json {
+        Json::Obj(vec![
+            ("undeclared".into(), texts(&self.undeclared)),
+            ("surface".into(), texts(&self.surface)),
+        ])
+    }
+    /// The record an answer states.
+    fn read(json: &Json) -> Result<SettingsLeft, Refusal> {
+        let mut keys = Keys::of(json, "settings_left")?;
+        let names = |list: &Json, key: &str| list_of(list, key, |name| text_of(name, key));
+        let left = SettingsLeft {
+            undeclared: names(keys.req("undeclared")?, "undeclared")?,
+            surface: names(keys.req("surface")?, "surface")?,
+        };
+        keys.done()?;
+        Ok(left)
+    }
 }
 
 /// One build of the merged answer: the backend that builds, the unit and the ask it is handed, unread by the caller.
@@ -1623,7 +1639,6 @@ impl KernelRequest {
                 Some(flag) => flag_of(flag, "exports_block")?,
                 None => true,
             },
-            peer: keys.opt("peer").map(peer_read).transpose()?,
             reserved_names: vec![],
             relations: match keys.opt("relations") {
                 Some(list) => relations_read(list)?,
@@ -1738,12 +1753,6 @@ impl KernelRequest {
         if !self.exports_block {
             o.push(("exports_block".into(), Json::Bool(false)))
         }
-        if let Some((leader, record)) = &self.peer {
-            o.push((
-                "peer".into(),
-                Json::Obj(vec![(leader.clone(), record.put())]),
-            ))
-        }
         if !self.reserved_names.is_empty() {
             o.push(("reserved_names".into(), texts(&self.reserved_names)))
         }
@@ -1856,8 +1865,10 @@ impl KernelAnswer {
             ),
             ("steps_reverse".into(), self.steps_reverse.put()),
             ("dispatch_costs".into(), self.dispatch_costs.put()),
-            ("peer".into(), self.peer.put()),
         ];
+        if let Some(left) = &self.settings_left {
+            members.push(("settings_left".into(), left.put()));
+        }
         if let Some(build) = self.build.write() {
             members.push(("build".into(), build));
         }
@@ -1951,7 +1962,10 @@ impl KernelAnswer {
         let steps_reverse = StepsPair::get(keys.opt("steps_reverse"), "steps_reverse")?;
         let dispatch_costs =
             Option::<DispatchCosts>::get(keys.opt("dispatch_costs"), "dispatch_costs")?;
-        let peer = Option::<PeerRecord>::get(keys.opt("peer"), "peer")?;
+        let settings_left = keys
+            .opt("settings_left")
+            .map(SettingsLeft::read)
+            .transpose()?;
         let build = keys
             .opt("build")
             .map(build_read)
@@ -1983,7 +1997,7 @@ impl KernelAnswer {
             wide_class,
             steps_reverse,
             dispatch_costs,
-            peer,
+            settings_left,
             build,
             machine,
             builds,
@@ -2052,7 +2066,6 @@ mod tests {
             facts: String::new(),
             machine: None,
             exports_block: true,
-            peer: None,
             reserved_names: vec![],
             relations: vec![],
             derivative: None,
@@ -2388,9 +2401,9 @@ mod tests {
                     launch_us: Some(2.7),
                     ..Default::default()
                 }),
-                peer: Some(PeerRecord {
-                    units: vec!["k".into()],
-                    ..Default::default()
+                settings_left: Some(SettingsLeft {
+                    undeclared: vec!["fold_rows".into()],
+                    surface: vec!["wide_form".into()],
                 }),
                 build: BuildAsk::default(),
                 machine: Some("{}".into()),
@@ -2442,7 +2455,7 @@ mod tests {
                 wide_class: None,
                 steps_reverse: Default::default(),
                 dispatch_costs: None,
-                peer: None,
+                settings_left: None,
                 build: BuildAsk::default(),
                 machine: None,
                 builds: vec![],

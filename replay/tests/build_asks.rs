@@ -15,7 +15,6 @@ fn both_answers(build: &BuildAsk) -> (KernelAnswer, KernelAnswer) {
     lead.build = build.clone();
     let device = typed::run(&call, &lead).unwrap();
     let mut beside = typed::request_for(&call, Target::Host, false);
-    beside.peer = Some(("cuda".into(), device.peer.clone().unwrap()));
     beside.build = build.clone();
     (device, typed::run(&call, &beside).unwrap())
 }
@@ -30,7 +29,6 @@ fn the_merge_states_one_build_per_unit_and_step_in_the_plans_order_with_the_ask_
     let build = BuildAsk {
         defines: vec!["FAST=1".into()],
         opt_level: "O3".into(),
-        block: Some(128),
     };
     let (device, host) = both_answers(&build);
     let (d, h) = (device.to_json(), host.to_json());
@@ -45,7 +43,7 @@ fn the_merge_states_one_build_per_unit_and_step_in_the_plans_order_with_the_ask_
             assert_eq!(call.backend, format!("lib-{step}"), "the word a user reads");
             assert_eq!(member(&call.ask, "key").str(), Some(step));
             assert_eq!(member(&call.ask, "opt_level").str(), Some("O3"));
-            assert_eq!(member(&call.ask, "block").int(), Some(128));
+            assert!(call.ask.get("block").is_none(), "no ask states a block");
             let defines: Vec<&str> = member(&call.ask, "defines")
                 .arr()
                 .iter()
@@ -57,7 +55,7 @@ fn the_merge_states_one_build_per_unit_and_step_in_the_plans_order_with_the_ask_
                 .is_some_and(|m| !m.is_empty()));
             assert_eq!(member(&call.ask, "name").str(), Some(call.unit.as_str()));
         }
-        assert!(merged.machine.is_none() && merged.peer.is_none());
+        assert!(merged.machine.is_none());
     }
 }
 
@@ -127,7 +125,6 @@ fn the_members_a_request_states_for_the_binder_and_the_build_read_back_and_hosti
     request.build = BuildAsk {
         defines: vec!["A".into()],
         opt_level: "O2".into(),
-        block: Some(64),
     };
     // the facts answer is no member of the request: the door derives it from the machine
     request.facts = String::new();
@@ -178,8 +175,7 @@ fn the_members_a_request_states_for_the_binder_and_the_build_read_back_and_hosti
             "64 hex",
         ),
         ("lanes", r#"[{"name":"l"}]"#, "missing"),
-        ("build", r#"{"block":0}"#, "threads"),
-        ("build", r#"{"block":"8"}"#, "threads"),
+        ("build", r#"{"block":128}"#, "block"),
         ("build", r#"{"defines":"A"}"#, "not a list"),
         ("build", r#"{"flags":[]}"#, "flags"),
     ] {

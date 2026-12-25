@@ -38,16 +38,14 @@ pub struct FusedLane {
     pub digest: String,
 }
 
-/// What the build asks copy from the request: the defines and the optimisation level the user stated, and the threads per block
-/// of a device build. An empty level is the toolkit's own.
+/// What the build asks copy from the request: the defines and the optimisation level the user stated. An empty level
+/// is the toolkit's own.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BuildAsk {
     /// The macros the compile defines, as `NAME` or `NAME=value`.
     pub defines: Vec<String>,
     /// The optimisation level word.
     pub opt_level: String,
-    /// The threads per block, when the user fixed them.
-    pub block: Option<i64>,
 }
 
 /// The one macro that sets the width of the address type, which the unit states and a user's define must not.
@@ -444,7 +442,7 @@ pub(super) fn lanes_read(json: &Json) -> Result<Vec<FusedLane>, Refusal> {
 
 /// The build members of a request.
 pub(super) fn build_read(json: &Json) -> Result<BuildAsk, Refusal> {
-    let items = members(json, "build", &["defines", "opt_level", "block"], &[])?;
+    let items = members(json, "build", &["defines", "opt_level"], &[])?;
     let defines = match member(items, "defines") {
         Some(list) => list_of(list, "defines", |d| {
             let define = text_of(d, "defines")?;
@@ -457,18 +455,7 @@ pub(super) fn build_read(json: &Json) -> Result<BuildAsk, Refusal> {
         Some(level) => text_of(level, "opt_level")?,
         None => String::new(),
     };
-    let block = match member(items, "block") {
-        None | Some(Json::Null) => None,
-        Some(threads) => match threads.int() {
-            Some(n) if n >= 1 => Some(n),
-            _ => return Err(wrong("block", "not a whole number of threads, at least 1")),
-        },
-    };
-    Ok(BuildAsk {
-        defines,
-        opt_level,
-        block,
-    })
+    Ok(BuildAsk { defines, opt_level })
 }
 
 impl DerivativeTag {
@@ -517,9 +504,6 @@ impl BuildAsk {
         let mut o = vec![("defines".to_string(), texts(&self.defines))];
         if !self.opt_level.is_empty() {
             o.push(("opt_level".into(), Json::Str(self.opt_level.clone())));
-        }
-        if let Some(block) = self.block {
-            o.push(("block".into(), Json::Num(block.to_string())));
         }
         Some(Json::Obj(o))
     }

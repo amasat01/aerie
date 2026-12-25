@@ -43,16 +43,16 @@ fn c(text: &str) -> CString {
 }
 
 #[test]
-fn a_plan_of_two_leading_rows_is_refused_with_the_record_code() {
+fn a_plan_of_two_device_rows_is_refused_with_the_record_code() {
     let roster = c(
-        r#"{"aeries":[{"name":"a","shown":"a","targets":[{"request":"x","cut":"leads","entry":"device"},{"request":"y","cut":"leads","entry":"device"}]}]}"#,
+        r#"{"aeries":[{"name":"a","shown":"a","targets":[{"request":"x","entry":"device"},{"request":"y","entry":"device"}]}]}"#,
     );
     let targets = c(r#"["x","y"]"#);
     // SAFETY: both texts are NUL-terminated and the reply is the caller's.
     let (status, code, text) =
         answer(|r| unsafe { abi::orc_plan(roster.as_ptr(), targets.as_ptr(), r) });
     assert_eq!((status, code.as_str()), (1, "bad_request"));
-    assert_eq!(text, "the targets 'x' (served by 'a') and 'y' (served by 'a') both lead; one step of a build leads");
+    assert_eq!(text, "the targets 'x' (served by 'a') and 'y' (served by 'a') both enter on the device; a build holds one device target");
 }
 
 #[test]
@@ -221,7 +221,8 @@ fn a_published_record_cut_at_every_byte_is_refused_by_name_never_a_panic() {
 
 #[test]
 fn a_roster_a_target_list_and_key_inputs_cut_at_every_byte_are_refused_by_name_never_a_panic() {
-    let roster = r#"{"aeries":[{"name":"a","shown":"a","targets":[{"request":"x","cut":"leads","entry":"device"}]}]}"#;
+    let roster =
+        r#"{"aeries":[{"name":"a","shown":"a","targets":[{"request":"x","entry":"device"}]}]}"#;
     let targets = c(r#"["x"]"#);
     // SAFETY: the texts are NUL-terminated and the reply is the caller's.
     let cuts = every_cut(roster, |t, r| unsafe {

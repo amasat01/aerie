@@ -115,8 +115,7 @@ fn every_target_of_a_file_finds_by_its_own_digest_the_unit_its_library_registers
     for call in &calls {
         let device = typed::run(call, &typed::request_for(call, Target::Device, false)).unwrap();
         let host = typed::run(call, &typed::request_for(call, Target::Host, false)).unwrap();
-        let mut beside = typed::request_for(call, Target::Host, false);
-        beside.peer = Some(("cuda".into(), device.peer.clone().expect("a record")));
+        let beside = typed::request_for(call, Target::Host, false);
         let follower = typed::run(call, &beside).unwrap();
         for order in [["cuda", "host"], ["host", "cuda"]] {
             let texts = match order[0] {

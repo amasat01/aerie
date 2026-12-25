@@ -6,7 +6,6 @@
       "request": "embedded-c",
       "retired": ["c"],
       "about": "freestanding C source, header and report of a kernel for an embedded build",
-      "cut": "follows",
       "entry": "source",
       "format": "c"
     }

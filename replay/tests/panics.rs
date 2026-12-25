@@ -15,7 +15,7 @@ use aerie_lowering::aerie_h::ObReply;
 use aerie_lowering::backend::Writer;
 use aerie_lowering::door::table;
 use aerie_lowering::facts::{CardSet, Failed};
-use aerie_lowering::lower::card::TargetCards;
+use aerie_lowering::lower::card::{SettingKind, TargetCards};
 use aerie_lowering::lower::request::KernelRequest;
 use aerie_lowering::Backend;
 use aerie_replay::ask;
@@ -66,6 +66,9 @@ impl Backend for Panicking {
     }
     fn documents(&self) -> &'static [(&'static str, &'static str)] {
         &[]
+    }
+    fn settings(&self, _: &CardSet) -> Result<Vec<(String, SettingKind)>, Refusal> {
+        unreachable!()
     }
     fn machine(&self, _: &CardSet, _: &str, (): &(), (): &()) -> Result<Json, Failed> {
         unreachable!()

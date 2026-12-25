@@ -1,6 +1,6 @@
-//! A build over the host and the device library: the device library leads and states a record, the host library lowers to it, and
-//! `merge` joins the two answers. A library's texts do not change with the other's presence, a companion refuses a cut it cannot
-//! meet, the answer states the steps table and the dispatch costs of its target, a reserved kernel name is refused, and an emulated
+//! A build over the host and the device library: each library lowers from the request and its own card, and `merge` joins the two
+//! answers. A library's texts do not change with the other's presence, the merge refuses a stray unit and answers that share no
+//! unit, the answer states the steps table and the dispatch costs of its target, a reserved kernel name is refused, and an emulated
 //! device kernel lowers by the correction planes its declaration states.
 #![allow(
     clippy::unwrap_used,
@@ -11,7 +11,7 @@
 mod fakes;
 mod merge_input;
 use aerie_lowering::backend::Backend;
-use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, SampleAxis};
+use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, SampleAxis, Settings};
 use aerie_lowering::tool;
 use aerie_replay::Target;
 use aether_contract::json::Contract;
@@ -145,14 +145,11 @@ fn lowered(ctx: *mut Ctx, request: &KernelRequest) -> Result<String, String> {
     }
 }
 
-/// The device answer of a build whose companion is the host, and the host answer lowered to its record.
+/// The device answer and the host answer to one kernel, each lowered as the library of its target does.
 fn both(ctx: *mut Ctx, sink: u32) -> (String, String) {
-    let lead = request_for(Target::Device, sink);
-    let lead_text = lowered(ctx, &lead).unwrap();
-    let record = KernelAnswer::from_json(&lead_text).unwrap().peer.unwrap();
-    let mut beside = request_for(Target::Host, sink);
-    beside.peer = Some(("cuda".into(), record));
-    (lead_text, lowered(ctx, &beside).unwrap())
+    let lead = lowered(ctx, &request_for(Target::Device, sink)).unwrap();
+    let beside = lowered(ctx, &request_for(Target::Host, sink)).unwrap();
+    (lead, beside)
 }
 
 /// The texts of every unit of an answer, with the keys of their targets.
@@ -234,7 +231,7 @@ fn the_merge_of_the_two_answers_holds_both_targets_in_the_order_of_their_ids() {
     assert_eq!(records, ["cuda", "host"]);
     assert!(meta.targets.iter().all(|record| record.entry.is_some()));
     assert!(answer.steps_reverse.host.is_some() && answer.steps_reverse.device.is_some());
-    assert!(answer.peer.is_none() && !answer.meta_source.is_empty());
+    assert_eq!(answer.meta_source, "");
     let twice =
         aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &lead]))
             .unwrap_err();
@@ -247,19 +244,38 @@ fn the_merge_of_the_two_answers_holds_both_targets_in_the_order_of_their_ids() {
     unsafe { rx_ctx_free(ctx) };
 }
 
+/// A unit one answer lists that is no stage of a unit both list is refused by name; so are answers that share no unit.
 #[test]
-fn a_companion_refuses_a_cut_it_cannot_meet_by_naming_both_cuts() {
+fn a_stray_unit_and_a_renamed_entry_are_refused_by_the_merge_alone() {
     let (ctx, sink) = plain_kernel();
-    let lead = request_for(Target::Device, sink);
-    let mut record = KernelAnswer::from_json(&lowered(ctx, &lead).unwrap())
-        .unwrap()
-        .peer
-        .unwrap();
-    record.units = vec!["k".into(), "other".into()];
-    let mut beside = request_for(Target::Host, sink);
-    beside.peer = Some(("cuda".into(), record));
-    let why = lowered(ctx, &beside).unwrap_err();
-    assert!(why.contains("the cut") && why.contains("other"), "{why}");
+    let (lead, beside) = both(ctx, sink);
+    let mut stray = KernelAnswer::from_json(&lead).unwrap();
+    let mut extra = stray.units[0].clone();
+    extra.meta.name = "other".into();
+    stray.units.push(extra);
+    let stray = stray.to_json();
+    let why =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&stray, &beside]))
+            .unwrap_err();
+    assert!(
+        why.reason.contains(
+            "merge: the unit \"other\" is listed by one answer and is no stage of a unit both list"
+        ),
+        "{}",
+        why.reason
+    );
+    let mut renamed = KernelAnswer::from_json(&beside).unwrap();
+    renamed.units[0].meta.name = "renamed".into();
+    let renamed = renamed.to_json();
+    let why =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &renamed]))
+            .unwrap_err();
+    assert!(
+        why.reason
+            .contains("merge: the answers list no unit of the same name"),
+        "{}",
+        why.reason
+    );
     // SAFETY: the context is not used again.
     unsafe { rx_ctx_free(ctx) };
 }
@@ -322,68 +338,43 @@ fn a_kernel_named_after_a_reserved_name_is_refused_by_name() {
     unsafe { rx_ctx_free(ctx) };
 }
 
+/// What a library answers when the request states a setting key its card does not declare: it resets the key, lists it as left, and a
+/// merge of the targets that declare it in none refuses it by name.
+fn left_by_the_host_and_refused_by_the_merge(key: &str, state: impl Fn(&mut Settings)) {
+    let (ctx, sink) = plain_kernel();
+    let mut host = request_for(Target::Host, sink);
+    state(&mut host.settings);
+    let answer = lowered(ctx, &host).unwrap();
+    assert!(
+        answer.contains(&format!("\"settings_left\":{{\"undeclared\":[\"{key}\"]")),
+        "{answer}"
+    );
+    let why = aerie_lowering::lower::merge(&merge_input::input(&["host"], &[&answer])).unwrap_err();
+    assert!(
+        why.reason.contains(&format!(
+            "build settings key \"{key}\" is declared by none of the targets [\"host\"]"
+        )),
+        "{}",
+        why.reason
+    );
+    let mut device = request_for(Target::Device, sink);
+    state(&mut device.settings);
+    let taken = lowered(ctx, &device).unwrap();
+    assert!(taken.contains("\"undeclared\":[]"), "{taken}");
+    // SAFETY: the context is not used again.
+    unsafe { rx_ctx_free(ctx) };
+}
+
 #[test]
-fn a_setting_the_target_does_not_declare_is_refused_by_name_and_the_target_that_declares_it_takes_it(
+fn a_setting_the_target_does_not_declare_is_left_by_its_library_and_the_target_that_declares_it_takes_it(
 ) {
-    let (ctx, sink) = plain_kernel();
-    let mut host = request_for(Target::Host, sink);
-    host.settings.fold_rows = Some(2);
-    let why = lowered(ctx, &host).unwrap_err();
-    assert!(
-        why.contains("\"fold_rows\"") && why.contains("declared by none"),
-        "{why}"
-    );
-    let mut device = request_for(Target::Device, sink);
-    device.settings.fold_rows = Some(2);
-    lowered(ctx, &device).unwrap();
-    // SAFETY: the context is not used again.
-    unsafe { rx_ctx_free(ctx) };
+    left_by_the_host_and_refused_by_the_merge("fold_rows", |s| s.fold_rows = Some(2));
 }
 
 #[test]
-fn the_fast_entry_setting_is_refused_by_the_host_card_by_name_and_taken_by_the_device_card() {
-    // the host library has no fast entry points to build, so its card does not declare the setting and a host-only build is told so
-    let (ctx, sink) = plain_kernel();
-    let mut host = request_for(Target::Host, sink);
-    host.settings.fast_entries = true;
-    let why = lowered(ctx, &host).unwrap_err();
-    assert!(
-        why.contains("\"fast_entries\"") && why.contains("declared by none"),
-        "{why}"
-    );
-    let mut device = request_for(Target::Device, sink);
-    device.settings.fast_entries = true;
-    lowered(ctx, &device).unwrap();
-    // SAFETY: the context is not used again.
-    unsafe { rx_ctx_free(ctx) };
-}
-
-#[test]
-fn a_companion_takes_a_setting_the_leader_declares_and_refuses_one_that_neither_declares() {
-    let (ctx, sink) = plain_kernel();
-    let mut lead = request_for(Target::Device, sink);
-    lead.settings.fold_rows = Some(2);
-    let record = KernelAnswer::from_json(&lowered(ctx, &lead).unwrap())
-        .unwrap()
-        .peer
-        .unwrap();
-    assert!(record.settings.contains(&"fold_rows".to_string()));
-    // the host card does not name fold_rows; the leader's record does
-    let mut beside = request_for(Target::Host, sink);
-    beside.settings.fold_rows = Some(2);
-    beside.peer = Some(("cuda".into(), record.clone()));
-    lowered(ctx, &beside).unwrap();
-    // a record that does not list it leaves the companion to its own card
-    let mut silent = record;
-    silent.settings.retain(|key| key != "fold_rows");
-    beside.peer = Some(("cuda".into(), silent));
-    let why = lowered(ctx, &beside).unwrap_err();
-    assert!(
-        why.contains("\"fold_rows\"") && why.contains("declared by none"),
-        "{why}"
-    );
-    // SAFETY: the context is not used again.
-    unsafe { rx_ctx_free(ctx) };
+fn the_fast_entry_setting_is_left_by_the_host_card_and_taken_by_the_device_card() {
+    // the host library has no fast entry points to build, so its card does not declare the setting
+    left_by_the_host_and_refused_by_the_merge("fast_entries", |s| s.fast_entries = true);
 }
 
 /// The device answer `lead` with the define the leader states for a text that gates its fast entry points behind a macro (the plain

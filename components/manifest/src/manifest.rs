@@ -9,7 +9,7 @@ pub const FILE: &str = "aerie.json";
 /// The members a manifest states, in the order the checked manifest keeps them.
 const MEMBERS: [&str; 3] = ["name", "version", "targets"];
 /// The members every row of `targets` states.
-const ROW_MEMBERS: [&str; 5] = ["request", "about", "cut", "entry", "format"];
+const ROW_MEMBERS: [&str; 4] = ["request", "about", "entry", "format"];
 /// The members a row may state: `retired`, the request words the target was once asked by, which a request may no longer use.
 const OPTIONAL_ROW_MEMBERS: [&str; 2] = ["retired", "class"];
 /// Whether `word` can be a row's `class`: one lowercase word naming the kind of machine the target runs on, which a user may type
@@ -17,8 +17,6 @@ const OPTIONAL_ROW_MEMBERS: [&str; 2] = ["retired", "class"];
 fn is_class_word(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase())
 }
-/// The words a row's `cut` states: whether the target leads the lowering of a build or follows the target that does.
-const CUTS: [&str; 2] = ["leads", "follows"];
 /// The words a row's `entry` states: how the target's build is entered.
 const ENTRIES: [&str; 3] = ["host", "device", "source"];
 
@@ -57,15 +55,16 @@ fn checked_row(path: &str, row: &J) -> Result<J, String> {
             aerie_record::json::python_list(&OPTIONAL_ROW_MEMBERS)
         ));
     }
-    for (member, words) in [("cut", &CUTS[..]), ("entry", &ENTRIES[..])] {
-        let word = row.get(member).and_then(J::str);
-        if !word.is_some_and(|w| words.contains(&w)) {
-            return Err(format!(
-                "{path}: the target row member {member} is {}; it is one of {}",
-                row.get(member).map_or_else(|| "None".to_string(), name),
-                aerie_record::json::python_list(words)
-            ));
-        }
+    if !row
+        .get("entry")
+        .and_then(J::str)
+        .is_some_and(|w| ENTRIES.contains(&w))
+    {
+        return Err(format!(
+            "{path}: the target row member entry is {}; it is one of {}",
+            row.get("entry").map_or_else(|| "None".to_string(), name),
+            aerie_record::json::python_list(&ENTRIES)
+        ));
     }
     if let Some(class) = row.get("class") {
         if !class.str().is_some_and(is_class_word) {

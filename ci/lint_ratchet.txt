@@ -32,14 +32,14 @@ aerie_lowering clippy::default_trait_access 2
 aerie_lowering clippy::doc_markdown 1
 aerie_lowering clippy::format_push_string 1
 aerie_lowering clippy::implicit_hasher 1
-aerie_lowering clippy::match_bool 13
-aerie_lowering clippy::missing_errors_doc 37
+aerie_lowering clippy::match_bool 12
+aerie_lowering clippy::missing_errors_doc 36
 aerie_lowering clippy::must_use_candidate 10
 aerie_lowering clippy::needless_pass_by_value 1
 aerie_lowering clippy::option_option 1
 aerie_lowering clippy::redundant_closure_for_method_calls 3
 aerie_lowering clippy::ref_option 3
-aerie_lowering clippy::semicolon_if_nothing_returned 39
+aerie_lowering clippy::semicolon_if_nothing_returned 38
 aerie_lowering clippy::similar_names 1
 aerie_lowering clippy::struct_excessive_bools 1
 aerie_lowering clippy::too_many_lines 5

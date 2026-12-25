@@ -481,7 +481,7 @@ def run(done, not_run, o, raises, folders, make_nodes):
     manifest, path = library_of(folders["cpu"])
     assert "door" not in manifest and "runtime" not in manifest
     assert manifest["targets"][0]["request"] == "host"
-    assert manifest["targets"][0]["cut"] == "follows"
+    assert "cut" not in manifest["targets"][0]
     done.append("end to end: the cpu manifest states its target and neither a door nor a runtime")
     lib = c.backend_open(os.path.dirname(path))
     ask = {"target": "host", "options": {}, "opt_level": "", "root": root}

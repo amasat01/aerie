@@ -1,7 +1,7 @@
 //! What a backend library states about itself: the one thing the door and the lowering ask of it. The trait is implemented by
 //! the AERIE crates; this crate never names one, so no branch on the backend exists here.
 use crate::facts::{CardSet, Failed};
-use crate::lower::card::TargetCards;
+use crate::lower::card::{SettingKind, TargetCards};
 use crate::lower::request::KernelRequest;
 use aether_contract::json::Json;
 use aether_contract::refuse::{Refusal, RefusalKind};
@@ -52,6 +52,12 @@ pub trait Backend: Default + Sync + 'static {
     fn read_stated(&self, record: &Json) -> Result<Self::Stated, Failed>;
     /// The data documents the library holds, compiled into it: each a file name and its text.
     fn documents(&self) -> &'static [(&'static str, &'static str)];
+    /// The build setting keys the library's card documents declare, each with the kind the card states for it. A key a request states
+    /// that is not listed is reset to its default before any card is built.
+    ///
+    /// # Errors
+    /// Refuses a card document that states no valid `settings`.
+    fn settings(&self, docs: &CardSet) -> Result<Vec<(String, SettingKind)>, Refusal>;
     /// The keys of the options a caller may state for this target (`options` of a machine ask); any other key is refused by name.
     fn option_names(&self) -> &'static [&'static str] {
         &[]

@@ -16,8 +16,7 @@ fn both(call: &typed::Call) -> (KernelAnswer, KernelAnswer) {
     let lead = typed::request_for(call, Target::Device, false);
     let device =
         typed::run(call, &lead).unwrap_or_else(|why| panic!("{}: device: {why}", call.name));
-    let mut beside = typed::request_for(call, Target::Host, false);
-    beside.peer = Some(("cuda".into(), device.peer.clone().expect("a record")));
+    let beside = typed::request_for(call, Target::Host, false);
     let host = typed::run(call, &beside).unwrap_or_else(|why| panic!("{}: host: {why}", call.name));
     (device, host)
 }
@@ -102,7 +101,7 @@ fn every_call_of_the_fixture_merges_for_any_order_of_answers() {
 }
 
 #[test]
-fn the_records_and_texts_of_a_unit_are_in_the_order_of_the_plan_not_of_the_ids() {
+fn the_records_and_texts_of_a_unit_are_in_the_order_of_the_ids_whatever_the_order_of_the_plan() {
     let call = typed::calls().into_iter().next().unwrap();
     let (device, host) = both(&call);
     let (d_text, h_text) = (device.to_json(), host.to_json());
@@ -113,8 +112,8 @@ fn the_records_and_texts_of_a_unit_are_in_the_order_of_the_plan_not_of_the_ids()
         let unit = &merged.units[0];
         let records: Vec<&str> = unit.meta.targets.iter().map(|r| r.key.as_str()).collect();
         let texts: Vec<&str> = unit.texts.iter().map(|t| t.key.as_str()).collect();
-        assert_eq!(records, order);
-        assert_eq!(texts, order);
+        assert_eq!(records, ["cuda", "host"]);
+        assert_eq!(texts, ["cuda", "host"]);
     }
 }
 

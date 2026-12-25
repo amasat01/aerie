@@ -5,10 +5,9 @@
 //!
 //! Written so far: the plain kernel, a segmented or placed one, an active set, two paths, split stages with their team stages, a
 //! chain of kernels (cut where the fusion rule of the build's target says) and fused lanes, for the host and the device target.
-//! A library lowers for the one target it serves. A build over several libraries is lowered by the leader first (the device's
-//! when there is one); its answer's `peer` record states the cut, and each other library lowers to it and refuses by name a cut
-//! it cannot meet. `merge` joins the answers into the one a single library serving every target would give. The warp form is
-//! written for a build with no target but a device, and a target the library does not serve is refused by its name.
+//! A library lowers for the one target it serves, from the request and its own card alone. A build over several libraries asks each
+//! library with the same request; `merge` joins the answers by unit name into the one a single library serving every target would
+//! give, and states each target's own members in that target's plan. A target the library does not serve is refused by its name.
 mod active;
 mod blocks;
 pub mod boxed;
@@ -26,7 +25,6 @@ pub mod links;
 mod merge;
 pub mod meta_c;
 mod meta_fill;
-mod peer;
 mod placed;
 pub mod request;
 mod request_members;
@@ -59,7 +57,7 @@ use rcore::integers::IndexWidth;
 use request::{dtype_named, ACCESSES, ROLES};
 use request::{
     Body, DeclaredSlot, KernelAnswer, KernelRequest, Member, OwnForm, PlaneFacts, RelationKind,
-    Settings, TargetText,
+    Settings, SettingsLeft, TargetText,
 };
 use request::{Steps, UnitAnswer, UnitSet, WideForm};
 
@@ -237,7 +235,7 @@ pub(crate) struct Cards {
     writer: Writer,
     /// The backend's answer to which loops of a walk the target runs interchanged.
     interchanged_loops: InterchangedLoops,
-    /// The numbers the steps decide on: the backend's, laid over by the leader's when the library lowers beside one.
+    /// The numbers the steps decide on: the backend's own.
     deciding: card::BuildNumbers,
 }
 
@@ -250,10 +248,7 @@ impl Cards {
     ) -> Result<Cards, Refusal> {
         let artifact = backend.artifact_form(request)?;
         let target = backend.cards(docs, request)?;
-        let deciding = match &request.peer {
-            Some((_, leader)) => peer::lay_over(target.deciding().clone(), &leader.numbers),
-            None => target.deciding().clone(),
-        };
+        let deciding = target.deciding().clone();
         Ok(Cards {
             target,
             served_name: backend.target_id(),
@@ -264,8 +259,7 @@ impl Cards {
         })
     }
 
-    /// How the card runs a dense contraction of the request's scalar type; the plan's own choice when the card states none: the
-    /// leader's, else `Gemm`.
+    /// How the card runs a dense contraction of the request's scalar type; `Gemm` when the card states none.
     fn contraction_route(
         &self,
         request: &KernelRequest,
@@ -273,14 +267,10 @@ impl Cards {
         Ok(self
             .target
             .contraction_route(request.precision)
-            .unwrap_or(match &request.peer {
-                Some((_, leader)) if leader.direct_contraction => card::ContractionRoute::Direct,
-                _ => card::ContractionRoute::Gemm,
-            }))
+            .unwrap_or(card::ContractionRoute::Gemm))
     }
 
-    /// Refuses a `wide_form` value this library's own card does not build: the card of the step is the one that decides, whatever
-    /// the card of a leader or a companion declares.
+    /// Refuses a `wide_form` value this library's own card does not build: the card of the step is the one that decides.
     fn refuse_unbuilt_wide_form(&self, request: &KernelRequest) -> Result<(), Refusal> {
         let word = match request.settings.wide_form {
             WideForm::Auto => "auto",
@@ -300,30 +290,6 @@ impl Cards {
                 .collect::<Vec<_>>()
                 .join(", ")
         )))
-    }
-
-    /// Refuses a build setting the request states that neither the library's target declares nor, for a library that lowers beside
-    /// a leader, the leader's target (the keys its peer record lists).
-    fn refuse_undeclared_settings(&self, request: &KernelRequest) -> Result<(), Refusal> {
-        let Json::Obj(stated) = request.settings.write() else {
-            return Ok(());
-        };
-        let leader_declares = |key: &String| {
-            request
-                .peer
-                .as_ref()
-                .is_some_and(|(_, leader)| leader.settings.contains(key))
-        };
-        match stated
-            .iter()
-            .find(|(key, _)| !self.target.settings().contains(key) && !leader_declares(key))
-        {
-            Some((key, _)) => Err(bad(format!(
-                "build settings key {key:?} is declared by none of the targets [{:?}]: the target's card names the setting keys it accepts",
-                self.served_name
-            ))),
-            None => Ok(()),
-        }
     }
 }
 
@@ -348,12 +314,12 @@ pub fn lower<B: Backend>(
         derived.request.facts = facts.to_string();
     }
     let docs = &CardSet::new(backend.documents());
+    let settings_left = leave_undeclared(backend, &mut request, docs)?;
     serves_all(backend, &request)?;
     scope(&request)?;
     known_sinks(ctx, &request)?;
     refine_stop_rule(ctx, &request)?;
     let cards = Cards::load(backend, &request, docs)?;
-    cards.refuse_undeclared_settings(&request)?;
     cards.refuse_unbuilt_wide_form(&request)?;
     let mut units = kernel_units(ctx, &request, &cards, docs, request.exports_block)?;
     if !request.derived.is_empty() {
@@ -372,22 +338,58 @@ pub fn lower<B: Backend>(
         unit.own_form = None;
     }
     let metas: Vec<&unit_meta::UnitMeta> = units.iter().map(|u| &u.meta).collect();
-    peer::check_cut(&request, &metas)?;
     let meta_source = meta_c::source(&metas)?;
-    let direct = cards.contraction_route(&request)? == card::ContractionRoute::Direct;
-    let peer = peer::record(&cards.deciding, (direct, cards.target.settings()), &metas);
     Ok(KernelAnswer {
         working_set_bytes: working_set(ctx, &request, &cards)?,
         wide_class: cards.target.wide_class().map(String::from),
         steps_reverse: cards.target.steps_reverse(),
         dispatch_costs: cards.target.dispatch_costs(&request, docs)?,
-        peer: Some(peer),
+        settings_left: Some(settings_left),
         build: request.build.clone(),
         machine: request.machine.as_ref().map(Json::to_text),
         builds: vec![],
         units,
         meta_source,
     })
+}
+
+/// Resets to its default every setting the request states that the library's card documents do not declare, before any card is
+/// built or step run, and answers what was left (the keys no card of this library declares) and which of the keys it took the
+/// card states as `surface`: the merge checks them against every library of the build.
+fn leave_undeclared<B: Backend>(
+    backend: &B,
+    request: &mut KernelRequest,
+    docs: &CardSet,
+) -> Result<SettingsLeft, Refusal> {
+    let declared = backend.settings(docs)?;
+    let Json::Obj(stated) = request.settings.write() else {
+        return Ok(SettingsLeft::default());
+    };
+    let (kept, left): (Vec<_>, Vec<_>) = stated
+        .into_iter()
+        .partition(|(key, _)| declared.iter().any(|(name, _)| name == key));
+    if !left.is_empty() {
+        request.settings = Settings::read(&Json::Obj(kept.clone()))?;
+        for derived in &mut request.derived {
+            derived.request.settings = Settings::read(&Json::Obj(kept.clone()))?;
+        }
+    }
+    let surface = |key: &String| {
+        declared
+            .iter()
+            .any(|(name, kind)| name == key && *kind == card::SettingKind::Surface)
+    };
+    let mut answer = SettingsLeft {
+        undeclared: left.into_iter().map(|(key, _)| key).collect(),
+        surface: kept
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(surface)
+            .collect(),
+    };
+    answer.undeclared.sort();
+    answer.surface.sort();
+    Ok(answer)
 }
 
 /// Refuses a request that names a target the backend does not serve, naming the target and the library.
@@ -1621,7 +1623,10 @@ mod tests {
             let answer = lower(&TestDevice, ctx, &request.to_json(), &request.facts);
             // SAFETY: `ctx` is the live context made above and is not used after.
             unsafe { rx_ctx_free(ctx) };
-            answer.unwrap().to_json()
+            // the key stated is listed in the answer as one the card took; what the units hold is the same
+            let mut answer = answer.unwrap();
+            answer.settings_left = None;
+            answer.to_json()
         };
         assert_eq!(emulated(false), emulated(true));
         let card = card::TargetCards::deciding(&crate::testing::FixtureCards::host()).clone();

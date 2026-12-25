@@ -5,7 +5,6 @@
     {
       "request": "host",
       "about": "C++ shared library for the CPU of the machine that builds it",
-      "cut": "follows",
       "class": "cpu",
       "entry": "host",
       "format": "host"

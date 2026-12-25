@@ -3,7 +3,7 @@
 use crate::image::{command_of_request, form_of};
 use aerie_lowering::facts::{CardSet, FusionRow};
 use aerie_lowering::lower::card::{
-    box_lane_count, box_lanes, card_json, defect, number, positive, setting_names, steps_reverse,
+    box_lane_count, box_lanes, card_json, defect, number, positive, setting_kinds, steps_reverse,
     team_threads, text, wide_form_names, wide_thresholds, BuildNumbers, ContractionRoute,
     TargetCards, WarpForm, WideLimits,
 };
@@ -113,8 +113,6 @@ pub struct DeviceCard {
     pub group_local_scratch_bytes: i64,
     /// The wide thresholds measured for one architecture and scalar type, which replace the card's own for that type.
     pub wide_rows: Vec<WideRow>,
-    /// The build settings the device declares, by the names a request states them under.
-    pub settings: Vec<String>,
     /// The values of the `wide_form` setting the device builds.
     pub wide_forms: Vec<String>,
     /// The largest extent a team of threads works on.
@@ -519,7 +517,6 @@ impl DeviceCard {
             box_lanes: self.box_lanes.clone(),
             steps_reverse: Some(self.steps_reverse.clone()),
             wide: self.wide_class(arch)?.limits.clone(),
-            settings: self.settings.clone(),
             wide_forms: self.wide_forms.clone(),
         })
     }
@@ -650,6 +647,11 @@ pub fn device_build(text: &str, box_lanes_max: i64) -> Result<DeviceCard, Refusa
     let mut wide = Keys::of(&wide, "wide")?;
     let (team_threads, team_threads_large) = team_threads(&mut lanes)?;
     let (lanes_of_box, mut boxes) = split_thread_box(&boxes)?;
+    setting_kinds(
+        top.req("settings")
+            .map_err(|why| fault(format!("facts: {file}: {why}")))?,
+        file,
+    )?;
     let found = DeviceCard {
         lazy_leaf_width: number(&mut form, "lazy_leaf_width")?,
         rolled_fold_min: number(&mut form, "rolled_fold_min")?,
@@ -701,10 +703,6 @@ pub fn device_build(text: &str, box_lanes_max: i64) -> Result<DeviceCard, Refusa
             "group_local_scratch_bytes",
         )?,
         wide_rows: wide_rows(&rows)?,
-        settings: setting_names(
-            top.req("settings")
-                .map_err(|why| fault(format!("facts: {file}: {why}")))?,
-        )?,
         wide_forms: wide_forms_of(&mut top, file)?,
     };
     if found.slice_min % found.warp_size != 0 {
@@ -786,9 +784,6 @@ impl TargetCards for DeviceCards {
     }
     fn box_lanes(&self) -> &[(String, i64)] {
         &self.card.box_lanes
-    }
-    fn settings(&self) -> &[String] {
-        &self.card.settings
     }
     fn steps_reverse(&self) -> StepsPair {
         StepsPair {

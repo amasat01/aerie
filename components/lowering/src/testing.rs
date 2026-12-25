@@ -3,7 +3,9 @@
 use crate::backend::{Backend, Writer};
 use crate::facts::FusionRow;
 use crate::facts::{answer, stated_text, CardSet, Failed};
-use crate::lower::card::{BuildNumbers, ContractionRoute, TargetCards, WarpForm, WideLimits};
+use crate::lower::card::{
+    BuildNumbers, ContractionRoute, SettingKind, TargetCards, WarpForm, WideLimits,
+};
 use crate::lower::image::ImageCommand;
 use crate::lower::request::KernelRequest;
 use crate::lower::unit_meta::{DispatchCosts, StepsPair, StepsRegime, StepsTable};
@@ -100,6 +102,9 @@ impl Backend for TestHost {
     fn documents(&self) -> &'static [(&'static str, &'static str)] {
         DOCUMENTS
     }
+    fn settings(&self, _: &CardSet) -> Result<Vec<(String, SettingKind)>, Refusal> {
+        Ok(kinds_of(&SETTINGS))
+    }
     fn machine(
         &self,
         _cards: &CardSet,
@@ -189,6 +194,10 @@ impl Backend for TestDevice {
     fn documents(&self) -> &'static [(&'static str, &'static str)] {
         DOCUMENTS
     }
+    fn settings(&self, _: &CardSet) -> Result<Vec<(String, SettingKind)>, Refusal> {
+        let all: Vec<&str> = SETTINGS.into_iter().chain(LAUNCHED_SETTINGS).collect();
+        Ok(kinds_of(&all))
+    }
     fn machine(
         &self,
         _cards: &CardSet,
@@ -272,7 +281,7 @@ pub struct FixtureCards {
     image: Option<ImageCommand>,
 }
 
-/// The settings of the build both kinds declare; a request stating a setting no target declares is refused.
+/// The settings of the build both kinds declare; a request stating a setting no target declares has it reset.
 const SETTINGS: [&str; 8] = [
     "fold_form",
     "wide_form",
@@ -328,7 +337,6 @@ fn shared_numbers() -> BuildNumbers {
         box_lanes: vec![("float64".into(), 16), ("float32".into(), 8)],
         steps_reverse: None,
         wide: wide.to_vec(),
-        settings: SETTINGS.map(String::from).to_vec(),
         wide_forms: ["auto", "thread", "team"].map(String::from).to_vec(),
     }
 }
@@ -418,9 +426,6 @@ impl FixtureCards {
             .map(entry)
             .collect();
         deciding.warp_size = Some(32);
-        deciding
-            .settings
-            .extend(LAUNCHED_SETTINGS.map(String::from));
         let steps = StepsTable {
             regime: StepsRegime::PerResident,
             widths: vec![2],
@@ -451,9 +456,6 @@ impl TargetCards for FixtureCards {
     }
     fn box_lanes(&self) -> &[(String, i64)] {
         &self.deciding.box_lanes
-    }
-    fn settings(&self) -> &[String] {
-        &self.deciding.settings
     }
     fn steps_reverse(&self) -> StepsPair {
         match self.launched {
@@ -533,4 +535,24 @@ pub fn host_facts() -> String {
 /// The facts answer of the test device under the fixture cards, for the architecture word `arch` (none: the default).
 pub fn device_facts(arch: Option<&str>) -> String {
     answer(&TestDevice, FIXTURE_COMPILER, &(), &arch.map(String::from)).unwrap()
+}
+
+/// The kinds of the keys `keys`: the four that change what a caller binds, and the rest that change a text only.
+fn kinds_of(keys: &[&str]) -> Vec<(String, SettingKind)> {
+    const SURFACE: [&str; 4] = [
+        "wide_form",
+        "linalg_form",
+        "route_to_ordered",
+        "auto_segmented_set",
+    ];
+    keys.iter()
+        .map(|key| {
+            let kind = if SURFACE.contains(key) {
+                SettingKind::Surface
+            } else {
+                SettingKind::Text
+            };
+            ((*key).to_string(), kind)
+        })
+        .collect()
 }

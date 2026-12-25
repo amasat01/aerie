@@ -1,7 +1,7 @@
 """A file two targets load registers each unit under the digest each target asks with.
 
-Every call of the corpus is lowered for the device and the host (each lead order), merged, and
-the host half is built and linked. For every unit and every target its description names, the
+Every call of the corpus is lowered for the device and the host (the plan in each order), merged,
+and the host half is built and linked. For every unit and every target its description names, the
 digest that target's door is asked with (its plan's, else the unit's own) must be held by the
 file, and every unit the host lists must load through the door by the host's digest. The device
 half is lowered and merged but never built, so no device compiler is needed.
@@ -35,7 +35,7 @@ def host_stages(unit):
 
 
 def run(done, dist):
-    """Check every corpus call in both lead orders; returns the number of units loaded."""
+    """Check every corpus call in both orders of the plan; returns the number of units loaded."""
     c = o.Ctx()
     libs, folders, machines = {}, {}, {}
     for key, folder_name in (("host", "aerie_cpu"), ("cuda", "aerie_cuda")):
@@ -54,10 +54,8 @@ def run(done, dist):
         for order in (["cuda", "host"], ["host", "cuda"]):
             answers = {}
             try:
-                for at, target in enumerate(order):
+                for target in order:
                     request = {**call["request"], "target": target, "machine": machines[target]}
-                    if at:
-                        request["peer"] = {order[0]: answers[order[0]]["peer"]}
                     text = c.backend_lower(
                         libs[target], call["dump"], call["dialects"], json.dumps(request)
                     )

@@ -29,8 +29,6 @@ pub trait TargetCards {
     fn numbers(&self) -> Build;
     /// The lanes one thread serves in a thread box, by scalar type name.
     fn box_lanes(&self) -> &[(String, i64)];
-    /// The build settings the target declares, by the names a request states them under.
-    fn settings(&self) -> &[String];
     /// The measured rows of the `steps_reverse` choice; the key of a kind the target is not is empty.
     fn steps_reverse(&self) -> StepsPair;
     /// The numbers the steps of the lowering decide on, for the request's target.
@@ -115,9 +113,6 @@ pub struct BuildNumbers {
     pub steps_reverse: Option<StepsTable>,
     /// The thresholds the host's wide-value placement reads, by the scalar's width in bytes.
     pub wide: Vec<(i64, WideLimits)>,
-    /// The build settings the target declares, by the names a request states them under; a setting no target of a build declares is
-    /// refused by name.
-    pub settings: Vec<String>,
     /// The values of the `wide_form` setting the target builds, by the words a user states them in (`auto`, `thread`, `team`).
     pub wide_forms: Vec<String>,
 }
@@ -216,16 +211,54 @@ pub fn box_lanes(
         })
         .collect()
 }
-/// The setting names of a card's `settings` list: a list of texts.
-pub fn setting_names(json: &Json) -> Result<Vec<String>, Refusal> {
-    json.arr()
+/// What a build setting changes: `Surface` a key that changes what a caller binds (unit names, the caller's planes and slots, a
+/// stage list or a digest the merge compares), `Text` a key that changes only the text of the target that takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingKind {
+    /// The key changes the caller surface.
+    Surface,
+    /// The key changes the target's own text only.
+    Text,
+}
+
+/// The keys a card's `settings` object declares, each with its kind (`surface` or `text`), in the order written.
+///
+/// # Errors
+/// A sentence naming the file when `settings` is not an object of keys and kinds, or a kind is neither word.
+pub fn setting_kinds(json: &Json, file: &str) -> Result<Vec<(String, SettingKind)>, Refusal> {
+    let Json::Obj(declared) = json else {
+        return Err(fault(format!(
+            "facts: {file}: settings is not an object of setting keys and kinds"
+        )));
+    };
+    declared
         .iter()
-        .map(|name| {
-            name.str()
-                .map(String::from)
-                .ok_or_else(|| fault("facts: settings is not a list of names"))
+        .map(|(key, kind)| match kind.str() {
+            Some("surface") => Ok((key.clone(), SettingKind::Surface)),
+            Some("text") => Ok((key.clone(), SettingKind::Text)),
+            _ => Err(fault(format!(
+                "facts: {file}: the setting {key} is not of the kind surface or text"
+            ))),
         })
         .collect()
+}
+
+/// The setting keys the card document `file` of `docs` declares, with their kinds.
+///
+/// # Errors
+/// A sentence naming the file when the document is absent, is not JSON, or states no valid `settings`.
+pub fn declared_settings(
+    docs: &CardSet,
+    file: &str,
+) -> Result<Vec<(String, SettingKind)>, Refusal> {
+    let card = docs
+        .json(file)
+        .map_err(|why| fault(format!("facts: {file}: {why}")))?;
+    setting_kinds(
+        card.get("settings")
+            .ok_or_else(|| fault(format!("facts: {file}: no setting kinds (`settings`)")))?,
+        file,
+    )
 }
 
 /// The words of a card's `wide_forms` list: the values of the `wide_form` setting its target builds, each one of `auto`, `thread` and

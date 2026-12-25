@@ -6,8 +6,7 @@ use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const ROW: &str =
-    r#"{"request":"host","about":"a","cut":"follows","entry":"host","format":"host"}"#;
+const ROW: &str = r#"{"request":"host","about":"a","entry":"host","format":"host"}"#;
 
 /// A fresh folder holding `text` as its manifest.
 fn folder_with(text: &str) -> PathBuf {
@@ -111,32 +110,33 @@ fn a_manifest_missing_a_member_or_stating_an_unknown_one_is_refused_naming_it() 
 }
 
 #[test]
-fn a_target_row_states_how_it_is_cut_and_entered_in_the_words_of_the_plan_and_no_other_member() {
+fn a_target_row_states_how_it_is_entered_in_the_words_of_the_plan_and_no_other_member() {
     let target = ROW.replace("\"about\"", "\"target\":\"Host\",\"about\"");
     assert!(refusal(&manifest_of("m", &[&target])).contains("a target row states 'target'"));
     let device = ROW.replace("\"about\"", "\"device\":false,\"about\"");
     assert!(refusal(&manifest_of("m", &[&device])).contains("a target row states 'device'"));
-    for (member, word) in [
-        ("cut", "leader"),
-        ("cut", ""),
-        ("entry", "Host"),
-        ("entry", "gpu"),
-    ] {
-        let old = if member == "cut" { "follows" } else { "host" };
-        let wrong = ROW.replace(
-            &format!("\"{member}\":\"{old}\""),
-            &format!("\"{member}\":\"{word}\""),
-        );
+    for word in ["Host", "gpu", ""] {
+        let wrong = ROW.replace("\"entry\":\"host\"", &format!("\"entry\":\"{word}\""));
         let why = refusal(&manifest_of("m", &[&wrong]));
         assert!(
-            why.contains(&format!("the target row member {member} is '{word}'")),
+            why.contains(&format!("the target row member entry is '{word}'")),
             "{why}"
         );
     }
-    let absent = ROW.replace("\"cut\":\"follows\",", "");
-    assert!(refusal(&manifest_of("m", &[&absent])).contains("target 'host' lacks cut"));
-    let number = ROW.replace("\"follows\"", "7");
-    assert!(refusal(&manifest_of("m", &[&number])).contains("the target row member cut is 7"));
+    let absent = ROW.replace("\"entry\":\"host\",", "");
+    assert!(refusal(&manifest_of("m", &[&absent])).contains("target 'host' lacks entry"));
+}
+
+#[test]
+fn a_target_row_stating_cut_is_refused_by_the_member() {
+    for word in ["\"joins\"", "7"] {
+        let cut = ROW.replace("\"entry\"", &format!("\"cut\":{word},\"entry\""));
+        let why = refusal(&manifest_of("m", &[&cut]));
+        assert!(
+            why.contains("a target row states 'cut' (the members are ['request', 'about', 'entry', 'format']"),
+            "{why}"
+        );
+    }
 }
 
 #[test]
@@ -476,7 +476,7 @@ fn two_libraries_entering_host_memory_are_refused_by_name_in_the_order_searched(
 
 /// A row of `id` entered as `entry` and of the class `class` (a lowercase word).
 fn row_classed(id: &str, entry: &str, class: &str) -> String {
-    row_entered(id, entry).replace(r#""cut""#, &format!(r#""class":"{class}","cut""#))
+    row_entered(id, entry).replace(r#""entry""#, &format!(r#""class":"{class}","entry""#))
 }
 
 #[test]
@@ -487,7 +487,7 @@ fn a_row_states_its_class_as_one_lowercase_word() {
         why.contains("the target row member class is 'Wide Class'; it is one lowercase word"),
         "{why}"
     );
-    let number = row("host").replace(r#""cut""#, r#""class":3,"cut""#);
+    let number = row("host").replace(r#""entry""#, r#""class":3,"entry""#);
     assert!(refusal(&manifest_of("m", &[&number])).contains("the target row member class is 3"));
     let kept = manifest::read(&folder_with(&manifest_of(
         "m",

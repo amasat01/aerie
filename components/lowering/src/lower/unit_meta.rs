@@ -1121,44 +1121,6 @@ record! {
     }
 }
 record! {
-    /// The numbers the steps of the lowering decided the cut on.
-    pub struct PeerNumbers {
-        /// The most elements a fold stays unrolled over.
-        pub rolled_fold_min: i64,
-        /// The widest matrix one thread holds.
-        pub linalg_max_dim: i64,
-        /// The largest extent a team of threads works on.
-        pub linalg_team_max_dim: i64,
-        /// The threads of the block of a stage that only copies operands into team scratch.
-        pub copy_threads: i64,
-        /// The threads of a team for a matrix of order up to `team_threads_large`'s limit.
-        pub team_threads: i64,
-        /// The threads of a team for a larger matrix.
-        pub team_threads_large: i64,
-        /// The most chunks of an ordered scatter a launch splits the samples into.
-        pub scatter_max_chunks: i64,
-        /// The team of each stage of an ordered scatter.
-        pub scatter_threads: i64,
-        /// The samples one row of a reduction over samples stands for.
-        pub cells_row: i64,
-    }
-}
-record! {
-    /// What a library that lowers the same build beside the leading one must match: the numbers the cut was decided on, whether the leader runs a contraction directly, the build setting keys its target declares and the names of
-    /// its units in order (the cut). The caller hands it unread into the other libraries' requests.
-    pub struct PeerRecord {
-        /// The numbers the steps decided on.
-        pub numbers: PeerNumbers,
-        /// Whether a dense contraction is run directly instead of as a matrix product.
-        pub direct_contraction: bool,
-        /// The build setting keys the leader's target declares: a companion accepts a stated setting its own card does not name
-        /// when the leader's target does.
-        pub settings: Vec<String>,
-        /// The names of the leader's units, in order.
-        pub units: Vec<String>,
-    }
-}
-record! {
     /// The `steps_reverse` rows of a build, each stated by the library of its target.
     pub struct StepsPair {
         /// The host's rows.

@@ -6,6 +6,7 @@
     reason = "a test helper fails its test by panicking, as a test function does"
 )]
 
+mod merge_input;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
 use aerie_replay::Target;
@@ -155,34 +156,57 @@ fn texts(answer: &KernelAnswer) -> Vec<String> {
         .collect()
 }
 
-/// What the device library answers to the call, what the host library answers alone, and what it answers beside the device as its
-/// leader.
+/// What the device library answers to the call, what the host library answers alone, and the merge of the two answers: the build of
+/// both targets.
 fn answers(call: &typed::Call) -> (KernelAnswer, KernelAnswer, KernelAnswer) {
     let device = typed::request_for(call, Target::Device, false);
     let device = typed::run_on(call, &device, Some(ARCH)).unwrap();
     let host = typed::request_for(call, Target::Host, false);
     let alone = typed::run(call, &host).unwrap();
-    let mut beside = typed::request_for(call, Target::Host, false);
-    beside.peer = device
-        .peer
-        .clone()
-        .map(|record| ("cuda".to_string(), record));
-    let beside = typed::run(call, &beside).unwrap();
-    (device, alone, beside)
+    let both = [device.to_json(), alone.to_json()];
+    let both: Vec<&str> = both.iter().map(String::as_str).collect();
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &both)).unwrap();
+    (device, alone, KernelAnswer::from_json(&merged).unwrap())
+}
+
+/// The names of the units the host target lists in a merged answer and the texts it writes for them.
+fn host_pieces(merged: &KernelAnswer) -> (Vec<String>, Vec<String>) {
+    let lists_host = |unit: &&aerie_lowering::lower::request::UnitAnswer| {
+        let text = unit.description.as_ref().expect("a description");
+        let described = Contract::parse(text).unwrap().0;
+        described
+            .get("targets")
+            .and_then(|t| t.get("host"))
+            .is_some()
+    };
+    let listed = merged.units.iter().filter(lists_host);
+    let names = listed.clone().map(|u| u.meta.name.clone()).collect();
+    let written = listed
+        .flat_map(|u| u.texts.iter().filter(|t| t.key == "host"))
+        .map(|t| t.text.clone())
+        .collect();
+    (names, written)
 }
 
 #[test]
-fn the_chain_pieces_of_a_following_library_are_its_pieces_built_alone() {
+fn the_chain_pieces_of_a_library_in_a_build_of_two_targets_are_its_pieces_built_alone() {
     for (members, width) in [(10, 8), (10, 16), (24, 8), (24, 16)] {
-        let (_, alone, beside) = answers(&fan_in(members, width));
+        let (_, alone, merged) = answers(&fan_in(members, width));
         let what = format!("{members} members of {width} elements");
         assert!(
             names(&alone).contains(&"fan_2".to_string()),
             "{what}: the host cuts the chain alone: {:?}",
             names(&alone)
         );
-        assert_eq!(names(&beside), names(&alone), "{what}");
-        assert_eq!(texts(&beside), texts(&alone), "{what}");
+        let (mut pieces, mut written) = host_pieces(&merged);
+        let (mut own, mut own_texts) = (names(&alone), texts(&alone));
+        // the merge lists the units both libraries list first
+        for list in [&mut pieces, &mut written, &mut own, &mut own_texts] {
+            list.sort();
+        }
+        assert_eq!(pieces, own, "{what}");
+        assert_eq!(written, own_texts, "{what}");
     }
 }
 

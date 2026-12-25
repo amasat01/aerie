@@ -107,7 +107,7 @@ printf '{"name": "abi1", "version": "0.0.0", "targets": []}\n' > "$here/build/ab
 clang $shared -fPIC -std=c11 -I"$repo/contract" -I"$inc" -o "$here/build/abi1/libaerie_abi1.$ext" "$here/fixture/abi1.c"
 # a third backend's folder: a library of its own name serving one target, for the rows that find a backend by path
 mkdir -p "$here/build/third"
-printf '{"name": "third", "version": "0.0.0", "targets": [{"request": "tpu", "about": "a third-party target", "cut": "follows", "entry": "host", "format": "host"}]}\n' \
+printf '{"name": "third", "version": "0.0.0", "targets": [{"request": "tpu", "about": "a third-party target", "entry": "host", "format": "host"}]}\n' \
   > "$here/build/third/aerie.json"
 clang $shared -fPIC -std=c11 -Wall -Wextra -Werror -I"$repo/contract" -I"$inc" -o "$here/build/third/libaerie_third.$ext" "$here/fixture/third.c"
 # the unit libraries of the door's own fixtures (units; a recorded loop and its reverse; a recorded graph and its reverse; matrix-product units), for the binding's tests of the door calls

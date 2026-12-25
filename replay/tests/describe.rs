@@ -466,8 +466,7 @@ fn both_answers() -> (KernelAnswer, KernelAnswer) {
     let call = typed::calls().into_iter().next().unwrap();
     let lead = typed::request_for(&call, Target::Device, false);
     let device = typed::run(&call, &lead).unwrap();
-    let mut beside = typed::request_for(&call, Target::Host, false);
-    beside.peer = Some(("cuda".into(), device.peer.clone().unwrap()));
+    let beside = typed::request_for(&call, Target::Host, false);
     let host = typed::run(&call, &beside).unwrap();
     (device, host)
 }

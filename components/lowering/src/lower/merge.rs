@@ -1,6 +1,6 @@
 //! The merge of the answers of the libraries of one build: each library lowered the kernel for its own target, and the merge
 //! returns the one answer a single library serving every target would have given.
-use super::request::{texts, BuildCall, KernelAnswer, UnitAnswer};
+use super::request::{texts, BuildCall, KernelAnswer, SettingsLeft, UnitAnswer};
 use super::unit_meta::{TargetRecord, UnitMeta, Wire};
 use aerie_record::description::{Description, TargetEntry};
 use aerie_record::plan::Plan;
@@ -11,9 +11,9 @@ use codec::json::J;
 /// The one answer over the answers of a build's libraries. The input is `{"plan": <the plan>, "answers": [<answer>, ...]}`: the
 /// plan as `record::plan` states it, and the answers as the libraries returned them, in any order. Each library states the record
 /// of its own target of every unit (the members that differ between targets); every other member must be the same in all the
-/// answers, else the libraries did not lower to one cut and the merge is refused by the unit it differs in. The records and the
-/// texts of a unit are in the plan's library order (its steps, the leader first), whatever order the answers came in, and the C
-/// source of the meta is written again over the merged units.
+/// answers, else the libraries did not lower to one cut and the merge is refused by the unit it differs in. The answers are joined
+/// in the order of their target ids, so the records and the texts of a unit are in that order and the merged answer is the same
+/// whatever order the answers came in; the C source of the meta is written over the entries of each linked file, not here.
 ///
 /// # Errors
 /// A sentence naming the member that is absent, an answer for a target the plan has no step for, a step with no answer, or two
@@ -45,7 +45,7 @@ pub fn merge(input: &str) -> Result<String, Refusal> {
             )));
         }
     }
-    found.sort_by_key(|answer| place(&order, &key_of(answer)));
+    found.sort_by_key(key_of);
     let twice = found.windows(2).find_map(|pair| match pair {
         [first, second] if key_of(first) == key_of(second) => Some(key_of(first)),
         _ => None,
@@ -67,6 +67,7 @@ pub fn merge(input: &str) -> Result<String, Refusal> {
         .iter()
         .map(|answer| (key_of(answer), answer.machine.clone()))
         .collect();
+    settings_agree(&found)?;
     for answer in &mut found {
         surfaced(answer)?;
     }
@@ -80,19 +81,50 @@ pub fn merge(input: &str) -> Result<String, Refusal> {
         .get_or_insert_with(Default::default)
         .put();
     for unit in &mut merged.units {
-        unit.meta
-            .targets
-            .sort_by_key(|record| place(&order, &record.key));
-        unit.texts.sort_by_key(|text| place(&order, &text.key));
+        unit.meta.targets.sort_by(|a, b| a.key.cmp(&b.key));
+        unit.texts.sort_by(|a, b| a.key.cmp(&b.key));
         if let Some(description) = &unit.description {
             let stated = state_build(description, plan.loads_backend.as_deref(), &costs)?;
             unit.description = Some(stated);
         }
     }
-    merged.peer = None;
     merged.machine = None;
     merged.builds = builds_of(&merged, &plan, &machines)?;
     Ok(merged.to_json())
+}
+
+/// Checks the build settings against every answer: a key that every library left (no card declares it) is refused, and so is a key
+/// that changes what a caller binds when a library of the build does not declare it. A text key only some libraries declare is
+/// taken by those and left by the others.
+fn settings_agree(answers: &[KernelAnswer]) -> Result<(), Refusal> {
+    let lefts: Vec<(String, &SettingsLeft)> = answers
+        .iter()
+        .filter_map(|answer| Some((key_of(answer), answer.settings_left.as_ref()?)))
+        .collect();
+    let mut keys: Vec<&String> = lefts
+        .iter()
+        .flat_map(|(_, left)| left.undeclared.iter().chain(&left.surface))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        let leaving: Vec<&String> = lefts
+            .iter()
+            .filter(|(_, left)| left.undeclared.contains(key))
+            .map(|(id, _)| id)
+            .collect();
+        if leaving.len() == lefts.len() {
+            return Err(bad(format!(
+                "build settings key {key:?} is declared by none of the targets {leaving:?}: each target's card names the setting keys it accepts"
+            )));
+        }
+        if !leaving.is_empty() && lefts.iter().any(|(_, left)| left.surface.contains(key)) {
+            return Err(bad(format!(
+                "build settings key {key:?} changes what a caller binds and the targets {leaving:?} do not declare it: state it only in a build whose every target declares it"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The names of the scratch planes a description states: the wide inputs the target's placement made, which are no plane of the caller.
@@ -167,6 +199,7 @@ fn drop_cells_between_stages(surface: &mut [(String, J)], own: &J) {
 /// the unit's own; the scratch planes the target's placement made and the launch's wide layout are no plane of the caller. The
 /// members of the unit that differ from that surface (its stage list, its scratch, its cells) are the plan of its targets.
 fn surfaced(answer: &mut KernelAnswer) -> Result<(), Refusal> {
+    let key = key_of(answer);
     let described: Vec<(String, String)> = answer
         .units
         .iter()
@@ -230,10 +263,16 @@ fn surfaced(answer: &mut KernelAnswer) -> Result<(), Refusal> {
                 _ => plan.push((name.to_string(), member.clone())),
             }
         }
-        if plan.is_empty() && source.is_none() && scratch.is_empty() {
+        let mut stated = own;
+        // every unit a target lists has that target's entry, a unit with no text for it included: its entry states no `entry`
+        let missing = !key.is_empty() && !stated.targets.iter().any(|(id, _)| *id == key);
+        if missing {
+            stated.targets.push((key.clone(), textless_entry()));
+            stated.targets.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        if plan.is_empty() && source.is_none() && scratch.is_empty() && !missing {
             continue;
         }
-        let mut stated = own;
         for (_, entry) in &mut stated.targets {
             if !plan.is_empty() {
                 entry.plan = J::Obj(
@@ -262,6 +301,20 @@ fn surfaced(answer: &mut KernelAnswer) -> Result<(), Refusal> {
         unit.description = Some(shown.to_json());
     }
     Ok(())
+}
+
+/// The entry of a target in the description of a unit that target writes no text for: it states no `entry`, no box, no facts.
+fn textless_entry() -> TargetEntry {
+    TargetEntry {
+        entry: None,
+        thread_box: J::Null,
+        steps_reverse: J::Null,
+        facts: J::Obj(Vec::new().into()),
+        block: J::Null,
+        team: J::Null,
+        plan: J::Null,
+        built: None,
+    }
 }
 
 /// The builds of the merged answer: for each unit with texts, one per step of the plan, in the plan's order. The ask of a build
@@ -301,7 +354,7 @@ fn builds_of(
             }
             // THE BUILD ASK, the one shape the build entry of every backend and the publish entry read, handed on unread by the
             // caller: `name` (the unit), `key` (the step's target id), `text`, `meta`, `machine` (the TEXT of the step's machine
-            // answer, as its library answered it), `defines`, `opt_level`, `block`.
+            // answer, as its library answered it), `defines`, `opt_level`.
             let ask = Json::Obj(vec![
                 ("name".into(), Json::Str(unit.meta.name.clone())),
                 ("key".into(), Json::Str(text.key.clone())),
@@ -313,13 +366,6 @@ fn builds_of(
                     "opt_level".into(),
                     Json::Str(merged.build.opt_level.clone()),
                 ),
-                (
-                    "block".into(),
-                    merged
-                        .build
-                        .block
-                        .map_or(Json::Null, |b| Json::Num(b.to_string())),
-                ),
             ]);
             calls.push(BuildCall {
                 aerie: step.aerie.clone(),
@@ -330,14 +376,6 @@ fn builds_of(
         }
     }
     Ok(calls)
-}
-
-/// The place of the target `id` in the plan's library order; a target the plan does not name goes last.
-fn place(order: &[&str], id: &str) -> usize {
-    order
-        .iter()
-        .position(|step| *step == id)
-        .unwrap_or(order.len())
 }
 
 /// The id of the target an answer serves: the key of its first text (a unit without a text is a source unit and has none, and
@@ -383,7 +421,7 @@ fn join(first: KernelAnswer, second: KernelAnswer) -> Result<KernelAnswer, Refus
     let units = join_units(first.units, second.units, &key)?;
     Ok(KernelAnswer {
         units,
-        meta_source: first.meta_source,
+        meta_source: String::new(),
         working_set_bytes: first.working_set_bytes,
         wide_class: either(first.wide_class, second.wide_class, "wide classes")?,
         steps_reverse: super::unit_meta::StepsPair {
@@ -403,7 +441,7 @@ fn join(first: KernelAnswer, second: KernelAnswer) -> Result<KernelAnswer, Refus
             second.dispatch_costs,
             "dispatch costs",
         )?,
-        peer: None,
+        settings_left: None,
         build: first.build,
         machine: None,
         builds: vec![],
@@ -443,16 +481,25 @@ fn join_units(
         .filter(|u| !u.texts.is_empty() || !u.meta.targets.is_empty())
         .map(|u| u.meta.name.as_str())
         .collect();
-    if let Some(stranger) = lone.iter().find(|name| {
-        !entries
-            .iter()
-            .any(|entry| super::peer::is_stage_of(entry, name))
-    }) {
+    if let Some(stranger) = lone
+        .iter()
+        .find(|name| !entries.iter().any(|entry| is_stage_of(entry, name)))
+    {
         return Err(bad(format!(
             "merge: the unit {stranger:?} is listed by one answer and is no stage of a unit both list"
         )));
     }
     Ok(units)
+}
+
+/// Whether `name` is a unit the library's own split of the kernel `entry` makes: its source unit, or a numbered one (a stage, or a
+/// piece of a chain its own fusion row cut).
+fn is_stage_of(entry: &str, name: &str) -> bool {
+    name.strip_prefix(entry)
+        .and_then(|rest| rest.strip_prefix('_'))
+        .is_some_and(|rest| {
+            rest == "source" || (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// The description of a unit joined from the two answers: what the libraries state of the unit besides the records of their own
@@ -624,7 +671,8 @@ fn differs(a: &UnitMeta, b: &UnitMeta) -> Option<&'static str> {
 /// The members of a description that only the target's own library states: the stage list and the units a split makes, and the
 /// cells, team planes and wide inputs of its text.
 /// Also the counts of the finishing step that only a library's own text gives (a host text counts none).
-const PLAN_MEMBERS: [&str; 8] = [
+const PLAN_MEMBERS: [&str; 9] = [
+    "contractions",
     "stages",
     "source",
     "cells",
@@ -810,9 +858,10 @@ fn state_in(description: &mut Description, loads: &str, costs: &J) -> Result<(),
 }
 
 /// Joins the unit of an earlier target's answer with the same unit of a later one (the library of the target `key`): the texts side by
-/// side, and the records of the two targets under the one meta, which must otherwise be the same. A unit the later library lowers
-/// differently and writes no text for (the source of a split, whose stages are that library's own) still states its plan, in a record
-/// of the target with no text to describe, so the library of that target embeds its own stages.
+/// side, and the records of the two targets under the one meta, which must be the same in what a caller binds. A target whose own
+/// meta differs from the first's states it as the plan of its record, so the meta it reads (`UnitMeta::for_target`) is its own,
+/// the launch block included. A unit the later library writes no text for (the source of a split, whose stages are that library's
+/// own) still has a record of that target, so the library of that target embeds its own stages.
 fn join_unit(first: UnitAnswer, second: UnitAnswer, key: &str) -> Result<UnitAnswer, Refusal> {
     let name = first.meta.name.clone();
     // what a caller binds is the same in every library; the rest of the meta is each target's plan
@@ -823,15 +872,6 @@ fn join_unit(first: UnitAnswer, second: UnitAnswer, key: &str) -> Result<UnitAns
     }
     let mut merged = first.meta.clone();
     let mut check = second.meta.clone();
-    // the block is the launch of the one target that fixes it: the other states none
-    let block = first.meta.launch.block.max(second.meta.launch.block);
-    for meta in [&mut merged, &mut check] {
-        if meta.launch.block == 0 || meta.launch.block == block {
-            meta.launch.block = block;
-        }
-    }
-    merged.flags |= second.meta.flags;
-    check.flags |= first.meta.flags;
     let (own, mut theirs) = (
         std::mem::take(&mut merged.targets),
         std::mem::take(&mut check.targets),
@@ -841,18 +881,6 @@ fn join_unit(first: UnitAnswer, second: UnitAnswer, key: &str) -> Result<UnitAns
     } else {
         // the libraries lower the unit differently: the first's is the unit's own, the second's is its target's plan
         merged = first.meta.clone();
-        // two libraries that each write a text of the unit register two entries, which one digest cannot tell apart
-        let stated = theirs
-            .iter()
-            .find_map(|record| record.plan.as_ref().map(|plan| plan.digest.clone()))
-            .unwrap_or_else(|| second.meta.digest.clone());
-        if !first.meta.targets.is_empty() && !theirs.is_empty() && stated == first.meta.digest {
-            let leading: Vec<&str> = first.meta.targets.iter().map(|r| r.key.as_str()).collect();
-            return Err(bad(format!(
-                "merge: the libraries of {} and of {key:?} lower the unit {name:?} differently and state one digest for both ({stated}): a plan states the digest of the unit it lowers to",
-                leading.join(", ")
-            )));
-        }
         if theirs.is_empty() {
             theirs.push(TargetRecord {
                 key: key.to_string(),
@@ -876,15 +904,13 @@ fn join_unit(first: UnitAnswer, second: UnitAnswer, key: &str) -> Result<UnitAns
     texts.extend(second.texts);
     let mut defines = first.defines;
     defines.extend(second.defines);
-    // the device card chooses the route of a contraction, so the later (device) answer's record wins over the host default
-    let contraction = second.contraction.or(first.contraction);
     let description = join_descriptions(first.description, second.description, &name)?;
     Ok(UnitAnswer {
         own_form: None,
         texts,
         meta: merged,
         defines,
-        contraction,
+        contraction: first.contraction,
         description,
     })
 }

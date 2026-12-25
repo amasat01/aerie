@@ -7,7 +7,7 @@ use aerie_lowering::aerie_h::ObTable;
 use aerie_lowering::backend::{not_raising, Backend, Writer};
 use aerie_lowering::door::table as door_table;
 use aerie_lowering::facts::{stated_closed, stated_text, CardSet, Failed};
-use aerie_lowering::lower::card::TargetCards;
+use aerie_lowering::lower::card::{declared_settings, SettingKind, TargetCards};
 use aerie_lowering::lower::request::KernelRequest;
 use aether_contract::json::Json;
 use aether_contract::refuse::Refusal;
@@ -81,6 +81,9 @@ impl Backend for CBackend {
     }
     fn documents(&self) -> &'static [(&'static str, &'static str)] {
         DOCUMENTS
+    }
+    fn settings(&self, docs: &CardSet) -> Result<Vec<(String, SettingKind)>, Refusal> {
+        declared_settings(docs, "build.json")
     }
     fn machine(
         &self,

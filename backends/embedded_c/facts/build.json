@@ -1,14 +1,14 @@
 {
-  "settings": [
-    "fold_form",
-    "wide_form",
-    "linalg_form",
-    "route_to_ordered",
-    "exports",
-    "literal_table",
-    "auto_segmented_set",
-    "team_threads"
-  ],
+  "settings": {
+    "fold_form": "text",
+    "wide_form": "surface",
+    "linalg_form": "surface",
+    "route_to_ordered": "surface",
+    "exports": "text",
+    "literal_table": "text",
+    "auto_segmented_set": "surface",
+    "team_threads": "text"
+  },
   "wide_forms": ["auto", "thread"],
   "form": {
     "lazy_leaf_width": 32,

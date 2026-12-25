@@ -13,7 +13,7 @@
 mod merge_input;
 mod typed;
 use aerie_lowering::aerie_h::ObTable;
-use aerie_lowering::lower::request::{KernelAnswer, KernelRequest};
+use aerie_lowering::lower::request::KernelRequest;
 use aerie_replay::Target;
 use raptor_ir::door::RX_OK;
 use std::ffi::{c_void, CString};
@@ -145,12 +145,7 @@ fn both(
 ) -> [String; 2] {
     let lead = typed::request_for(call, Target::Device, false);
     let lead_text = device(&lead);
-    let record = KernelAnswer::from_json(&lead_text)
-        .unwrap()
-        .peer
-        .expect("the leader states a record");
-    let mut beside = typed::request_for(call, Target::Host, false);
-    beside.peer = Some(("cuda".into(), record));
+    let beside = typed::request_for(call, Target::Host, false);
     [lead_text, host(&beside)]
 }
 

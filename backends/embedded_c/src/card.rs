@@ -3,7 +3,7 @@
 use crate::c_facts::c_fusion;
 use aerie_lowering::facts::{CardSet, FusionRow};
 use aerie_lowering::lower::card::{
-    box_lanes, card_json, defect, number, setting_names, steps_reverse, team_threads,
+    box_lanes, card_json, defect, number, setting_kinds, steps_reverse, team_threads,
     wide_form_names, wide_thresholds, BuildNumbers, ContractionRoute, TargetCards, WarpForm,
 };
 use aerie_lowering::lower::image::ImageCommand;
@@ -39,9 +39,6 @@ impl TargetCards for HostCards {
     }
     fn box_lanes(&self) -> &[(String, i64)] {
         &self.numbers.box_lanes
-    }
-    fn settings(&self) -> &[String] {
-        &self.numbers.settings
     }
     fn steps_reverse(&self) -> StepsPair {
         StepsPair {
@@ -139,6 +136,11 @@ pub fn host_build(text: &str, box_lanes_max: i64) -> Result<BuildNumbers, Refusa
     let mut form = Keys::of(&form, "form")?;
     let mut lanes = Keys::of(&lanes, "lanes")?;
     let (team_threads, team_threads_large) = team_threads(&mut lanes)?;
+    setting_kinds(
+        top.req("settings")
+            .map_err(|why| fault(format!("facts: build.json: {why}")))?,
+        "build.json",
+    )?;
     let found = BuildNumbers {
         lazy_leaf_width: number(&mut form, "lazy_leaf_width")?,
         rolled_fold_min: number(&mut form, "rolled_fold_min")?,
@@ -169,10 +171,6 @@ pub fn host_build(text: &str, box_lanes_max: i64) -> Result<BuildNumbers, Refusa
         )?,
         steps_reverse: Some(steps_reverse(top.req("steps_reverse")?, "build.json")?),
         wide: wide_thresholds(&section(&mut top, "host_wide")?)?,
-        settings: setting_names(
-            top.req("settings")
-                .map_err(|why| fault(format!("facts: build.json: {why}")))?,
-        )?,
         wide_forms: wide_form_names(
             top.req("wide_forms")
                 .map_err(|why| fault(format!("facts: build.json: {why}")))?,

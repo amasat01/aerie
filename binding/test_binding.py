@@ -1141,7 +1141,6 @@ done.append("split_compensated_target: the output besides the companion, None fo
 ROW = {
     "request": "host",
     "about": "a",
-    "cut": "follows",
     "entry": "host",
     "format": "host",
 }

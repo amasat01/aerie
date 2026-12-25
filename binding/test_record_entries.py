@@ -11,15 +11,15 @@ import json
 import os
 import tempfile
 
-# a roster whose two rows are served by one backend: the first leads, the second follows it
+# a roster whose two rows are served by one backend: a device target and a host target
 ROSTER = {
     "aeries": [
         {
             "name": "a_b",
             "shown": "a-b",
             "targets": [
-                {"request": "x", "cut": "leads", "entry": "device"},
-                {"request": "y", "cut": "follows", "entry": "host"},
+                {"request": "x", "entry": "device"},
+                {"request": "y", "entry": "host"},
             ],
         }
     ]
@@ -59,24 +59,27 @@ def refused_by_name(o, raises, what, call, step, code, words):
 
 def run_plan_and_key(done, raises, o, c):
     """The two entries that answer from their texts alone."""
-    plan = json.loads(c.backend_plan(json.dumps(ROSTER), json.dumps(["x", "y"])))
-    assert [(s["target"], s["aerie"], s["backend"], s["follows"]) for s in plan["steps"]] == [
-        ("x", "a_b", "a-b", None),
-        ("y", "a_b", "a-b", "x"),
+    plan = json.loads(c.backend_plan(json.dumps(ROSTER), json.dumps(["y", "x"])))
+    assert plan["steps"] == [
+        {"target": "x", "aerie": "a_b", "backend": "a-b"},
+        {"target": "y", "aerie": "a_b", "backend": "a-b"},
     ], plan
     assert (plan["linker"], plan["linker_backend"]) == ("a_b", "a-b"), plan
     assert (plan["loads"], plan["loads_backend"]) == ("a_b", "a-b"), plan
-    done.append("backend_plan: the leader first, the follower after it with the leader's id")
+    done.append(
+        "backend_plan: the steps in target-id order whatever the order asked, "
+        "each its target and backend"
+    )
     both = json.loads(json.dumps(ROSTER))
-    both["aeries"][0]["targets"][1]["cut"] = "leads"
+    both["aeries"][0]["targets"][1]["entry"] = "device"
     refused_by_name(
         o,
         raises,
-        "backend_plan: two leading targets are refused",
+        "backend_plan: two device targets are refused",
         lambda: c.backend_plan(json.dumps(both), json.dumps(["x", "y"])),
         "plan",
         "bad_request",
-        ["'x'", "'y'", "both lead"],
+        ["'x'", "'y'", "both enter on the device; a build holds one device target"],
     )
     refused_by_name(
         o,
