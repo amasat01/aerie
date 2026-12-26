@@ -64,8 +64,14 @@ fn every_call_of_the_fixture_merges_for_any_order_of_answers() {
             let wanted: &[&str] = if silent { &[] } else { &order };
             if silent {
                 assert!(
-                    unit.meta.targets.iter().all(|r| r.plan.is_some()),
-                    "{}: {name}: a record of a unit with no text states a plan",
+                    unit.meta.targets.iter().all(|r| {
+                        let bare = TargetRecord {
+                            key: r.key.clone(),
+                            ..TargetRecord::default()
+                        };
+                        r.plan.is_some() || *r == bare
+                    }),
+                    "{}: {name}: a record of a unit with no text states a plan or only its target",
                     call.name
                 );
             } else {
@@ -91,7 +97,8 @@ fn every_call_of_the_fixture_merges_for_any_order_of_answers() {
                     assert_eq!(joined.as_ref(), own.record(key), "{}: {name}", call.name);
                 }
                 if let Some(plan) = plan {
-                    assert_eq!(plan, own.plan(), "{}: {name}: the plan of {key}", call.name);
+                    let built = own.plan();
+                    assert_eq!(plan, built, "{}: {name}: the plan of {key}", call.name);
                 }
             }
             let keys: Vec<&str> = unit.texts.iter().map(|t| t.key.as_str()).collect();

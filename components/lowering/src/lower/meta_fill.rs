@@ -9,6 +9,7 @@ use super::segment::FUSED_STEPS_PLANE;
 use super::stage_block::{KeyedRecord, PlaneRecord, StageBlock, StageSpace, TeamRecord};
 use super::stages::cell_records;
 use super::unit_meta as m;
+use super::unit_meta::Wire;
 use super::{walk_of, wing, Pending, FINISHED_PLANE};
 use aether_contract::answer::Facts;
 use aether_contract::refuse::{bad, fault, not_written, Refusal};
@@ -676,6 +677,92 @@ pub(super) fn unit_digests(units: &mut [UnitAnswer]) {
     }
 }
 
+/// A unit's digest once the digests of the units it names are covered: a unit that names others (the units of its stages, of its
+/// dispatch groups, its primal) states the digest of its own walk, of the digests of the units it names and of the stage and group
+/// records that name them, in that order, so two
+/// targets whose named units differ state two digests of it; a unit that names none keeps the walk's digest. Units that name each
+/// other in a group cover the ones they reach before they come back to themselves.
+fn settle(
+    at: usize,
+    units: &[UnitAnswer],
+    done: &mut [Option<String>],
+    visiting: &mut [bool],
+) -> String {
+    if let Some(held) = &done[at] {
+        return held.clone();
+    }
+    visiting[at] = true;
+    let meta = &units[at].meta;
+    let primal = meta.derived.as_ref().map(|derived| derived.of_unit);
+    let mut places: Vec<usize> = meta
+        .named_units()
+        .iter()
+        .filter_map(|reference| units.iter().position(|u| u.meta.name == reference.name))
+        .collect();
+    places.extend(primal);
+    let mut named = vec![];
+    for place in places {
+        if place != at && place < units.len() && !visiting[place] {
+            named.push(settle(place, units, done, visiting));
+        }
+    }
+    let digest = if named.is_empty() {
+        meta.digest.clone()
+    } else {
+        // what the unit makes of the units it names (each stage's space, cells and team, each dispatch group's record) is covered too
+        let stages: Vec<String> = meta.stages.iter().map(|s| s.put().to_text()).collect();
+        let groups: Vec<String> = meta
+            .body
+            .dispatches
+            .iter()
+            .map(|g| g.put().to_text())
+            .collect();
+        let how = format!("{}|{}", stages.join("|"), groups.join("|"));
+        codec::sha256::hex(format!("{}|names|{}|{how}", meta.digest, named.join("|")).as_bytes())
+    };
+    visiting[at] = false;
+    done[at] = Some(digest.clone());
+    digest
+}
+
+/// Makes the digest of every unit that names units cover the digests it names, in dependency order, and states each reference (a
+/// stage, or a classify, branch or sweep unit of a dispatch group) with the digest of the unit it names.
+pub(super) fn cover_references(units: &mut [UnitAnswer]) {
+    let mut done = vec![None; units.len()];
+    let mut visiting = vec![false; units.len()];
+    for at in 0..units.len() {
+        settle(at, units, &mut done, &mut visiting);
+    }
+    let digests: Vec<(String, String)> = units
+        .iter()
+        .zip(&done)
+        .map(|(u, held)| (u.meta.name.clone(), held.clone().unwrap_or_default()))
+        .collect();
+    let restate = |reference: &mut m::UnitRef| {
+        if let Some((_, digest)) = digests.iter().find(|(name, _)| *name == reference.name) {
+            reference.digest.clone_from(digest);
+        }
+    };
+    for (unit, (_, digest)) in units.iter_mut().zip(&digests) {
+        let old = std::mem::replace(&mut unit.meta.digest, digest.clone());
+        for stage in &mut unit.meta.stages {
+            restate(&mut stage.unit);
+        }
+        for group in &mut unit.meta.body.dispatches {
+            let named = group.classify.iter_mut().chain(group.branches.iter_mut());
+            named.chain(group.sweep.iter_mut()).for_each(restate);
+        }
+        for plan in unit.meta.targets.iter_mut().filter_map(|r| r.plan.as_mut()) {
+            if plan.digest == old {
+                plan.digest.clone_from(digest);
+            }
+            plan.stages
+                .iter_mut()
+                .for_each(|stage| restate(&mut stage.unit));
+        }
+    }
+}
+
 /// The facts of a unit's image the library that builds one states: where the image and its size are defined, its form (1 text, 2
 /// binary, 3 fat binary), the command that made it, and the entries the writer names for the persistent and the contiguous-range
 /// launches. A fact the library has no value for is absent, and the facts are sorted by name.
@@ -911,37 +998,6 @@ fn with_block(walk: &str, block: i64) -> String {
         return walk.to_string();
     }
     codec::sha256::hex(format!("{walk}|block|{block}").as_bytes())
-}
-
-/// States in the digest of each derived unit whose primal has a launch block the digest of that primal: a derived unit is loaded
-/// under the entry of its primal for the same target, and two targets whose primals differ in their block have two entries of it.
-pub(super) fn derived_digests(units: &mut [UnitAnswer]) {
-    for at in 0..units.len() {
-        let Some(of) = units[at]
-            .meta
-            .derived
-            .as_ref()
-            .map(|derived| derived.of_unit)
-        else {
-            continue;
-        };
-        let Some(primal) = units.get(of).filter(|primal| primal.meta.launch.block != 0) else {
-            continue;
-        };
-        let (old, own) = (units[at].meta.digest.clone(), primal.meta.digest.clone());
-        let new = codec::sha256::hex(format!("{old}|primal|{own}").as_bytes());
-        let meta = &mut units[at].meta;
-        meta.digest.clone_from(&new);
-        for plan in meta
-            .targets
-            .iter_mut()
-            .filter_map(|record| record.plan.as_mut())
-        {
-            if plan.digest == old {
-                plan.digest.clone_from(&new);
-            }
-        }
-    }
 }
 
 /// The cells with the compensation slots of their sums: each row plane of a sum cell names the companion slot that compensates it,

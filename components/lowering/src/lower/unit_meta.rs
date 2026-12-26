@@ -1141,6 +1141,15 @@ record! {
     }
 }
 impl UnitMeta {
+    /// The units this unit's meta names: the units of its stages and the classify, branch and sweep units of its dispatch groups.
+    #[must_use]
+    pub fn named_units(&self) -> Vec<&UnitRef> {
+        let groups = self.body.dispatches.iter();
+        let grouped =
+            groups.flat_map(|g| g.classify.iter().chain(&g.branches).chain(g.sweep.iter()));
+        self.stages.iter().map(|s| &s.unit).chain(grouped).collect()
+    }
+
     /// The members of the unit that a target's plan may state differently.
     #[must_use]
     pub fn plan(&self) -> TargetPlan {

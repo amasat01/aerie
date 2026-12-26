@@ -325,7 +325,7 @@ fn an_asked_set_adds_its_units_and_the_references_to_them_and_changes_nothing_el
         a.units[0].texts.iter().map(|t| t.text.clone()).collect()
     };
     assert_eq!(texts(&plain), texts(&asked));
-    // its record differs by the references to the set's units and nothing else
+    // its record differs by the references to the set's units and the digest that covers them, and nothing else
     let (before, after) = (unit(&plain, "mix_auto"), unit(&asked, "mix_auto"));
     let record = dispatch(after);
     assert_eq!(record.strategy, DispatchStrategy::Auto);
@@ -336,6 +336,8 @@ fn an_asked_set_adds_its_units_and_the_references_to_them_and_changes_nothing_el
     let mut stripped = after.clone();
     stripped.body.dispatches[0].classify = None;
     stripped.body.dispatches[0].branches.clear();
+    // the digest of a unit covers the units it names
+    stripped.digest.clone_from(&before.digest);
     assert_eq!(&stripped, before);
 }
 

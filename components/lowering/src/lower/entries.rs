@@ -18,15 +18,15 @@ struct Entry {
     meta: UnitMeta,
 }
 
-/// Whether a record states nothing but the plan of its target: the record a unit that writes no text has to carry that plan. A
-/// library's own entry holds records of what its text states, so this one is not part of it.
+/// Whether a record states nothing but the plan of its target, if it has one: the record a unit that writes no text has to carry
+/// its target and that plan. A library's own entry holds records of what its text states, so this one is not part of it.
 fn only_a_plan(record: &TargetRecord) -> bool {
     let bare = TargetRecord {
         key: record.key.clone(),
         plan: record.plan.clone(),
         ..TargetRecord::default()
     };
-    record.plan.is_some() && *record == bare
+    *record == bare
 }
 
 /// The entries of every unit of a set, found one unit at a time with its primal's entries first.

@@ -80,8 +80,11 @@ pub fn merge(input: &str) -> Result<String, Refusal> {
         surfaced(answer, &shared)?;
     }
     let mut merged = found.remove(0);
+    let mut earlier = vec![key_of(&merged)];
     for next in found {
-        merged = join(merged, next)?;
+        let key = key_of(&next);
+        merged = join(merged, next, &earlier)?;
+        earlier.push(key);
     }
     // the merged answer always states the record: a build with no device states it with every member unstated
     let costs = merged
@@ -423,8 +426,12 @@ fn either<T: PartialEq>(
     }
 }
 
-/// Joins the answer of an earlier target with the answer of a later one.
-fn join(first: KernelAnswer, second: KernelAnswer) -> Result<KernelAnswer, Refusal> {
+/// Joins the answer of an earlier target with the answer of a later one; `earlier` are the ids of the targets of the earlier answers.
+fn join(
+    first: KernelAnswer,
+    second: KernelAnswer,
+    earlier: &[String],
+) -> Result<KernelAnswer, Refusal> {
     if first.build != second.build {
         return Err(bad("merge: the answers carry different build settings"));
     }
@@ -434,7 +441,7 @@ fn join(first: KernelAnswer, second: KernelAnswer) -> Result<KernelAnswer, Refus
         ));
     }
     let key = key_of(&second);
-    let units = join_units(first.units, second.units, &key)?;
+    let units = join_units(first.units, second.units, &key, earlier)?;
     Ok(KernelAnswer {
         units,
         meta_source: String::new(),
@@ -471,6 +478,7 @@ fn join_units(
     first: Vec<UnitAnswer>,
     second: Vec<UnitAnswer>,
     key: &str,
+    earlier: &[String],
 ) -> Result<Vec<UnitAnswer>, Refusal> {
     let mut units = first;
     let mut shared = 0;
@@ -480,7 +488,7 @@ fn join_units(
         seen.retain(|name| *name != next.meta.name);
         if let Some(at) = units.iter().position(|u| u.meta.name == next.meta.name) {
             let held = units.remove(at);
-            units.insert(at, join_unit(held, next, key)?);
+            units.insert(at, join_unit(held, next, key, earlier)?);
             shared += 1;
         } else {
             lone.push(next.meta.name.clone());
@@ -877,9 +885,14 @@ fn state_in(description: &mut Description, loads: &str, costs: &J) -> Result<(),
 /// Joins the unit of an earlier target's answer with the same unit of a later one (the library of the target `key`): the texts side by
 /// side, and the records of the two targets under the one meta, which must be the same in what a caller binds. A target whose own
 /// meta differs from the first's states it as the plan of its record, so the meta it reads (`UnitMeta::for_target`) is its own,
-/// the launch block included. A unit the later library writes no text for (the source of a split, whose stages are that library's
-/// own) still has a record of that target, so the library of that target embeds its own stages.
-fn join_unit(first: UnitAnswer, second: UnitAnswer, key: &str) -> Result<UnitAnswer, Refusal> {
+/// the launch block included. A unit a library writes no text for (the source of a split, whose stages are that library's own) still has a record of its
+/// target, so the library of that target embeds its own stages.
+fn join_unit(
+    first: UnitAnswer,
+    second: UnitAnswer,
+    key: &str,
+    earlier: &[String],
+) -> Result<UnitAnswer, Refusal> {
     let name = first.meta.name.clone();
     // what a caller binds is the same in every library; the rest of the meta is each target's plan
     if let Some(member) = differs(&first.meta, &second.meta) {
@@ -898,6 +911,18 @@ fn join_unit(first: UnitAnswer, second: UnitAnswer, key: &str) -> Result<UnitAns
     } else {
         // the libraries lower the unit differently: the first's is the unit's own, the second's is its target's plan
         merged = first.meta.clone();
+        // the targets of the earlier answers that have no record of the unit read it as it stands: they have a record too, so that
+        // each target has the entry of the unit it names the units of
+        let held: Vec<String> = merged.targets.iter().map(|r| r.key.clone()).collect();
+        for id in earlier
+            .iter()
+            .filter(|id| !id.is_empty() && !held.contains(id))
+        {
+            merged.targets.push(TargetRecord {
+                key: id.clone(),
+                ..TargetRecord::default()
+            });
+        }
         if theirs.is_empty() {
             theirs.push(TargetRecord {
                 key: key.to_string(),
