@@ -3,18 +3,17 @@
 use crate::host_facts::host_fusion;
 use aerie_lowering::facts::{CardSet, FusionRow};
 use aerie_lowering::lower::card::{
-    box_lanes, card_json, defect, number, setting_names, steps_reverse, team_threads,
-    wide_thresholds, BuildNumbers, ContractionRoute, TargetCards, WarpForm,
+    box_lanes, card_json, defect, number, setting_kinds, steps_reverse, team_threads,
+    wide_form_names, wide_thresholds, BuildNumbers, ContractionRoute, TargetCards, WarpForm,
 };
 use aerie_lowering::lower::image::ImageCommand;
 use aerie_lowering::lower::request::{KernelRequest, Keys};
 use aerie_lowering::lower::unit_meta::{DispatchCosts, StepsPair};
-use aether_writers::contract::types::Target;
-use aether_writers::contract::types::{
+use aether_contract::json::Json;
+use aether_contract::refuse::{fault, Refusal};
+use aether_contract::types::{
     Build, FoldForm, FormSettings, LaneSettings, Scalar, DEFAULT_CELLS_ROW, DEFAULT_WARPS,
 };
-use aether_writers::contract::Json;
-use aether_writers::refuse::{fault, Refusal};
 
 /// The cards of the host target: the parsed card.
 pub struct HostCards {
@@ -27,9 +26,9 @@ impl HostCards {
     ///
     /// # Errors
     /// Refuses a card that does not match its schema.
-    pub fn of_docs(docs: &CardSet) -> Result<HostCards, Refusal> {
+    pub fn of_docs(docs: &CardSet, box_lanes_max: i64) -> Result<HostCards, Refusal> {
         Ok(HostCards {
-            numbers: host_build_of(docs)?,
+            numbers: host_build_of(docs, box_lanes_max)?,
         })
     }
 }
@@ -40,9 +39,6 @@ impl TargetCards for HostCards {
     }
     fn box_lanes(&self) -> &[(String, i64)] {
         &self.numbers.box_lanes
-    }
-    fn settings(&self) -> &[String] {
-        &self.numbers.settings
     }
     fn steps_reverse(&self) -> StepsPair {
         StepsPair {
@@ -66,8 +62,7 @@ impl TargetCards for HostCards {
         None
     }
     fn fusion_row(&self, request: &KernelRequest, docs: &CardSet) -> Result<FusionRow, Refusal> {
-        host_fusion(docs, request.facts_for(Target::Host)?)
-            .map_err(aerie_lowering::facts::Failed::refusal)
+        host_fusion(docs, request.own_facts()?).map_err(aerie_lowering::facts::Failed::refusal)
     }
     fn dispatch_costs(
         &self,
@@ -105,9 +100,10 @@ fn build_of(numbers: &BuildNumbers) -> Build {
 }
 
 /// The host build card in effect in `docs`, the caller's own `build.json` or the shipped one.
-pub fn host_build_of(docs: &CardSet) -> Result<BuildNumbers, Refusal> {
+pub fn host_build_of(docs: &CardSet, box_lanes_max: i64) -> Result<BuildNumbers, Refusal> {
     let file = "build.json";
-    host_build(&docs.text(file).map_err(fault)?).map_err(|why| defect(docs, file, why))
+    host_build(&docs.text(file).map_err(fault)?, box_lanes_max)
+        .map_err(|why| defect(docs, file, why))
 }
 
 /// The bytes of a group's scratch and work arrays that may stay local to the unit's text, together; beyond it the entries are held
@@ -117,17 +113,18 @@ pub fn host_build_of(docs: &CardSet) -> Result<BuildNumbers, Refusal> {
 /// bytes overrun a worker's stack and end the process.
 fn group_local_scratch_bytes(top: &mut Keys) -> Result<i64, Refusal> {
     let bytes = number(top, "group_local_scratch_bytes")?;
-    match bytes > 0 {
-        true => Ok(bytes),
-        false => Err(fault(format!(
+    if bytes > 0 {
+        Ok(bytes)
+    } else {
+        Err(fault(format!(
             "facts: group_local_scratch_bytes {bytes} must be positive"
-        ))),
+        )))
     }
 }
 
 /// Reads the text of the host build card (`build.json`); every defect is a fault, which `host_build_of` turns into the caller's
 /// refusal when the text is the caller's.
-pub fn host_build(text: &str) -> Result<BuildNumbers, Refusal> {
+pub fn host_build(text: &str, box_lanes_max: i64) -> Result<BuildNumbers, Refusal> {
     let card = card_json(text, "build.json")?;
     let section = |keys: &mut Keys, key: &'static str| -> Result<Json, Refusal> {
         keys.req(key)
@@ -139,6 +136,11 @@ pub fn host_build(text: &str) -> Result<BuildNumbers, Refusal> {
     let mut form = Keys::of(&form, "form")?;
     let mut lanes = Keys::of(&lanes, "lanes")?;
     let (team_threads, team_threads_large) = team_threads(&mut lanes)?;
+    setting_kinds(
+        top.req("settings")
+            .map_err(|why| fault(format!("facts: build.json: {why}")))?,
+        "build.json",
+    )?;
     let found = BuildNumbers {
         lazy_leaf_width: number(&mut form, "lazy_leaf_width")?,
         rolled_fold_min: number(&mut form, "rolled_fold_min")?,
@@ -148,6 +150,8 @@ pub fn host_build(text: &str) -> Result<BuildNumbers, Refusal> {
         block_run: number(&mut lanes, "block_run")?,
         tile_min: number(&mut lanes, "tile_min")?,
         tile_max: number(&mut lanes, "tile_max")?,
+        interchanges_loops: true,
+        serial_samples: false,
         linalg_max_dim: number(&mut top, "linalg_max_dim")?,
         linalg_team_max_dim: number(&mut top, "linalg_team_max_dim")?,
         warp_entries: vec![],
@@ -159,13 +163,17 @@ pub fn host_build(text: &str) -> Result<BuildNumbers, Refusal> {
         team_threads,
         team_threads_large,
         group_local_scratch_bytes: Some(group_local_scratch_bytes(&mut top)?),
-        box_lanes: box_lanes(&section(&mut top, "thread_box")?, "build.json")?,
+        box_lanes: box_lanes(
+            &section(&mut top, "thread_box")?,
+            "build.json",
+            box_lanes_max,
+        )?,
         steps_reverse: Some(steps_reverse(top.req("steps_reverse")?, "build.json")?),
-        device_steps_reverse: None,
         wide: wide_thresholds(&section(&mut top, "host_wide")?)?,
-        settings: setting_names(
-            top.req("settings")
+        wide_forms: wide_form_names(
+            top.req("wide_forms")
                 .map_err(|why| fault(format!("facts: build.json: {why}")))?,
+            "build.json",
         )?,
     };
     for done in [form.done(), lanes.done(), top.done()] {
@@ -179,54 +187,41 @@ mod tests {
     use super::*;
     use aerie_lowering::lower::unit_meta::StepsRegime;
 
-    /// The shipped build card with the lean width changed to 64, as a stated document.
-    fn lean_card() -> Vec<(String, String)> {
-        let text = std::fs::read_to_string(crate::testing::shipped().join("build.json")).unwrap();
-        vec![(
-            "build.json".into(),
-            text.replace("\"lean_width\": 4", "\"lean_width\": 64"),
-        )]
-    }
-
-    /// Oracle: the shipped build card states a lean width of 4.
+    /// Oracle: the build card the library holds states a lean width of 4, and a set built over a copy with the number changed reads
+    /// the changed number: the set reads its documents, nothing else.
     #[test]
-    fn a_build_card_stated_in_the_request_replaces_the_file_for_that_request() {
-        let kept = CardSet::new(&crate::testing::shipped(), &[], crate::testing::ALL_CARDS);
-        let stated = CardSet::new(
-            &crate::testing::shipped(),
-            &lean_card(),
-            crate::testing::ALL_CARDS,
-        );
-        let host = |docs: &CardSet| host_build(&docs.text("build.json").unwrap()).unwrap();
+    fn a_set_reads_the_build_card_of_its_own_documents() {
+        let kept = CardSet::new(crate::DOCUMENTS);
+        let text =
+            crate::testing::text("build.json").replace("\"lean_width\": 4", "\"lean_width\": 64");
+        let documents = [("build.json", text.as_str())];
+        let changed = CardSet::new(&documents);
+        let host = |docs: &CardSet| host_build(&docs.text("build.json").unwrap(), 16).unwrap();
         assert_eq!(host(&kept).lean_width, 4);
-        assert_eq!(host(&stated).lean_width, 64);
+        assert_eq!(host(&changed).lean_width, 64);
     }
 
     /// Oracle: the host's own card has no warp rows (they are the device card's, read at an architecture).
     #[test]
     fn the_host_card_states_no_warp_rows() {
-        let host = host_build(crate::testing::text("build.json")).unwrap();
-        assert!(host.warp_entries.is_empty());
+        let host = host_build(crate::testing::text("build.json"), 16).unwrap();
+        assert_eq!(host.warp_entries, [] as [raptor_wings::team::WarpEntry; 0]);
     }
 
-    /// Oracle: the shipped host card states the `lanes` regime and the rows (4, 8), (4, 4), (2, 8); a regime the unit record has no
+    /// Oracle: the shipped host card states the `samples` regime and the rows (4, 8), (4, 4), (2, 8); a regime the unit record has no
     /// name for, a row whose widest regime is below its narrowest and a missing rows list are refused by name.
     #[test]
     fn the_steps_table_of_the_card_is_read_strictly() {
         let text = crate::testing::text("build.json");
-        let card = host_build(text).unwrap();
+        let card = host_build(text, 16).unwrap();
         let steps = card.steps_reverse.as_ref().unwrap();
-        assert_eq!(steps.regime, StepsRegime::Lanes);
+        assert_eq!(steps.regime, StepsRegime::Samples);
         assert_eq!(
             (steps.widths.clone(), steps.ks.clone()),
             (vec![4, 4, 2], vec![8, 4, 8])
         );
         for (old, new, named) in [
-            (
-                "\"regime\": \"lanes\"",
-                "\"regime\": \"samples\"",
-                "samples",
-            ),
+            ("\"regime\": \"samples\"", "\"regime\": \"lanes\"", "lanes"),
             (
                 "\"lo\": 1, \"hi\": 1024",
                 "\"lo\": 2000, \"hi\": 1024",
@@ -234,7 +229,7 @@ mod tests {
             ),
             ("\"rows\": [", "\"rowz\": [", "rows"),
         ] {
-            let why = host_build(&text.replacen(old, new, 1)).unwrap_err();
+            let why = host_build(&text.replacen(old, new, 1), 16).unwrap_err();
             assert!(why.reason.contains(named), "{}", why.reason);
         }
     }

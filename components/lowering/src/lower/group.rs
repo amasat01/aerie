@@ -5,10 +5,10 @@ use super::meta_fill::Parts;
 use super::real_bytes;
 use super::request::DeclaredSlot;
 use super::unit_meta as m;
-use aether_writers::contract::types::{Dtype, Role, Scalar, Target};
-use aether_writers::refuse::{bad, fault, not_written, Refusal};
-use aether_writers::spell::group::{key_order_slot, key_starts_slot, scratch_slot, work_array};
-use aether_writers::unit::group::{hoisted_planes, work_arrays};
+use crate::writer_core::{group_planes, GroupPlanes, HoistedPlane, WorkArray};
+use aether_contract::names::{key_order_slot, key_starts_slot, scratch_slot, work_array};
+use aether_contract::refuse::{bad, fault, not_written, Refusal};
+use aether_contract::types::{Dtype, Role, Scalar};
 use raptor_ir::record::Ctx;
 use raptor_ir::value::{text_val, Val};
 
@@ -78,12 +78,16 @@ fn axis_pairs(value: &Val, what: &str) -> Result<Vec<(String, Option<i64>)>, Ref
         .collect()
 }
 
-/// The wire type of a scratch scalar and its width in bytes: a float is the unit's real, a whole number keeps its own width.
+/// The wire type of a scratch scalar and its width in bytes: a float is the unit's real, an index integer the wire of its row in
+/// the integer table.
 fn scalar_of(dtype: &str, scalar: Scalar, name: &str) -> Result<(m::WireDtype, i64), Refusal> {
     match dtype {
         "f64" | "f32" => Ok((m::WireDtype::Real, real_bytes(scalar))),
-        "i64" => Ok((m::WireDtype::Int64, 8)),
-        "i32" => Ok((m::WireDtype::Int32, 4)),
+        index @ ("i64" | "i32") => m::WireDtype::of_integer(index).ok_or_else(|| {
+            fault(format!(
+                "scratch '{name}': the integer dtype {index} has no wire type in the integer table"
+            ))
+        }),
         "bool" => Ok((m::WireDtype::Bool, 1)),
         other => Err(not_written(format!(
             "scratch '{name}' of type {other}: a scratch of this type is not written"
@@ -125,8 +129,6 @@ fn scratch_planes(ctx: &Ctx, group: u32, scalar: Scalar) -> Result<Vec<m::GroupS
                 elements,
                 bytes: elements * width,
                 name: name.clone(),
-                host_realisation: m::ScratchRealisation::Local,
-                device_realisation: m::ScratchRealisation::Local,
                 slot: None,
                 kind: m::ScratchKind::Authored,
             })
@@ -134,12 +136,17 @@ fn scratch_planes(ctx: &Ctx, group: u32, scalar: Scalar) -> Result<Vec<m::GroupS
         .collect()
 }
 
-/// The scratch entries of the group: its authored planes, then the work array of each group-wide reduce or scan, each held
-/// locally until `realise` says otherwise.
-fn entries(ctx: *mut Ctx, group: u32, scalar: Scalar) -> Result<Vec<m::GroupScratch>, Refusal> {
+/// The scratch entries of the group: its authored planes, then the work array `work` of each group-wide reduce or scan, each
+/// held locally until `realise` says otherwise.
+fn entries(
+    ctx: *mut Ctx,
+    group: u32,
+    work: &[WorkArray],
+    scalar: Scalar,
+) -> Result<Vec<m::GroupScratch>, Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let mut entries = scratch_planes(unsafe { &*ctx }, group, scalar)?;
-    for work in work_arrays(ctx.cast(), group)? {
+    for work in work {
         let name = work_array(work.node);
         let (dtype, width) = scalar_of(&work.dtype, scalar, &name)?;
         entries.push(m::GroupScratch {
@@ -148,8 +155,6 @@ fn entries(ctx: *mut Ctx, group: u32, scalar: Scalar) -> Result<Vec<m::GroupScra
             elements: work.lanes,
             bytes: work.lanes * width,
             name,
-            host_realisation: m::ScratchRealisation::Local,
-            device_realisation: m::ScratchRealisation::Local,
             slot: None,
             kind: m::ScratchKind::Work,
         });
@@ -157,39 +162,45 @@ fn entries(ctx: *mut Ctx, group: u32, scalar: Scalar) -> Result<Vec<m::GroupScra
     Ok(entries)
 }
 
-/// Where the text of `target` holds an entry.
-fn realisation(entry: &mut m::GroupScratch, target: Target) -> &mut m::ScratchRealisation {
-    match target {
-        Target::Host => &mut entry.host_realisation,
-        Target::Device => &mut entry.device_realisation,
-    }
-}
-
 /// Where each entry lives for the text of `target`: the unit's own text holds entries, in order, while the bytes of all of them, each rounded up to eight
 /// as the device text lays them out, stay within the card's limit (the stack of the thread that runs a group, or the shared
 /// memory of its block); an entry past it is held by the runtime, one slice per group. A card with no
 /// limit states a target that writes no group, and every entry stays local.
-fn realise(entries: &mut [m::GroupScratch], card: &BuildNumbers, target: Target) {
+fn realise(entries: &[m::GroupScratch], card: &BuildNumbers) -> Vec<m::ScratchRealisation> {
     let Some(limit) = card.group_local_scratch_bytes else {
-        return;
+        return vec![m::ScratchRealisation::Local; entries.len()];
     };
     let mut local = 0;
-    for entry in entries {
-        let bytes = (entry.bytes + 7) / 8 * 8;
-        if local + bytes > limit {
-            *realisation(entry, target) = m::ScratchRealisation::Plane;
-        } else {
-            local += bytes;
-        }
-    }
+    entries
+        .iter()
+        .map(|entry| {
+            let bytes = (entry.bytes + 7) / 8 * 8;
+            if local + bytes > limit {
+                m::ScratchRealisation::Plane
+            } else {
+                local += bytes;
+                m::ScratchRealisation::Local
+            }
+        })
+        .collect()
 }
 
-/// The indices, in the launch's lane axes, of the axes an `axes` group spans, and the lanes of one group (`None`: an extent known
+/// Where the unit's text holds each scratch entry of its group, in the entries' order; none for a unit without a group.
+pub(super) fn realisations(parts: &Parts) -> Result<Vec<m::ScratchRealisation>, Refusal> {
+    let found = entries_among(
+        parts.ctx,
+        &parts.pending.member.sinks,
+        parts.request.precision,
+    )?;
+    Ok(realise(&found, parts.card))
+}
+
+/// The indices, in the launch's sample axes, of the axes an `axes` group spans, and the lanes of one group (`None`: an extent known
 /// only at run time). The launch must state each spanned axis with the extent the group states.
 fn spanned(ctx: &Ctx, group: u32, parts: &Parts) -> Result<(Vec<usize>, Option<i64>), Refusal> {
     let named = labels(&fact(ctx, group, "axes")?, "the axes of a group")?;
     let grid = axis_pairs(&fact(ctx, group, "grid")?, "the grid of a group")?;
-    let launch = &parts.request.lane_space;
+    let launch = &parts.request.sample_space;
     let kernel = &parts.pending.member.name;
     let (mut at, mut lanes) = (vec![], Some(1i64));
     for label in &named {
@@ -207,12 +218,12 @@ fn spanned(ctx: &Ctx, group: u32, parts: &Parts) -> Result<(Vec<usize>, Option<i
             .position(|axis| axis.label.as_deref() == Some(label))
             .ok_or_else(|| {
                 bad(format!(
-                    "{kernel:?}: the group spans the lane axis '{label}', which the launch does not state"
+                    "{kernel:?}: the group spans the sample axis '{label}', which the launch does not state"
                 ))
             })?;
         if launch[index].extent != stated {
             return Err(bad(format!(
-                "{kernel:?}: the group states the lane axis '{label}' with extent {stated:?}, the launch with {:?}",
+                "{kernel:?}: the group states the sample axis '{label}' with extent {stated:?}, the launch with {:?}",
                 launch[index].extent
             )));
         }
@@ -249,7 +260,7 @@ fn key_source(ctx: &Ctx, key: u32) -> u32 {
     }
 }
 
-/// The slot of the plane a `key` group reads its per-lane key from: the key must be a plane of the lanes, not a computed value.
+/// The slot of the plane a `key` group reads its per-sample key from: the key must be a plane of the samples, not a computed value.
 fn key_slot(ctx: &Ctx, key: u32, parts: &Parts) -> Result<usize, Refusal> {
     let kernel = &parts.pending.member.name;
     let key = key_source(ctx, key);
@@ -260,7 +271,7 @@ fn key_slot(ctx: &Ctx, key: u32, parts: &Parts) -> Result<usize, Refusal> {
         Ok(Val::Str(name)) if is_plane => name,
         _ => {
             return Err(not_written(format!(
-                "{kernel:?}: a group by a key that is computed is not written; state the key as a per-lane plane"
+                "{kernel:?}: a group by a key that is computed is not written; state the key as a per-sample array"
             )))
         }
     };
@@ -335,10 +346,18 @@ pub(super) fn record(parts: &Parts) -> Result<Option<m::Group>, Refusal> {
         }
         other => return Err(fault(format!("a group of membership {other}"))),
     };
-    let mut scratch = entries(parts.ctx, group, parts.request.scalar)?;
-    realise(&mut scratch, parts.card, parts.served);
-    for plane in &mut scratch {
-        let held = *realisation(plane, parts.served) == m::ScratchRealisation::Plane;
+    let GroupPlanes {
+        work_arrays,
+        hoisted_planes,
+    } = group_planes(
+        super::door_ctx(parts.ctx),
+        &parts.pending.member.sinks,
+        group,
+    )?;
+    let mut scratch = entries(parts.ctx, group, &work_arrays, parts.request.precision)?;
+    let realised = realise(&scratch, parts.card);
+    for (plane, realised) in scratch.iter_mut().zip(realised) {
+        let held = realised == m::ScratchRealisation::Plane;
         plane.slot = Some(
             parts
                 .typed
@@ -362,7 +381,7 @@ pub(super) fn record(parts: &Parts) -> Result<Option<m::Group>, Refusal> {
             )));
         }
     }
-    let distinct_slots = distinct_slots(parts, group)?;
+    let distinct_slots = distinct_slots(parts, &hoisted_planes)?;
     Ok(Some(m::Group {
         membership,
         phases: whole(
@@ -390,7 +409,10 @@ fn entries_among(
 ) -> Result<Vec<m::GroupScratch>, Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     match group_of(unsafe { &*ctx }, sinks) {
-        Some(group) => entries(ctx, group, scalar),
+        Some(group) => {
+            let planes = group_planes(super::door_ctx(ctx), sinks, group)?;
+            entries(ctx, group, &planes.work_arrays, scalar)
+        }
         None => Ok(vec![]),
     }
 }
@@ -400,20 +422,19 @@ pub(super) fn planed_names(
     ctx: *mut Ctx,
     sinks: &[u32],
     scalar: Scalar,
-    (card, target): (&BuildNumbers, Target),
+    card: &BuildNumbers,
 ) -> Result<Vec<String>, Refusal> {
-    let mut found = entries_among(ctx, sinks, scalar)?;
-    realise(&mut found, card, target);
+    let found = entries_among(ctx, sinks, scalar)?;
+    let realised = realise(&found, card);
     Ok(found
         .into_iter()
-        .filter_map(|mut entry| {
-            (*realisation(&mut entry, target) == m::ScratchRealisation::Plane).then_some(entry.name)
-        })
+        .zip(realised)
+        .filter_map(|(entry, held)| (held == m::ScratchRealisation::Plane).then_some(entry.name))
         .collect())
 }
 
 /// The slots the runtime makes for the group among `sinks`, as lookup planes, to join the member's declared slots: for a group by
-/// key the order of the lanes and the first place of each key's run (whole numbers of 32 bits), then one for each scratch entry,
+/// key the order of the samples and the first place of each key's run (whole numbers of 32 bits), then one for each scratch entry,
 /// of the entry's element type: every target's walk declares them all, since each target states where it holds an entry.
 pub(super) fn plane_slots(
     ctx: *mut Ctx,
@@ -425,8 +446,14 @@ pub(super) fn plane_slots(
     let record = unsafe { &*ctx };
     if let Some(group) = group_of(record, sinks) {
         if matches!(fact(record, group, "membership")?, Val::Str(kind) if kind == "key") {
-            slots.push(DeclaredSlot::lookup(&key_order_slot(), Dtype::Int32));
-            slots.push(DeclaredSlot::lookup(&key_starts_slot(), Dtype::Int32));
+            slots.push(DeclaredSlot::lookup(
+                &key_order_slot(),
+                Dtype::integer("int32"),
+            ));
+            slots.push(DeclaredSlot::lookup(
+                &key_starts_slot(),
+                Dtype::integer("int32"),
+            ));
         }
     }
     let held: Result<Vec<DeclaredSlot>, Refusal> = entries_among(ctx, sinks, scalar)?
@@ -435,12 +462,12 @@ pub(super) fn plane_slots(
             let dtype = match plane.dtype {
                 m::WireDtype::Real if scalar == Scalar::Float32 => Dtype::F32,
                 m::WireDtype::Real => Dtype::F64,
-                m::WireDtype::Int64 => Dtype::I64,
-                m::WireDtype::Int32 => Dtype::Int32,
+                m::WireDtype::Int64 => Dtype::integer("i64"),
+                m::WireDtype::Int32 => Dtype::integer("int32"),
                 m::WireDtype::Bool => Dtype::Bool,
                 other => {
                     return Err(fault(format!(
-                        "a scratch plane of wire type {other:?} cannot be held by the runtime"
+                        "a scratch array of wire type {other:?} cannot be held by the runtime"
                     )))
                 }
             };
@@ -451,12 +478,11 @@ pub(super) fn plane_slots(
     Ok(slots)
 }
 
-/// The slots of the planes the host text reaches through restrict pointers, from the writers' own decision
-/// (`aether_writers::unit::group::hoisted_planes`), in slot order. A written plane is the slot of that name that the unit writes.
-fn distinct_slots(parts: &Parts, group: u32) -> Result<Vec<usize>, Refusal> {
-    let hoisted = hoisted_planes(parts.ctx.cast(), &parts.pending.member.sinks, group)?;
+/// The slots of the planes `hoisted` the host text reaches through restrict pointers, the writers' own decision, in slot order. A
+/// written plane is the slot of that name that the unit writes.
+fn distinct_slots(parts: &Parts, hoisted: &[HoistedPlane]) -> Result<Vec<usize>, Refusal> {
     let mut slots = vec![];
-    for plane in &hoisted {
+    for plane in hoisted {
         let found = parts.typed.slots.iter().position(|slot| {
             slot.name == plane.name
                 && if plane.written {
@@ -487,10 +513,11 @@ mod tests {
     use super::*;
     use crate::facts::CardSet;
     use crate::lower::card::TargetCards;
-    use crate::lower::request::{LaneAxis, Member};
-    use crate::testing::{load_cards, shipped, TestDevice, TestHost, ALL_CARDS};
-    use aether_writers::contract::types::{Scalar, Target};
-    use aether_writers::refuse::RefusalKind;
+    use crate::lower::request::{Member, SampleAxis};
+    use crate::testing::Kind as Target;
+    use crate::testing::{load_cards, TestDevice, TestHost, DOCUMENTS};
+    use aether_contract::refuse::RefusalKind;
+    use aether_contract::types::Scalar;
     use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
     use raptor_ir::dump::rx_load;
 
@@ -498,12 +525,12 @@ mod tests {
     const TILE: &str = include_str!("../../../../../raptor/rs/support/tests/data/groups/tile.dump");
     const ROWS: &str = include_str!("../../../../../raptor/rs/support/tests/data/groups/rows.dump");
     const RING: &str = include_str!("../../../../../raptor/rs/support/tests/data/groups/ring.dump");
-    const LANE_OUT: &str =
-        include_str!("../../../../../raptor/rs/support/tests/data/groups/lane_out.dump");
-    const LANE_VECTOR_OUT: &str =
-        include_str!("../../../../../raptor/rs/support/tests/data/groups/lane_vector_out.dump");
+    const SAMPLE_OUT: &str =
+        include_str!("../../../../../raptor/rs/support/tests/data/groups/sample_out.dump");
+    const SAMPLE_VECTOR_OUT: &str =
+        include_str!("../../../../../raptor/rs/support/tests/data/groups/sample_vector_out.dump");
 
-    /// `tile` with its element type changed to f32 is not stored; a key group is `tile`'s document with a per-lane key plane `k` and
+    /// `tile` with its element type changed to f32 is not stored; a key group is `tile`'s document with a per-sample key plane `k` and
     /// a stated bound of 8 in place of the count: the key leaf is node 9, the group node 10.
     fn keyed(dump: &str) -> String {
         let key = "n|Leaf|i32|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'k'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))\n";
@@ -539,31 +566,33 @@ mod tests {
         (ctx, roots[0])
     }
 
-    /// The facts answer of a backend under the shipped cards.
+    /// The facts answer of a test backend under the shipped cards.
     fn facts_of(target: Target) -> String {
         match target {
-            Target::Host => crate::testing::host_facts(&[]),
-            Target::Device => crate::testing::device_facts(None, &[]),
+            Target::Host => crate::testing::host_facts(),
+            Target::Device => crate::testing::device_facts(None),
         }
     }
 
-    /// A request for the kernel `name` whose one sink is `group`, over the lane axes `lanes` (label, extent), on `target`.
+    /// A request for the kernel `name` whose one sink is `group`, over the sample axes `samples` (label, extent), on `target`.
     fn request_for(
         name: &str,
         group: u32,
-        lanes: &[(&str, Option<i64>)],
+        samples: &[(&str, Option<i64>)],
         target: Target,
     ) -> KernelRequest {
         let mut request = KernelRequest::from_json(&format!(
-            r#"{{"v": 1, "name": "{name}", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "{name}", "sinks": [0], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+            r#"{{"name": "{name}", "precision": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "{name}", "sinks": [0], "declared": [], "exempt": []}}}}}}"#
         ))
         .unwrap();
-        request.targets = vec![target];
-        request.image_format = (target == Target::Device).then(|| "Blob".to_string());
-        request.facts = vec![(target, facts_of(target))];
-        request.lane_space = lanes
+        if target == Target::Device {
+            request.target = "accel".into();
+            request.image_format = Some("Blob".to_string());
+        }
+        request.facts = facts_of(target);
+        request.sample_space = samples
             .iter()
-            .map(|(label, extent)| LaneAxis {
+            .map(|(label, extent)| SampleAxis {
                 label: Some((*label).into()),
                 extent: *extent,
             })
@@ -593,14 +622,14 @@ mod tests {
         request: &KernelRequest,
         limit: Option<Option<i64>>,
     ) -> Result<Described, Refusal> {
-        let docs = CardSet::new(&shipped(), &request.cards, ALL_CARDS);
+        let docs = CardSet::new(DOCUMENTS);
         let mut cards: Cards = load_cards(request, &docs)?;
         if let Some(limit) = limit {
             cards.deciding.group_local_scratch_bytes = limit;
         }
         // as the lowering does before it types a walk: the member declares the slots the runtime makes for its group
         let mut request = request.clone();
-        let scalar = request.scalar;
+        let scalar = request.precision;
         let Body::Plain(member) = &mut request.body else {
             unreachable!("a plain request")
         };
@@ -612,12 +641,11 @@ mod tests {
         };
         let request = &request;
         let pending = Pending::of(member, None);
-        let (walk, digest) = canonical(ctx, member)?;
+        let (walk, digest) = canonical(ctx, member, request.kernel_index_width()?)?;
         let typed = typed_walk(ctx, walk)?;
         let found = record(&Parts {
             ctx,
             request,
-            served: cards.served,
             card: &cards.deciding,
             image: cards.target.image(),
             artifact: cards.artifact.as_deref(),
@@ -627,6 +655,7 @@ mod tests {
             typed: &typed,
             texts: &[],
             route: cards.contraction_route(request)?,
+            defines: &[], // no texts: no image facts
         })?;
         let slots = typed
             .slots
@@ -636,16 +665,16 @@ mod tests {
         Ok((found, slots))
     }
 
-    /// The group record of the stored document `dump` named `name` over `lanes`, with `scalar` as the unit's real.
+    /// The group record of the stored document `dump` named `name` over `samples`, with `scalar` as the unit's real.
     fn record_of(
         dump: &str,
         name: &str,
-        lanes: &[(&str, Option<i64>)],
+        samples: &[(&str, Option<i64>)],
         scalar: Scalar,
     ) -> m::Group {
         let (ctx, group) = loaded(dump);
-        let mut request = request_for(name, group, lanes, Target::Host);
-        request.scalar = scalar;
+        let mut request = request_for(name, group, samples, Target::Host);
+        request.precision = scalar;
         let (found, slots) = described(ctx, &request).unwrap();
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
@@ -693,7 +722,7 @@ mod tests {
             max_size: Some(8),
             scratch_bytes: 128,
             scratch: vec![plane_t(m::WireDtype::Real, 64), work_of("hawk_work_6", 8)],
-            // the input plane x and the output plane y of the reference kernel, each read or written at the lane's own element
+            // the input plane x and the output plane y of the reference kernel, each read or written at the sample's own element
             distinct_slots: vec![0, 1],
             ..m::Group::default()
         };
@@ -712,7 +741,7 @@ mod tests {
     fn planed_in(dump: &str, card: &BuildNumbers) -> (Vec<String>, Vec<DeclaredSlot>) {
         let (ctx, group) = loaded(dump);
         let sinks = [group];
-        let names = planed_names(ctx, &sinks, Scalar::Float64, (card, Target::Host)).unwrap();
+        let names = planed_names(ctx, &sinks, Scalar::Float64, card).unwrap();
         let slots = plane_slots(ctx, &sinks, Scalar::Float64).unwrap();
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
@@ -781,29 +810,17 @@ mod tests {
         let held: Vec<_> = record
             .scratch
             .iter()
-            .map(|e| {
-                (
-                    e.name.as_str(),
-                    e.kind,
-                    e.host_realisation,
-                    e.device_realisation,
-                )
-            })
+            .zip(realise(&record.scratch, &card))
+            .map(|(e, realised)| (e.name.as_str(), e.kind, realised))
             .collect();
         assert_eq!(
             held,
             vec![
-                (
-                    "t",
-                    m::ScratchKind::Authored,
-                    m::ScratchRealisation::Local,
-                    m::ScratchRealisation::Local
-                ),
+                ("t", m::ScratchKind::Authored, m::ScratchRealisation::Local),
                 (
                     "hawk_work_6",
                     m::ScratchKind::Work,
-                    m::ScratchRealisation::Plane,
-                    m::ScratchRealisation::Local
+                    m::ScratchRealisation::Plane
                 )
             ]
         );
@@ -818,8 +835,7 @@ mod tests {
     fn each_local_entry_counts_against_the_limit_with_its_bytes_rounded_up_to_eight() {
         let mut found = vec![plane_t(m::WireDtype::Int32, 12), work_of("hawk_work_1", 3)];
         found[1].bytes = 12;
-        realise(&mut found, &card_with_limit(Some(28)), Target::Device);
-        let held: Vec<_> = found.iter().map(|e| e.device_realisation).collect();
+        let held = realise(&found, &card_with_limit(Some(28)));
         assert_eq!(
             held,
             vec![m::ScratchRealisation::Local, m::ScratchRealisation::Plane]
@@ -850,12 +866,12 @@ mod tests {
             scratch_bytes: 64,
             scratch: vec![work_of("hawk_work_1", 4), work_of("hawk_work_3", 4)],
             axes: vec![1],
-            // all four planes of the reference kernel are read or written at the lane's own element
+            // all four planes of the reference kernel are read or written at the sample's own element
             distinct_slots: vec![0, 1, 2, 3],
             ..m::Group::default()
         };
-        let lanes = [("row", None), ("col", Some(4))];
-        assert_eq!(record_of(ROWS, "rows", &lanes, Scalar::Float64), want);
+        let samples = [("row", None), ("col", Some(4))];
+        assert_eq!(record_of(ROWS, "rows", &samples, Scalar::Float64), want);
     }
 
     #[test]
@@ -886,7 +902,7 @@ mod tests {
         assert_eq!(slots[key], (Role::PlaneIn, "k".to_string()));
         // the plane `t` of 8 doubles and the work array of the reduce, which a key group holds for the bound it states
         assert_eq!(found.scratch_bytes, 128);
-        // the runtime makes the order of the lanes and the start of each key's run as two whole-number planes of the walk
+        // the runtime makes the order of the samples and the start of each key's run as two whole-number planes of the walk
         let order = found.order_slot.expect("an order slot");
         let starts = found.starts_slot.expect("a starts slot");
         assert_eq!(slots[order], (Role::Lookup, "group_key_order".to_string()));
@@ -897,13 +913,14 @@ mod tests {
     }
 
     /// Oracle: the structure of the text the writers state for a group by key: the two pointers over the made planes, one loop over
-    /// the groups of the call, the run of each group from the starts, and each lane read through the order. The device's block
+    /// the groups of the call, the run of each group from the starts, and each sample read through the order. The device's block
     /// states the same runs and leaves alone a run longer than the group states.
     #[test]
-    fn a_key_group_is_written_over_the_runs_of_the_order_of_its_lanes_on_the_host_and_the_device() {
+    fn a_key_group_is_written_over_the_runs_of_the_order_of_its_samples_on_the_host_and_the_device()
+    {
         let (ctx, group) = loaded(&keyed(TILE));
         let request = request_for("keyed", group, &[], Target::Host);
-        let answer = lower(&TestHost, ctx, &request.to_json(), &shipped());
+        let answer = lower(&TestHost, ctx, &request.to_json(), &request.facts);
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
         let answer = answer.expect("the host text of a key group");
@@ -921,7 +938,7 @@ mod tests {
 
         let (ctx, group) = loaded(&keyed(TILE));
         let request = request_for("keyed", group, &[], Target::Device);
-        let answer = lower(&TestDevice, ctx, &request.to_json(), &shipped());
+        let answer = lower(&TestDevice, ctx, &request.to_json(), &request.facts);
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
         let answer = answer.expect("the device text of a key group");
@@ -941,19 +958,19 @@ mod tests {
     #[test]
     fn an_axes_group_over_an_axis_the_launch_does_not_state_or_states_otherwise_is_refused_by_name()
     {
-        for (lanes, said) in [
+        for (samples, said) in [
             (
                 vec![("row", None)],
-                "the group spans the lane axis 'col', which the launch does not state",
+                "the group spans the sample axis 'col', which the launch does not state",
             ),
             (
                 vec![("row", None), ("col", Some(5))],
-                "the group states the lane axis 'col' with extent Some(4), the launch with Some(5)",
+                "the group states the sample axis 'col' with extent Some(4), the launch with Some(5)",
             ),
         ] {
             let (ctx, group) = loaded(ROWS);
             let why =
-                described(ctx, &request_for("rows", group, &lanes, Target::Host)).unwrap_err();
+                described(ctx, &request_for("rows", group, &samples, Target::Host)).unwrap_err();
             // SAFETY: `ctx` is the live context made above and is not used after.
             unsafe { rx_ctx_free(ctx) };
             assert_eq!(why.kind, RefusalKind::BadRequest);
@@ -970,9 +987,9 @@ mod tests {
             let (ctx, group) = loaded(TILE);
             let request = request_for("tile", group, &[], target);
             let answer = if host {
-                lower(&TestHost, ctx, &request.to_json(), &shipped())
+                lower(&TestHost, ctx, &request.to_json(), &request.facts)
             } else {
-                lower(&TestDevice, ctx, &request.to_json(), &shipped())
+                lower(&TestDevice, ctx, &request.to_json(), &request.facts)
             };
             // SAFETY: `ctx` is the live context made above and is not used after.
             unsafe { rx_ctx_free(ctx) };
@@ -996,7 +1013,7 @@ mod tests {
     fn the_device_text_of_a_group_is_a_block_per_group_with_strided_phases() {
         let (ctx, group) = loaded(RING);
         let request = request_for("ring", group, &[], Target::Device);
-        let answer = lower(&TestDevice, ctx, &request.to_json(), &shipped());
+        let answer = lower(&TestDevice, ctx, &request.to_json(), &request.facts);
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
         let answer = answer.expect("the device text of ring");
@@ -1017,7 +1034,7 @@ mod tests {
     fn the_host_text_of_a_group_without_a_reduce_is_written_with_its_record() {
         let (ctx, group) = loaded(RING);
         let request = request_for("ring", group, &[], Target::Host);
-        let answer = lower(&TestHost, ctx, &request.to_json(), &shipped());
+        let answer = lower(&TestHost, ctx, &request.to_json(), &request.facts);
         // SAFETY: `ctx` is the live context made above and is not used after.
         unsafe { rx_ctx_free(ctx) };
         let answer = answer.expect("the host text of ring");
@@ -1044,13 +1061,16 @@ mod tests {
     }
 
     #[test]
-    fn the_per_lane_outputs_of_a_group_lower_with_the_group_reduce_they_read_on_the_host() {
+    fn the_per_sample_outputs_of_a_group_lower_with_the_group_reduce_they_read_on_the_host() {
         // both documents commit an ordinary output (an `Assign`) of a value that holds a group reduce, which the host reads as the
         // reduce's one value
-        for (name, dump) in [("lane_out", LANE_OUT), ("lane_vector_out", LANE_VECTOR_OUT)] {
+        for (name, dump) in [
+            ("sample_out", SAMPLE_OUT),
+            ("sample_vector_out", SAMPLE_VECTOR_OUT),
+        ] {
             let (ctx, group) = loaded(dump);
             let request = request_for(name, group, &[], Target::Host);
-            let answer = lower(&TestHost, ctx, &request.to_json(), &shipped());
+            let answer = lower(&TestHost, ctx, &request.to_json(), &request.facts);
             // SAFETY: `ctx` is the live context made above and is not used after.
             unsafe { rx_ctx_free(ctx) };
             let answer = answer.unwrap_or_else(|why| panic!("{name}: {}", why.reason));

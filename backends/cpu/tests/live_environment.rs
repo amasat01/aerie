@@ -2,8 +2,8 @@
 //! asks moves the tool found, the asks taken from the environment and the limits, and a change back restores them.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{fake_compiler, scratch, unit};
-use rcore::json::J;
 use std::fs;
 use std::path::Path;
 use toolkit::{wire, Env, Kind, Toolkit};

@@ -2,7 +2,7 @@
 #![allow(dead_code)] // each test file uses a part of this module
 #![allow(clippy::cast_possible_truncation)] // the image builder's sizes are tiny
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
-use rcore::json::J;
+use codec::json::J;
 use std::fs;
 use std::path::{Path, PathBuf};
 use toolkit::{wire, Env, HeaderTree, Refusal, Toolkit};
@@ -58,7 +58,7 @@ pub fn runs(dir: &Path) -> usize {
 
 /// A tool table with one tool, `compiler`, found by the environment variable `var`.
 pub fn one_tool_table(var: &str) -> String {
-    format!("{{\"tools\":{{\"compiler\":{{\"rules\":[{{\"env\":\"{var}\",\"required\":true}}],\"fix\":\"set {var}\"}}}}}}")
+    format!("{{\"passed_variables\":[\"PATH\",\"CPATH\"],\"tools\":{{\"compiler\":{{\"rules\":[{{\"env\":\"{var}\",\"required\":true}}],\"fix\":\"set {var}\"}}}}}}")
 }
 
 /// A build request for the fake compiler.

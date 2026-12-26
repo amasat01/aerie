@@ -1,13 +1,17 @@
 //! The raise entry of the cpu library: the kernels of the example project are raised through the entry table with the library's own
 //! compiler, trace headers and recording archive, and their IR digests are the ones the command-line tool gives for the same request.
 //! Needs `CXX` (the compiler the tool is run with) and the built tool, as `tests/raise/run.sh` of the aether checkout builds it.
-#![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
-use aerie_lowering::door::AerieV1;
-use aether_writers::contract::types::Target;
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
+use aerie_replay::Target;
+use codec::json::{self, J};
 use raptor_ir::canon::{rx_canonical, rx_digest};
-use raptor_ir::door::{RX_OK, RX_TRUNC};
+use raptor_ir::door::RX_OK;
 use raptor_ir::dump::rx_load;
-use rcore::json::{self, J};
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,56 +38,25 @@ fn project(path: &str) -> String {
         .to_string()
 }
 
-/// The status of the raise entry and its answer, or the refusal text and its code.
+/// The raise entry's answer, or the refusal text and its code.
 fn raise(request: &str) -> Result<String, (String, String)> {
-    let table: &AerieV1 = aerie_replay::table_of(Target::Host);
-    let ctx = (table.ctx_new)();
-    let mut buf = vec![0 as c_char; 1 << 20];
-    let mut len = 0usize;
-    let mut status = (table.raise)(
-        ctx,
-        request.as_ptr().cast(),
-        request.len(),
-        buf.as_mut_ptr(),
-        buf.len(),
-        &mut len,
-    );
-    if status == RX_TRUNC {
-        buf = vec![0 as c_char; len];
-        status = (table.raise)(
-            ctx,
-            request.as_ptr().cast(),
-            request.len(),
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut len,
-        );
-    }
-    let done = if status == RX_OK {
-        let bytes: Vec<u8> = buf[..len].iter().map(|c| *c as u8).collect();
-        Ok(String::from_utf8(bytes).unwrap())
+    let table = aerie_replay::table_of(Target::Host);
+    // SAFETY: the request is valid for its length and the reply is the one `ask` prepares.
+    let answered = aerie_replay::ask(table, |reply| unsafe {
+        (table.raise)(request.as_ptr().cast(), request.len(), reply)
+    });
+    if answered.status == RX_OK {
+        Ok(answered.text)
     } else {
-        // SAFETY: the table answers NUL-terminated texts that live as long as the context.
-        let say = |text: *const c_char| {
-            unsafe { CStr::from_ptr(text) }
-                .to_str()
-                .unwrap()
-                .to_string()
-        };
-        Err((
-            say(unsafe { (table.last_error)(ctx) }),
-            say(unsafe { (table.last_code)(ctx) }),
-        ))
-    };
-    // SAFETY: `ctx` came from this table's `ctx_new` and is freed once.
-    unsafe { (table.ctx_free)(ctx) };
-    done
+        Err((answered.text, answered.code))
+    }
 }
 
 /// The canonical digest of an IR document, read in a context of the library as a front end reads it.
 fn digest(ir: &str) -> String {
     let table = aerie_replay::table_of(Target::Host);
-    let ctx = (table.ctx_new)();
+    // SAFETY: the table's context maker takes nothing.
+    let ctx = unsafe { (table.ctx_new)() };
     let (mut roots, mut count) = ([0u32; 64], 0usize);
     let mut walk = 0u32;
     let mut out = [0 as c_char; 65];
@@ -96,26 +69,27 @@ fn digest(ir: &str) -> String {
                 .to_string()
         };
         let loaded = rx_load(
-            ctx,
+            ctx.cast(),
             ir.as_ptr().cast(),
             ir.len(),
             roots.as_mut_ptr(),
             roots.len(),
-            &mut count,
+            &raw mut count,
         );
         assert_eq!(loaded, RX_OK, "load: {}", said());
         let walked = rx_canonical(
-            ctx,
+            ctx.cast(),
             roots.as_ptr(),
             count,
-            c"()".as_ptr(),
+            // a declaration states the kernel's index width; these kernels state none, so it is 32 bits
+            c"(IndexWidth(bits=32),)".as_ptr(),
             std::ptr::null(),
             c"()".as_ptr(),
-            &mut walk,
+            &raw mut walk,
         );
         assert_eq!(walked, RX_OK, "canonical: {}", said());
         assert_eq!(
-            rx_digest(ctx, walk, out.as_mut_ptr()),
+            rx_digest(ctx.cast(), walk, out.as_mut_ptr()),
             RX_OK,
             "digest: {}",
             said()
@@ -214,20 +188,19 @@ fn the_kernels_of_the_example_project_have_the_digests_the_command_line_tool_giv
     }
 }
 
-/// Oracle: the refusal names the member the request must not state.
+/// Oracle: the members of the author's build the request states; a compiler is not one of them.
 #[test]
 fn a_request_that_names_a_compiler_is_refused_by_name() {
     let out = scratch("compiler");
     let request = format!(r#"{{"cxx": "/usr/bin/c++", "out": "{}"}}"#, out.display());
     let (why, code) = raise(&request).unwrap_err();
-    assert!(why.contains("names cxx"), "{why}");
-    assert!(why.contains("supplies itself"), "{why}");
+    assert!(why.contains(r#"the member "cxx" is not one of"#), "{why}");
     assert_eq!(code, "bad_request");
 }
 
-/// Oracle: the flag a response file carries is refused as the member is.
+/// Oracle: the raise crate's refusal of a response file that states what the library supplies, naming the file and the flag.
 #[test]
-fn a_response_file_that_names_a_compiler_is_refused_by_name() {
+fn a_response_file_that_names_a_compiler_is_refused_naming_the_file_and_the_flag() {
     let out = scratch("response");
     let file = out.join("request.rsp");
     std::fs::write(&file, "--cxx\n/usr/bin/c++\n").unwrap();
@@ -237,9 +210,44 @@ fn a_response_file_that_names_a_compiler_is_refused_by_name() {
         out.display()
     );
     let (why, code) = raise(&request).unwrap_err();
-    assert!(why.contains("names cxx"), "{why}");
-    assert!(why.contains("supplies itself"), "{why}");
+    assert!(
+        why.contains(&format!(
+            "response file {}: --cxx is supplied by the library",
+            file.display()
+        )),
+        "{why}"
+    );
     assert_eq!(code, "bad_request");
+}
+
+/// Oracle: the driver's refusal of a kernel it cannot find, which names the kernel `--out`: the name was taken as a kernel, not as
+/// the flag of the output folder.
+#[test]
+fn a_kernel_named_out_raises_as_a_kernel() {
+    let request = request(&scratch("named_out")).replace("physics::gear", "--out");
+    let (why, code) = raise(&request).unwrap_err();
+    assert!(why.contains("kernel --out is not defined"), "{why}");
+    assert_eq!(code, "tool_failed");
+}
+
+/// Oracle: the refusal names the library asked and the library that raises.
+#[test]
+fn the_cuda_library_refuses_a_raise_naming_the_library_that_raises() {
+    let table = aerie_replay::table_of(Target::Device);
+    let request = request(&scratch("device"));
+    // SAFETY: the request is valid for its length and the reply is the one `ask` prepares.
+    let answered = aerie_replay::ask(table, |reply| unsafe {
+        (table.raise)(request.as_ptr().cast(), request.len(), reply)
+    });
+    assert_ne!(answered.status, RX_OK);
+    assert!(
+        answered
+            .text
+            .contains("the library cuda does not raise C++ kernels: the cpu library raises them"),
+        "{}",
+        answered.text
+    );
+    assert_eq!(answered.code, "bad_request");
 }
 
 /// Oracle: the driver's own refusal, naming the kernel.
@@ -265,66 +273,53 @@ fn an_unbounded_while_on_a_traced_value_is_refused_naming_its_line() {
     assert_eq!(code, "tool_failed");
 }
 
-/// The author entry over the roots of an IR document: the text and the size the entry stated on a call made with a buffer of
-/// one byte, or the refusal text. The size is the text's length, and a buffer of that length plus the NUL holds the text.
-fn author(ir: &str, name: &str) -> Result<(usize, String), String> {
-    let table: &AerieV1 = aerie_replay::table_of(Target::Host);
-    let ctx = (table.ctx_new)();
+/// The author entry over the roots of an IR document: the text, or the refusal text.
+fn author(ir: &str, name: &str) -> Result<String, String> {
+    let table = aerie_replay::table_of(Target::Host);
+    // SAFETY: the table's context maker takes nothing.
+    let ctx = unsafe { (table.ctx_new)() };
     let (mut roots, mut count) = ([0u32; 64], 0usize);
     let name = CString::new(name).unwrap();
     // SAFETY: every pointer is valid for the length given beside it, and `ctx` is live until freed below.
-    let done = unsafe {
+    let answered = unsafe {
         let loaded = rx_load(
-            ctx,
+            ctx.cast(),
             ir.as_ptr().cast(),
             ir.len(),
             roots.as_mut_ptr(),
             roots.len(),
-            &mut count,
+            &raw mut count,
         );
         assert_eq!(loaded, RX_OK, "load");
-        let ask = |buf: &mut Vec<c_char>, len: &mut usize| {
+        aerie_replay::ask(table, |reply| {
             (table.author)(
                 ctx,
                 roots.as_ptr(),
                 count,
                 name.as_ptr(),
-                buf.as_mut_ptr(),
-                buf.len(),
-                len,
+                c"[]".as_ptr(),
+                2,
+                reply,
             )
-        };
-        let (mut buf, mut len) = (vec![0 as c_char; 1], 0usize);
-        let mut status = ask(&mut buf, &mut len);
-        let stated = len;
-        if status == RX_TRUNC {
-            buf = vec![0 as c_char; len + 1];
-            status = ask(&mut buf, &mut len);
-        }
-        if status == RX_OK {
-            let bytes: Vec<u8> = buf[..len].iter().map(|c| *c as u8).collect();
-            Ok((stated, String::from_utf8(bytes).unwrap()))
-        } else {
-            Err(CStr::from_ptr((table.last_error)(ctx))
-                .to_str()
-                .unwrap()
-                .to_string())
-        }
+        })
     };
     // SAFETY: `ctx` came from this table's `ctx_new` and is freed once.
     unsafe { (table.ctx_free)(ctx) };
-    done
+    if answered.status == RX_OK {
+        Ok(answered.text)
+    } else {
+        Err(answered.text)
+    }
 }
 
 /// Oracle: the digest of the kernel the raise gave. The text the entry writes for a kernel is raised again, from a header that holds
-/// it, and has the digest of the original; the first call of the two-call sizing states the length of the text.
+/// it, and has the digest of the original.
 #[test]
 fn the_text_written_for_a_raised_kernel_raises_again_to_its_digest() {
     let answered = kernels(&raise(&request(&scratch("author"))).unwrap());
     let (name, ir, _) = answered.into_iter().next().unwrap();
     let function = name.replace("::", "_");
-    let (stated, text) = author(&ir, &function).unwrap();
-    assert_eq!(stated, text.len());
+    let text = author(&ir, &function).unwrap();
     assert!(text.contains(&format!("inline void {function}(")), "{text}");
     let folder = scratch("author_again");
     std::fs::write(folder.join("written.h"), &text).unwrap();
@@ -341,7 +336,7 @@ fn the_text_written_for_a_raised_kernel_raises_again_to_its_digest() {
 /// Oracle: the refusal names the kernel, and the call writes no text.
 #[test]
 fn a_barrier_outside_a_group_is_refused_by_name_with_no_text() {
-    let ir = "raptor.ir.dump/1\nn|Barrier|bool|()|None|()|()\nroot|#0\n";
+    let ir = "raptor.ir.dump/3\nn|Barrier|bool|()|None|()|()\nroot|#0\n";
     let why = author(ir, "stray").unwrap_err();
     assert!(why.starts_with("kernel stray"), "{why}");
 }

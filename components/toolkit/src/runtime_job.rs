@@ -2,13 +2,14 @@
 //! from the image. Part of [`crate::compile`]; it reads a [`Job`]'s members directly.
 use super::{Job, COMPLAINT_CHARS};
 use crate::discover::Machine;
+use crate::headers::HeaderTree;
 use crate::refusal::{Done, Kind, Refusal};
 use crate::runtime::Runtime;
 use crate::store::{self, Built, Entry, Store};
 use crate::toolkit::Toolkit;
 use crate::wire;
-use rcore::json::J;
-use rcore::sha256;
+use codec::json::J;
+use codec::sha256;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -38,6 +39,18 @@ impl RuntimeJob {
 }
 
 impl Toolkit {
+    /// The embedded header trees a runtime compile asks for, by name.
+    fn trees_named(&self, names: &[String]) -> Done<Vec<&HeaderTree>> {
+        names
+            .iter()
+            .map(|name| {
+                self.trees.iter().find(|t| t.name == *name).ok_or_else(|| {
+                    Refusal::bad(format!("runtime: the header tree {name:?} is not embedded"))
+                })
+            })
+            .collect()
+    }
+
     /// The slot of `job` compiled in this process.
     pub(crate) fn run_runtime_job(
         &self,
@@ -54,15 +67,21 @@ impl Toolkit {
             )
         })?;
         let mut options = vec![];
+        // the digest of each include root a placeholder named: the library's own header folder is read by the compile, and a key
+        // that held its path alone would serve an image built from headers that have changed in place
+        let roots = std::cell::RefCell::new(vec![]);
         for option in &runtime.options {
             options.push(super::fill(option, &mut |place| {
                 if let Some(name) = place
                     .strip_prefix("include:")
                     .filter(|n| spec.get("include").is_some_and(|i| i.get(n).is_some()))
                 {
-                    return Ok(Some(
-                        library.include_root(spec, name)?.display().to_string(),
+                    let folder = library.include_root(spec, name)?;
+                    roots.borrow_mut().push(format!(
+                        "folder {name} {}",
+                        crate::headers::folder_digest(&folder)?
                     ));
+                    return Ok(Some(folder.display().to_string()));
                 }
                 let given = job
                     .places
@@ -76,17 +95,10 @@ impl Toolkit {
                 }))
             })?);
         }
-        let trees = runtime
-            .trees
-            .iter()
-            .map(|name| {
-                self.trees.iter().find(|t| t.name == name).ok_or_else(|| {
-                    Refusal::bad(format!("runtime: the header tree {name:?} is not embedded"))
-                })
-            })
-            .collect::<Done<Vec<_>>>()?;
+        let trees = self.trees_named(&runtime.trees)?;
         let mut parts = vec![
-            "toolkit.runtime/1".to_string(),
+            self.library_identity()?.to_string(),
+            "toolkit.runtime/3".to_string(),
             library.identity()?,
             job.text.clone(),
             job.name.clone(),
@@ -98,6 +110,7 @@ impl Toolkit {
             job.figures.clone().unwrap_or_default(),
         ]);
         parts.extend(options.iter().cloned());
+        parts.extend(roots.into_inner());
         parts.extend(
             trees
                 .iter()

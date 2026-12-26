@@ -4,11 +4,14 @@
 use crate::{host_facts, host_state, Cpu};
 use aerie_lowering::backend::Backend;
 use aerie_lowering::facts::{self, CardSet, Failed};
-use aerie_lowering::tool::{self, facts_for, parse, refuse, strings, text, text_in, tool_ask};
-use aether_writers::contract::Json;
-use rcore::json::J;
+use aerie_lowering::tool::{self, facts_for, parse, refuse, strings, text, text_in};
+use aether_contract::json::Json;
+use codec::json::J;
 use std::path::Path;
 use toolkit::{wire, Toolkit};
+
+/// The identity a machine states for its compiler when it finds none.
+pub(crate) const NO_COMPILER: &str = "none || no compiler found || none";
 
 /// Builds one host unit: `{"name", "text", "machine", "defines"?}` in; the toolkit's answer out with what a caller publishes and links
 /// from it: `artifact` (the object's file name), `source` (the source's), `format`, `seconds`, `files` (name to path) and
@@ -36,9 +39,6 @@ pub(crate) fn build_unit(
         .map(|d| format!("-D{d}"))
         .collect();
     let key = text(machine, "key").unwrap_or("");
-    let index_bytes = backend
-        .index_bytes(&strings(req.get("defines")))
-        .map_err(|why| refuse(why.reason))?;
     let unit = wire::obj(vec![
         ("name", wire::s(name)),
         (
@@ -81,10 +81,6 @@ pub(crate) fn build_unit(
         ("artifact", wire::s(&object)),
         ("source", wire::s(&source)),
         ("format", wire::s(backend.format())),
-        (
-            "index_bytes",
-            index_bytes.map_or(J::Null, |bytes| wire::n(bytes.unsigned_abs())),
-        ),
         ("key", answer.get("key").cloned().unwrap_or(J::Null)),
         ("hit", answer.get("hit").cloned().unwrap_or(J::Null)),
         ("seconds", seconds.unwrap_or(J::Null)),
@@ -113,7 +109,7 @@ pub(crate) fn stated_machine(machine: &Json) -> Result<(String, String), Failed>
     let tool = stated.get("tools").and_then(|t| t.get("compiler"));
     let identity = match tool.and_then(|t| text(t, "identity")) {
         Some(found) => found.replace("||", " || "),
-        None => "none || no compiler found || none".to_string(),
+        None => NO_COMPILER.to_string(),
     };
     let asked = stated.get("asked");
     let level = asked
@@ -140,6 +136,23 @@ pub(crate) fn stated_machine(machine: &Json) -> Result<(String, String), Failed>
         .and_then(|a| a.get("options"))
         .and_then(|o| text(o, "profile"));
     put("host_profile", profile.map(|p| Json::Str(p.into())));
+    // the family and release the compiler's predefined macros state; a compiler that is not GCC states no release
+    let family = tool.and_then(|t| t.get("family"));
+    put("gcc", family.and_then(|f| f.get("gcc")).cloned());
+    // the compiler's own words when its macros could not be read, which a refusal of the unstated family quotes
+    put(
+        "family_failed",
+        tool.and_then(|t| t.get("failed"))
+            .and_then(|f| f.get("family"))
+            .cloned(),
+    );
+    put(
+        "gcc_release",
+        family
+            .and_then(|f| f.get("gcc_release"))
+            .filter(|r| r.str().is_some())
+            .cloned(),
+    );
     put("headers", Some(Json::Str("roots".into())));
     put("opt_level", level.map(|l| Json::Str(l.into())));
     let witness = stated
@@ -155,19 +168,17 @@ pub(crate) fn stated_extras(asked: &Json) -> Result<Vec<(String, Json)>, toolkit
     let Some(profile) = asked.get("options").and_then(|o| text(o, "profile")) else {
         return Ok(vec![]);
     };
-    let dir = facts::facts_dir(None).map_err(refuse)?;
-    let cards = CardSet::new(&dir, &[], Cpu.card_names());
+    let cards = CardSet::new(Cpu.documents());
     let exact = host_facts::profile_is_exact(&cards, profile)
         .map_err(|why| refuse(why.refusal().reason))?;
     Ok(vec![("exact".into(), Json::Bool(exact))])
 }
 
-/// The profile a build gets when it states none: the instruction set card's default for the compiler the machine finds, so the
-/// machine is asked once for the compiler before the key is made.
+/// The profile a build gets when it states none: the instruction set card's default for the compiler the machine finds. Only the
+/// tools are asked for, so the machine ask that follows is the one machine run of the ask. A machine that finds no compiler gets no default.
 pub(crate) fn default_options(
     cards: &CardSet,
     toolkit: &Toolkit,
-    ask: &Json,
     options: &Json,
 ) -> Result<Vec<(String, Json)>, toolkit::Refusal> {
     let Json::Obj(members) = options else {
@@ -177,13 +188,17 @@ pub(crate) fn default_options(
         return Ok(vec![]);
     }
     let failed = |why: Failed| refuse(why.refusal().reason);
-    let found = toolkit.machine(&tool_ask(&Cpu, ask, options, vec![]).to_text())?;
-    let found = parse("the toolkit's machine answer", &found)?;
-    let (compiler, stated) = stated_machine(&found).map_err(failed)?;
-    let (record, _) = facts::split_stated(&stated).map_err(failed)?;
+    let found = parse("the toolkit's tools answer", &toolkit.found()?)?;
+    // a machine without its compiler states that and defaults nothing: the build refuses it as an absent tool
+    if text(&found, "tools_absent").is_some() {
+        return Ok(vec![]);
+    }
+    let (_, stated) = stated_machine(&found).map_err(failed)?;
+    let record = facts::stated_record(&stated).map_err(failed)?;
     let stated = host_state::read_stated(&record).map_err(failed)?;
+    let gcc = host_facts::is_gcc(&stated).map_err(failed)?;
     let isa = stated.isa.unwrap_or_else(|| host_state::probe().isa);
-    let profile = host_facts::default_host_profile(cards, &compiler, &isa).map_err(failed)?;
+    let profile = host_facts::default_host_profile(cards, gcc, &isa).map_err(failed)?;
     Ok(vec![("profile".into(), Json::Str(profile))])
 }
 

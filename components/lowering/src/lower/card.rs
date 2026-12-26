@@ -6,24 +6,20 @@ use super::image::ImageCommand;
 use super::request::{KernelRequest, Keys};
 use super::unit_meta::{DispatchCosts, StepsPair, StepsRegime, StepsTable};
 use crate::facts::{CardSet, FusionRow};
-use aether_writers::contract::types::{Build, Scalar};
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{fault, Refusal};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{fault, Refusal};
+use aether_contract::types::{Build, Scalar};
 use raptor_wings::team::WarpEntry;
 
-/// The rows and lanes of the warp form a card states for a scalar type.
+/// The lanes the warp form slices a vector across, and the least widths it serves, as a card states them for a scalar type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarpForm {
-    /// Whether the card has a row of its own for the type, which the warp form does not serve.
-    pub card_row: bool,
     /// The lanes of a warp.
     pub warp_size: i64,
     /// The narrowest vector the form slices.
     pub slice_min: i64,
     /// The narrowest vector a team serves.
     pub team_min: i64,
-    /// The bytes of the tile a block stages its vector outputs through.
-    pub tile_bytes: i64,
 }
 
 /// What a backend answers about the cards of the target it serves, for one request: the numbers the plan asks. A question a kind
@@ -33,8 +29,6 @@ pub trait TargetCards {
     fn numbers(&self) -> Build;
     /// The lanes one thread serves in a thread box, by scalar type name.
     fn box_lanes(&self) -> &[(String, i64)];
-    /// The build settings the target declares, by the names a request states them under.
-    fn settings(&self) -> &[String];
     /// The measured rows of the `steps_reverse` choice; the key of a kind the target is not is empty.
     fn steps_reverse(&self) -> StepsPair;
     /// The numbers the steps of the lowering decide on, for the request's target.
@@ -82,18 +76,24 @@ pub struct BuildNumbers {
     pub tile_min: i64,
     /// The largest tile of an interchanged loop, in samples.
     pub tile_max: i64,
+    /// Whether the target runs the loops of a kernel interchanged across samples (the sample loop inside each trip); a target that
+    /// runs one sample at a time states false, and its wide values are never placed in scratch planes for the sake of the samples.
+    pub interchanges_loops: bool,
+    /// Whether the target runs the samples of a launch one after another in sample order: an accumulate of the ordered contract is
+    /// then its plain accumulate and is not cut into the stages of the ordered scatter.
+    pub serial_samples: bool,
     /// The widest matrix one thread holds.
     pub linalg_max_dim: i64,
     /// The largest extent a team of threads works on.
     pub linalg_team_max_dim: i64,
-    /// The factorisations a warp takes per lane at the architecture the build is for: empty for the host's own card; the device's
+    /// The factorisations a warp takes per sample at the architecture the build is for: empty for the host's own card; the device's
     /// rows with a double row kept only where the architecture's FP64 rate is at least `1 / linalg_fast_fp64` of its FP32 rate.
     pub warp_entries: Vec<WarpEntry>,
     /// The lanes of a warp, for a build that has a device target; none for the host's own card.
     pub warp_size: Option<i64>,
     /// The samples one row of a reduction over samples stands for.
     pub cells_row: i64,
-    /// The most chunks of an ordered scatter a launch splits the lanes into.
+    /// The most chunks of an ordered scatter a launch splits the samples into.
     pub scatter_max_chunks: i64,
     /// The team of each stage of an ordered scatter.
     pub scatter_threads: i64,
@@ -108,15 +108,13 @@ pub struct BuildNumbers {
     pub group_local_scratch_bytes: Option<i64>,
     /// The lanes one thread serves in a thread box, by scalar type name; a type with no entry is built without a box.
     pub box_lanes: Vec<(String, i64)>,
-    /// The measured rows of the host's `steps_reverse` choice, when the build has a host target.
+    /// The measured rows of the `steps_reverse` choice of the target the library serves, which its own card states; none for a
+    /// library whose card states none.
     pub steps_reverse: Option<StepsTable>,
-    /// The measured rows of the device's, when the build has a device target.
-    pub device_steps_reverse: Option<StepsTable>,
     /// The thresholds the host's wide-value placement reads, by the scalar's width in bytes.
     pub wide: Vec<(i64, WideLimits)>,
-    /// The build settings the target declares, by the names a request states them under; a setting no target of a build declares is
-    /// refused by name.
-    pub settings: Vec<String>,
+    /// The values of the `wide_form` setting the target builds, by the words a user states them in (`auto`, `thread`, `team`).
+    pub wide_forms: Vec<String>,
 }
 
 /// What the placement of wide values reads of the target for one scalar width.
@@ -134,10 +132,6 @@ const WIDE_PATTERNS: [&str; 5] = ["read", "slot_read", "rotate", "write", "accum
 
 /// The scalar widths a wide table has an entry for.
 const WIDE_WIDTHS: [i64; 2] = [4, 8];
-
-/// The most lanes a card may state for a thread box: a number of the text writer, which unrolls a box's lanes one by one, and of the
-/// card's schema, not a property of any device. Not a machine number: the card states the lanes a device's box takes, below it.
-pub const BOX_LANES_MAX: i64 = 16;
 
 impl BuildNumbers {
     /// The wide-value thresholds for a scalar of `real_bytes` bytes.
@@ -184,31 +178,116 @@ pub fn number(keys: &mut Keys, key: &'static str) -> Result<i64, Refusal> {
         .ok_or_else(|| fault(format!("facts: {key} is not an integer")))
 }
 
-/// The thread box entries of the card: each a whole number of lanes from 2 up to the most a box holds.
-pub fn box_lanes(json: &Json, file: &str) -> Result<Vec<(String, i64)>, Refusal> {
+/// The lanes `value` states for a thread box, a whole number from 2 up to `box_lanes_max`, the most the card's writer holds in one
+/// box (a writer that holds none states 0, and every entry is refused). `what` names the entry in the refusal.
+///
+/// # Errors
+/// A sentence naming the entry and both numbers when the value is a whole number outside the range, and one naming the entry
+/// when it is no whole number.
+pub fn box_lane_count(value: &Json, box_lanes_max: i64, what: &str) -> Result<i64, Refusal> {
+    match value.int() {
+        Some(n) if (2..=box_lanes_max).contains(&n) => Ok(n),
+        Some(n) => Err(fault(format!(
+            "{what} states {n} lanes, but its writer holds a box of at most {box_lanes_max} (and at least 2)"
+        ))),
+        None => Err(fault(format!("{what} is not a whole number of lanes"))),
+    }
+}
+
+/// The thread box entries of the card: each a whole number of lanes from 2 up to `box_lanes_max`, the most the card's writer holds.
+pub fn box_lanes(
+    json: &Json,
+    file: &str,
+    box_lanes_max: i64,
+) -> Result<Vec<(String, i64)>, Refusal> {
     let Json::Obj(entries) = json else {
         return Err(fault(format!("facts: {file}: thread_box is not an object")));
     };
     entries
         .iter()
-        .map(|(name, lanes)| match lanes.int() {
-            Some(n) if (2..=BOX_LANES_MAX).contains(&n) => Ok((name.clone(), n)),
+        .map(|(name, lanes)| {
+            let what = format!("facts: {file}: thread_box {name}");
+            Ok((name.clone(), box_lane_count(lanes, box_lanes_max, &what)?))
+        })
+        .collect()
+}
+/// What a build setting changes: `Surface` a key that changes what a caller binds (unit names, the caller's planes and slots, a
+/// stage list or a digest the merge compares), `Text` a key that changes only the text of the target that takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingKind {
+    /// The key changes the caller surface.
+    Surface,
+    /// The key changes the target's own text only.
+    Text,
+}
+
+/// The keys a card's `settings` object declares, each with its kind (`surface` or `text`), in the order written.
+///
+/// # Errors
+/// A sentence naming the file when `settings` is not an object of keys and kinds, or a kind is neither word.
+pub fn setting_kinds(json: &Json, file: &str) -> Result<Vec<(String, SettingKind)>, Refusal> {
+    let Json::Obj(declared) = json else {
+        return Err(fault(format!(
+            "facts: {file}: settings is not an object of setting keys and kinds"
+        )));
+    };
+    declared
+        .iter()
+        .map(|(key, kind)| match kind.str() {
+            Some("surface") => Ok((key.clone(), SettingKind::Surface)),
+            Some("text") => Ok((key.clone(), SettingKind::Text)),
             _ => Err(fault(format!(
-                "facts: {file}: thread_box {name} is not a lane count from 2 to {BOX_LANES_MAX}"
+                "facts: {file}: the setting {key} is not of the kind surface or text"
             ))),
         })
         .collect()
 }
-/// The setting names of a card's `settings` list: a list of texts.
-pub fn setting_names(json: &Json) -> Result<Vec<String>, Refusal> {
-    json.arr()
-        .iter()
-        .map(|name| {
-            name.str()
-                .map(String::from)
-                .ok_or_else(|| fault("facts: settings is not a list of names"))
-        })
-        .collect()
+
+/// The setting keys the card document `file` of `docs` declares, with their kinds.
+///
+/// # Errors
+/// A sentence naming the file when the document is absent, is not JSON, or states no valid `settings`.
+pub fn declared_settings(
+    docs: &CardSet,
+    file: &str,
+) -> Result<Vec<(String, SettingKind)>, Refusal> {
+    let card = docs
+        .json(file)
+        .map_err(|why| fault(format!("facts: {file}: {why}")))?;
+    setting_kinds(
+        card.get("settings")
+            .ok_or_else(|| fault(format!("facts: {file}: no setting kinds (`settings`)")))?,
+        file,
+    )
+}
+
+/// The words of a card's `wide_forms` list: the values of the `wide_form` setting its target builds, each one of `auto`, `thread` and
+/// `team`, none twice, at least one.
+///
+/// # Errors
+/// A sentence naming the file when a value is none of the three, is listed twice, or the list is empty.
+pub fn wide_form_names(json: &Json, file: &str) -> Result<Vec<String>, Refusal> {
+    let mut found: Vec<String> = vec![];
+    for name in json.arr() {
+        let word = name
+            .str()
+            .filter(|word| ["auto", "thread", "team"].contains(word))
+            .ok_or_else(|| {
+                fault(format!(
+                    "facts: {file}: wide_forms lists a value that is not auto, thread or team"
+                ))
+            })?;
+        if found.iter().any(|held| held == word) {
+            return Err(fault(format!(
+                "facts: {file}: wide_forms lists {word} twice"
+            )));
+        }
+        found.push(word.to_string());
+    }
+    if found.is_empty() {
+        return Err(fault(format!("facts: {file}: wide_forms lists no value")));
+    }
+    Ok(found)
 }
 
 /// The two team sizes of the card: the smaller serves a matrix up to its own order, the larger the rest. A card whose larger
@@ -256,16 +335,16 @@ impl ContractionRoute {
     }
 }
 
-/// The `steps_reverse` table of a card: the regime (`lanes` or `per_resident`) and the rows, each a state `width`, a step count `k`
+/// The `steps_reverse` table of a card: the regime (`samples` or `per_resident`) and the rows, each a state `width`, a step count `k`
 /// and the narrowest and widest regime `lo` and `hi` the row serves (`lo` at most `hi`, both positive).
 pub fn steps_reverse(json: &Json, file: &str) -> Result<StepsTable, Refusal> {
     let mut keys = Keys::of(json, "steps_reverse")?;
     let regime = match text(&mut keys, "regime")?.as_str() {
-        "lanes" => StepsRegime::Lanes,
+        "samples" => StepsRegime::Samples,
         "per_resident" => StepsRegime::PerResident,
         other => {
             return Err(fault(format!(
-                "facts: {file}: steps_reverse regime {other} is not lanes or per_resident"
+                "facts: {file}: steps_reverse regime {other} is not samples or per_resident"
             )))
         }
     };

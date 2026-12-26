@@ -5,7 +5,6 @@
 //! The three functions of [`abi`] are what the binding's loader answers with; [`manifest`], [`roster`] and [`target`] hold the
 //! rules and are tested without the C layer.
 pub mod abi;
-pub mod json;
 pub mod manifest;
 pub mod roster;
 pub mod target;

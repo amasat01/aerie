@@ -2,8 +2,8 @@
 //! driver at all: the GPU and release the driver states, the pin of the ask and of the environment, the clamp to the toolkit's archs.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{build_shared, scratch, script};
-use rcore::json::J;
 use toolkit::{wire, Env};
 
 const DRIVER: &str = r#"
@@ -19,7 +19,7 @@ int cuDeviceGetAttribute(int* v, int attr, int dev) { if (dev != 3) return 1; *v
 /// A table whose driver library is `library` (a name that need not exist).
 fn table(library: &str) -> String {
     format!(
-        r#"{{"tools":{{"compiler":{{"rules":[{{"env":"FAKE_NVCC","required":true}}],
+        r#"{{"passed_variables":["PATH","NVCC_PREPEND_FLAGS","NVCC_APPEND_FLAGS"],"tools":{{"compiler":{{"rules":[{{"env":"FAKE_NVCC","required":true}}],
               "probes":[{{"name":"archs","args":["--list-gpu-arch"],"after":"compute_","as":"int_list"}}]}}}},
           "device":{{"driver":{{"libraries":["{library}"],
               "calls":{{"init":"cuInit","version":"cuDriverGetVersion","current_device":"cuCtxGetDevice","device_by_ordinal":"cuDeviceGet","attribute":"cuDeviceGetAttribute"}},

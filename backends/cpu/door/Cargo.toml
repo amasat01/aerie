@@ -13,3 +13,9 @@ crate-type = ["cdylib"]
 [dependencies]
 aerie_lowering = { path = "../../../components/lowering" }
 aerie_cpu_lib = { package = "aerie_cpu", path = ".." }
+
+[build-dependencies]
+toolkit = { path = "../../../components/toolkit" }
+
+[lints]
+workspace = true

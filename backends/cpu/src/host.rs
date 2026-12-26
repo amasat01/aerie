@@ -1,7 +1,7 @@
 //! The facts of the processor the tools run on, read from the system: architecture, the vector instruction set, the sizes of the
 //! first two data caches and the digest naming the CPU. [`probe`] is what the library registers under the ask's `host` member.
 use crate::identity::{cpuinfo, machine_identity, sysctl};
-use rcore::json::J;
+use codec::json::J;
 use std::fs;
 use toolkit::refusal::Done;
 use toolkit::{wire, ProbeAnswer, ProbeInput};

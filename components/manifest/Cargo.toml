@@ -11,14 +11,9 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 # the JSON reader the other crates of the tree already use; nothing is added to the tree
-rcore = { path = "../../../raptor/rs/core" }
+codec = { path = "../../../raptor/rs/codec" }
+# the JSON writer and the record entries (`orc_*`), which the staticlib carries to the binding's loader
+aerie_record = { path = "../record" }
 
-[lints.rust]
-missing_docs = "deny"
-
-[lints.clippy]
-all = { level = "deny", priority = -1 }
-pedantic = { level = "deny", priority = -1 }
-missing_docs_in_private_items = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
+[lints]
+workspace = true

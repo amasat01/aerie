@@ -1,0 +1,7 @@
+# The release tag of each sibling repository this version of the backends is built from, one `<name> <tag>` line each.
+# A release build reads this file and nothing else (ci/siblings.sh get); the branch CI follows .github/companions instead.
+# A tag that does not exist in its repository stops the release by name (ci/siblings.sh check). Raise a line when the
+# sibling has released the tag the next backend version needs, in the same pull request that heads CHANGELOG.md.
+raptor v0.8.0
+aether v0.8.0
+eagle v0.8.0

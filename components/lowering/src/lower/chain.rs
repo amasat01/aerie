@@ -1,22 +1,19 @@
 //! The chain step: a chain of kernels is one kernel when the fusion rule fuses every boundary between its members, else a unit per
-//! piece, each piece reading what an earlier piece handed on in a plane the runtime makes per lane. The IR decisions (the
-//! composition, the cuts, the pieces) come from the wing analysis; this module reads the fusion row of the build's target from the facts and
+//! piece, each piece reading what an earlier piece handed on in a plane the runtime makes per sample. The IR decisions (the
+//! composition, the cuts, the pieces) come from the wing analysis; this module reads the fusion row of the library's own card and
 //! hands the pieces to the steps that follow as pending units.
 use super::request::{DeclaredSlot, KernelRequest, Member};
-use super::stage_block::{PlaneRecord, StageRecord};
+use super::stage_block::{PlaneRecord, StageRecord, StageSpace};
 use super::stages::{source_unit, Note};
 use super::unit_meta::UnitMeta;
 use super::{carries_no_forced_access, held_exempt, merge_slot, real_bytes, wing, Pending};
 use crate::facts;
 use crate::facts::CardSet;
-use aether_writers::contract::types::Scalar;
-use aether_writers::refuse::{bad, nib, Refusal};
+use aether_contract::refuse::{bad, nib, Refusal};
+use aether_contract::types::Scalar;
 use raptor_ir::record::Ctx;
 use raptor_wings::chain::{bind, cuts, pieces, Member as ChainMember, Piece};
 use std::collections::{BTreeSet, HashSet};
-
-/// The lanes the cut rule weighs a cut at: the extent is not known when the kernel is built.
-const CHAIN_SAMPLES: i64 = 1 << 16;
 
 /// The name of the unit of piece `index`: the chain's own name, then the name and the piece's place from the second on.
 fn piece_name(name: &str, index: usize) -> String {
@@ -35,17 +32,11 @@ fn cut_pieces(
     row: &facts::FusionRow,
 ) -> Result<Vec<Piece>, Refusal> {
     let cutting = members.len() > 1 && request.group == 1;
-    if cutting && request.scalar == Scalar::Banded {
-        return Err(nib("the cuts of a chain of a banded kernel"));
+    if cutting && request.precision == Scalar::Emulated {
+        return Err(nib("the cuts of a chain of an emulated kernel"));
     }
     let cut = match cutting {
-        true => cuts(
-            ctx,
-            members,
-            row,
-            (real_bytes(request.scalar) == 4, CHAIN_SAMPLES),
-        )
-        .map_err(wing)?,
+        true => cuts(ctx, members, row, real_bytes(request.precision) == 4).map_err(wing)?,
         false => vec![],
     };
     if cut.is_empty() {
@@ -66,28 +57,6 @@ fn declared_by_members(members: &[Member]) -> Result<Vec<DeclaredSlot>, Refusal>
             .map_err(|why| bad(format!("chain members: {why}")))?;
     }
     Ok(declared)
-}
-
-/// The build's one fusion row: the leader's when this library lowers beside one, else the device's when the target is a device,
-/// else this host's.
-pub(super) fn fusion_row(
-    request: &KernelRequest,
-    cards: &dyn super::card::TargetCards,
-    docs: &CardSet,
-) -> Result<facts::FusionRow, Refusal> {
-    if let Some((leader, peer)) = &request.peer {
-        return peer
-            .fusion
-            .as_ref()
-            .map(super::peer::fusion_row)
-            .ok_or_else(|| {
-                bad(format!(
-                    "{:?}: the {leader:?} library states no fusion row for a chain",
-                    request.name
-                ))
-            });
-    }
-    cards.fusion_row(request, docs)
 }
 
 /// The unit that lists the pieces of a cut chain: the whole chain composed as one kernel, so its slots are every plane the caller
@@ -121,7 +90,7 @@ pub(super) fn expand(
     members: &[Member],
     (cards, docs): (&dyn super::card::TargetCards, &CardSet),
 ) -> Result<Vec<Pending>, Refusal> {
-    let row = fusion_row(request, cards, docs)?;
+    let row = cards.fusion_row(request, docs)?;
     let named: Vec<ChainMember> = members
         .iter()
         .map(|m| ChainMember {
@@ -156,6 +125,7 @@ pub(super) fn expand(
                 kernel: member.name.clone(),
                 cells_in: vec![],
                 cells_out: vec![],
+                space: StageSpace::Samples,
                 team: None,
             },
             cells: vec![],
@@ -165,7 +135,7 @@ pub(super) fn expand(
                 .map(|plane| PlaneRecord {
                     name: plane.name,
                     dtype: plane.dtype.to_string(),
-                    per_lane: plane.per_lane,
+                    size: plane.size,
                     layout: Some("plane_major".into()),
                     keys: None,
                     per_target: None,
@@ -234,7 +204,7 @@ mod tests {
         let first = write(ctx, "y", op(ctx, "exp", &[read(ctx, "x")]));
         let second = write(ctx, "z", op(ctx, "exp", &[read(ctx, "y")]));
         let request = KernelRequest::from_json(&format!(
-            r#"{{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Chain": [{{"name": "a", "sinks": [{first}], "declared": [], "exempt": []}}, {{"name": "b", "sinks": [{second}], "declared": [], "exempt": []}}]}}, "facts": {{"Host": "{{}}"}}}}"#
+            r#"{{"name": "k", "precision": "Float64", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Chain": [{{"name": "a", "sinks": [{first}], "declared": [], "exempt": []}}, {{"name": "b", "sinks": [{second}], "declared": [], "exempt": []}}]}}}}"#
         ))
         .unwrap();
         let RequestBody::Chain(bodies) = &request.body else {

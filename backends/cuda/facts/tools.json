@@ -1,4 +1,22 @@
 {
+  "passed_variables": [
+    "PATH",
+    "DEVELOPER_DIR",
+    "SDKROOT",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "LIBRARY_PATH",
+    "COMPILER_PATH",
+    "GCC_EXEC_PREFIX",
+    "CCC_OVERRIDE_OPTIONS",
+    "CCC_ADD_ARGS",
+    "SOURCE_DATE_EPOCH",
+    "NVCC_PREPEND_FLAGS",
+    "NVCC_APPEND_FLAGS"
+  ],
   "tools": {
     "compiler": {
       "rules": [
@@ -28,7 +46,6 @@
   },
   "process_env": {
     "strip_flags": {"vars": ["NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS"], "flags": ["-ccbin", "--compiler-bindir"]},
-    "remove": ["NVCC_CCBIN"],
     "path_prepend": ["compiler"],
     "root_of": {"CUDA_PATH": "compiler"}
   },
@@ -65,9 +82,11 @@
   "runtime_compile": {
     "replaces": "compiler",
     "libraries": ["libnvrtc.so", "libnvrtc.so.12"],
+    "library_folders": ["../nvidia/*/lib"],
+    "install_hint": "the cuda12 and cuda13 extras of raptor-hawk bring nvidia-cuda-nvrtc",
     "ok_status": 0,
     "include": {
-      "cccl": {"marker": "cuda/std/version", "beside": ["../include", "../include/cccl", "../../include", "../../include/cccl", "../../../include", "../../../include/cccl"]}
+      "cccl": {"marker": "cuda/std/version", "beside": ["../include", "../include/cccl", "../../include", "../../include/cccl", "../../../include", "../../../include/cccl", "../../cuda_cccl/include"]}
     },
     "force": {"env": "HAWK_DEVICE_COMPILER", "tool": "nvcc", "runtime": "nvrtc"},
     "calls": {

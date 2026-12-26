@@ -8,8 +8,8 @@ use crate::run;
 use crate::runtime::Runtime;
 use crate::store;
 use crate::wire;
-use rcore::json::J;
-use rcore::sha256;
+use codec::json::J;
+use codec::sha256;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,9 @@ pub struct Toolkit {
     pub(crate) spec: J,
     /// The header trees the AERIE embeds.
     pub(crate) trees: Vec<HeaderTree>,
+    /// The digest of each tree of `trees`, in the same order, computed once when the toolkit is made: a machine answer and a build
+    /// key state them on every call.
+    digests: Vec<String>,
     /// The environment the discovery and the tools run in.
     pub(crate) env: Env,
     /// Why the library this toolkit belongs to cannot run a target on any machine, when its build left the runtime out.
@@ -28,6 +31,9 @@ pub struct Toolkit {
     probes: Vec<(&'static str, Probe)>,
     /// The grammars the backend registered, by name.
     grammars: Vec<(&'static str, Grammar)>,
+    /// The identity of the library this toolkit belongs to: the first term of every slot key, so no library is served another's
+    /// build.
+    library: Option<String>,
     /// The digest naming the machine's processor that a witness key carries, when the backend registered one.
     identity: Option<fn() -> String>,
     /// What the tools of this toolkit answered when asked who they are; `reset` forgets it.
@@ -45,10 +51,12 @@ impl Toolkit {
         Ok(Toolkit {
             spec,
             trees: trees.to_vec(),
+            digests: trees.iter().map(HeaderTree::digest).collect(),
             env,
             runtime_absent: None,
             probes: vec![],
             grammars: vec![],
+            library: None,
             identity: None,
             answers: Answers::default(),
         })
@@ -60,6 +68,23 @@ impl Toolkit {
     pub fn with_probe(mut self, name: &'static str, probe: Probe) -> Self {
         self.probes.push((name, probe));
         self
+    }
+
+    /// States the identity of the library this toolkit belongs to (its build's `identity.txt`): every slot key begins with it.
+    #[must_use]
+    pub fn with_library(mut self, identity: impl Into<String>) -> Self {
+        self.library = Some(identity.into());
+        self
+    }
+
+    /// The identity of the library, the first term of a slot key.
+    ///
+    /// # Errors
+    /// Refuses a toolkit whose library stated none: a slot key names the library that builds it.
+    pub(crate) fn library_identity(&self) -> Done<&str> {
+        self.library.as_deref().ok_or_else(|| {
+            Refusal::bad("the toolkit states no library identity: a stored build is keyed by the library that builds it")
+        })
     }
 
     /// Registers the function that digests the machine's processor; a witness key carries the digest, so one processor's verdict is
@@ -124,25 +149,14 @@ impl Toolkit {
     pub fn machine(&self, ask: &str) -> Done<String> {
         let ask = wire::parse("the machine ask", ask)?;
         let env = self.env.fresh();
-        let found = discover::find(
-            &self.spec,
-            &env,
-            ask.get("root").and_then(J::str).map(Path::new),
-            &self.answers,
-            &self.grammars,
-        )?;
+        let found = discover::find(&self.spec, &env, &self.answers, &self.grammars)?;
         let (runtime, absent) = self.runtime_for(&found)?;
-        let tools = J::Obj(
-            found
-                .tools
-                .iter()
-                .map(|(n, t)| (n.clone(), discover::stated(t)))
-                .collect(),
-        );
+        let tools = stated_tools(&found);
         let headers = J::Obj(
             self.trees
                 .iter()
-                .map(|t| (t.name.to_string(), wire::s(&t.digest())))
+                .zip(&self.digests)
+                .map(|(t, digest)| (t.name.to_string().into(), wire::s(digest)))
                 .collect(),
         );
         let mut stated = vec![("tools", tools), ("headers", headers)];
@@ -183,8 +197,9 @@ impl Toolkit {
         let terms = wire::texts(&ask, "key_terms", "the machine ask")?;
         let key = sha256::hex(
             format!(
-                "toolkit.machine/3\0{}\0{}",
+                "toolkit.machine/4\0{}\0{}\0{}",
                 wire::render(&stated),
+                found.environment,
                 terms.join("\0")
             )
             .as_bytes(),
@@ -208,18 +223,33 @@ impl Toolkit {
         ])))
     }
 
+    /// The tools of the machine alone, as a machine answer states them: `{"stated": {"tools": ...}, "tools_absent": <reason> |
+    /// null}`. It runs the discovery `machine` begins with and nothing else: no probe, no header digest, no key. A caller that
+    /// needs only the tools (a default that depends on the compiler) asks this, so one machine ask costs one machine run.
+    ///
+    /// # Errors
+    /// Refuses a malformed table.
+    pub fn found(&self) -> Done<String> {
+        let found = discover::find(&self.spec, &self.env.fresh(), &self.answers, &self.grammars)?;
+        let (_, absent) = self.runtime_for(&found)?;
+        Ok(wire::render(&wire::obj(vec![
+            ("stated", wire::obj(vec![("tools", stated_tools(&found))])),
+            ("tools_absent", absent.map_or(J::Null, |r| wire::s(&r))),
+        ])))
+    }
+
+    /// The digest of the embedded header tree `name`, none when the library embeds no tree of that name.
+    pub(crate) fn tree_digest(&self, name: &str) -> Option<&str> {
+        let at = self.trees.iter().position(|t| t.name == name)?;
+        self.digests.get(at).map(String::as_str)
+    }
+
     /// The path of the tool `name` of the table, found by the same rules as `machine`.
     ///
     /// # Errors
     /// Refuses a malformed table, and a tool the machine does not have, with the reason `machine` gives for its absence.
     pub fn tool_path(&self, name: &str) -> Done<PathBuf> {
-        let found = discover::find(
-            &self.spec,
-            &self.env.fresh(),
-            None,
-            &self.answers,
-            &self.grammars,
-        )?;
+        let found = discover::find(&self.spec, &self.env.fresh(), &self.answers, &self.grammars)?;
         found
             .tool(name)
             .map(|tool| tool.path.clone())
@@ -259,8 +289,12 @@ impl Toolkit {
             return Ok((Some(runtime), machine.absent.clone()));
         }
         let libraries = wire::texts(spec, "libraries", "runtime_compile")?.join(", ");
-        let own =
-            format!("{why}; and no runtime compile library loads for {name}: tried {libraries}");
+        let folders = wire::texts(spec, "library_folders", "runtime_compile")?.join(", ");
+        let hint = wire::text(spec, "install_hint", "runtime_compile")?;
+        let own = format!(
+            "{why}; and no runtime compile library loads for {name}: tried {libraries} in {folders} (beside this library) \
+             and on the loader path; {hint}"
+        );
         Ok((
             None,
             Some(
@@ -296,7 +330,7 @@ impl Toolkit {
     }
 
     /// The counters of this process (`op` `"stats"`: `{"hits", "misses", "tool_runs", "damaged"}`) or their reset (`op` `"reset"`, which
-    /// also forgets the tool probes this toolkit memoised; the slots on disk stay). `root` is the store's root, unused by both ops today and
+    /// also forgets the tool probes this toolkit memoised). `root` is the store's root, unused by both ops today and
     /// part of the door's shape for ops that read it.
     ///
     /// # Errors
@@ -324,14 +358,8 @@ impl Toolkit {
     }
 
     /// The tools of the table, found, or the refusal that names what is missing.
-    pub(crate) fn tools(&self, root: Option<&Path>) -> Done<Machine> {
-        let machine = discover::find(
-            &self.spec,
-            &self.env.fresh(),
-            root,
-            &self.answers,
-            &self.grammars,
-        )?;
+    pub(crate) fn tools(&self) -> Done<Machine> {
+        let machine = discover::find(&self.spec, &self.env.fresh(), &self.answers, &self.grammars)?;
         match &machine.absent {
             Some(reason) => Err(Refusal::new(
                 crate::refusal::Kind::ToolAbsent,
@@ -447,6 +475,17 @@ fn runtime_stated(runtime: &Runtime) -> Done<J> {
     ]))
 }
 
+/// The record of each tool the discovery found, by name.
+fn stated_tools(found: &Machine) -> J {
+    J::Obj(
+        found
+            .tools
+            .iter()
+            .map(|(n, t)| (n.clone().into(), discover::stated(t)))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,7 +494,9 @@ mod tests {
     /// A tool table with a `jobs` limit, with the environment `pairs`: the fixture `tests/data/limits_table.json`.
     fn host_toolkit(pairs: &[(&str, &str)]) -> Toolkit {
         let table = include_str!("../tests/data/limits_table.json");
-        Toolkit::new(table, &[], Env::from_pairs(pairs)).unwrap()
+        Toolkit::new(table, &[], Env::from_pairs(pairs))
+            .unwrap()
+            .with_library("the library under test")
     }
 
     /// Oracle: the fixture table's `jobs` limit states a default of 2 and the variable `HAWK_COMPILE_JOBS`.
@@ -469,14 +510,52 @@ mod tests {
         assert_eq!(none.limit("jobs", 99).unwrap(), 0);
     }
 
+    /// The tools alone are one discovery: no probe runs for them, and what they state is what the machine answer states.
+    #[test]
+    fn the_tools_alone_run_no_probe_and_state_what_the_machine_states() {
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        #[allow(clippy::unnecessary_wraps, reason = "the signature of a probe")]
+        fn counted(_: &crate::registry::ProbeInput<'_>) -> Done<crate::registry::ProbeAnswer> {
+            ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(crate::registry::ProbeAnswer {
+                facts: wire::obj(vec![]),
+                blocked: None,
+            })
+        }
+        let toolkit = host_toolkit(&[]).with_probe("counted", counted);
+        let tools = wire::parse("tools", &toolkit.found().unwrap()).unwrap();
+        assert_eq!(ASKED.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let machine = wire::parse(
+            "machine",
+            &toolkit
+                .machine(r#"{"counted": true, "key_terms": []}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ASKED.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let shown = |answer: &J| {
+            let tools = answer.get("stated").and_then(|s| s.get("tools"));
+            (
+                tools.map(wire::render),
+                answer.get("tools_absent").map(wire::render),
+            )
+        };
+        assert_eq!(shown(&tools), shown(&machine));
+    }
+
     #[test]
     fn a_grammar_nobody_registered_is_refused_naming_the_registered_ones() {
         fn nothing(_: &str, _: &[u8]) -> J {
             wire::obj(vec![])
         }
-        let toolkit = Toolkit::new(r#"{"tools":{}}"#, &[], Env::from_pairs(&[]))
-            .unwrap()
-            .with_grammar("known", nothing);
+        let toolkit = Toolkit::new(
+            r#"{"passed_variables":["PATH"],"tools":{}}"#,
+            &[],
+            Env::from_pairs(&[]),
+        )
+        .unwrap()
+        .with_library("the library under test")
+        .with_grammar("known", nothing);
         assert_eq!(wire::render(&toolkit.figures(None, "", &[]).unwrap()), "{}");
         assert!(toolkit.figures(Some("known"), "", &[]).is_ok());
         let why = toolkit.figures(Some("nope"), "", &[]).unwrap_err();

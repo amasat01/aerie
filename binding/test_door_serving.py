@@ -73,8 +73,8 @@ def run(done, raises, not_run, backends):
     facts = o.library_info(library)
     assert facts["name"] == "cpu" and facts["device_type"] == 1, facts
     states = host.ctx_info()
-    assert (facts["abi_major"], facts["abi_minor"]) == (states["abi_major"], states["abi_minor"])
-    assert set(facts) == {"name", "abi_major", "abi_minor", "device_type"}, facts
+    assert facts["abi_major"] == states["abi_major"]
+    assert set(facts) == {"name", "abi_major", "device_type"}, facts
     done.append("library_info: the cpu library states its name, device type and door version")
     error = raises(o.BadRequest, lambda: o.door_serving([], None), "door_serving: no library given")
     assert str(error) == "no library serves host memory: no library was given", str(error)

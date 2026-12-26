@@ -12,7 +12,9 @@ fn a_damaged_build_product_is_counted_and_built_again() {
         ("FAKE_CXX", fake.to_str().unwrap()),
         ("PATH", "/bin:/usr/bin"),
     ]);
-    let tk = Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env).unwrap();
+    let tk = Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env)
+        .unwrap()
+        .with_library("the library under test");
     let count = |key: &str| member(&tk.state("stats", &dir).unwrap(), key).int();
     tk.state("reset", &dir).unwrap();
     let store = dir.join("s");

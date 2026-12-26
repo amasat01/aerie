@@ -5,9 +5,8 @@
 use crate::backend::{unserved, Backend};
 use crate::facts::{self, CardSet, Failed};
 use crate::lower::unit_meta::image_symbols;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, Refusal};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, Refusal};
 use std::path::Path;
 use toolkit::Toolkit;
 
@@ -36,7 +35,7 @@ pub fn parse(what: &str, source: &str) -> Result<Json, toolkit::Refusal> {
 /// Refuses an ask that is not JSON, names another target, or states an option the target does not declare.
 pub fn machine<B: Backend>(backend: &B, ask: &str) -> Result<String, toolkit::Refusal> {
     let ask = parse("the machine ask", ask)?;
-    let wanted = backend.target_name();
+    let wanted = backend.target_id();
     if text(&ask, "target") != Some(wanted) {
         return Err(refuse(
             unserved(backend, text(&ask, "target").unwrap_or("")).reason,
@@ -66,7 +65,7 @@ pub fn machine<B: Backend>(backend: &B, ask: &str) -> Result<String, toolkit::Re
             .map(|(option, ask)| (*option, toolkit.ask_from_env(ask)))
             .collect::<Vec<_>>(),
     );
-    let (level, options) = resolved_ask(backend, toolkit, &ask, level, options)?;
+    let (level, options) = resolved_ask(backend, toolkit, level, options)?;
     known_level(backend, toolkit, &level, from_env)?;
     let level = level.as_str();
     let terms = vec![
@@ -74,7 +73,7 @@ pub fn machine<B: Backend>(backend: &B, ask: &str) -> Result<String, toolkit::Re
         Json::Str(format!("opt_level:{level}")),
         Json::Str(format!("options:{}", options.to_text())),
     ];
-    let tool_ask = tool_ask(backend, &ask, &options, terms);
+    let tool_ask = tool_ask(backend, &ask, &options, terms)?;
     let answer = toolkit.machine(&tool_ask.to_text())?;
     let Json::Obj(mut parts) = parse("the toolkit's machine answer", &answer)? else {
         return Err(refuse("the toolkit's machine answer is not an object"));
@@ -101,8 +100,7 @@ fn known_level<B: Backend>(
     level: &str,
     from_env: bool,
 ) -> Result<(), toolkit::Refusal> {
-    let dir = facts::facts_dir(None).map_err(refuse)?;
-    let cards = CardSet::new(&dir, &[], backend.card_names());
+    let cards = CardSet::new(backend.documents());
     let known = backend
         .opt_levels(&cards)
         .map_err(|why| refuse(why.refusal().reason))?;
@@ -120,17 +118,30 @@ fn known_level<B: Backend>(
 
 /// The ask the toolkit answers: the key's `terms` beyond what the machine states, the cache root with the reserved names, and the
 /// members the backend adds for the probes it registered.
-pub fn tool_ask<B: Backend>(backend: &B, ask: &Json, options: &Json, terms: Vec<Json>) -> Json {
+///
+/// # Errors
+/// The writer door's refusal of the library's writer record, or a record without its unit's include lines.
+pub fn tool_ask<B: Backend>(
+    backend: &B,
+    ask: &Json,
+    options: &Json,
+    terms: Vec<Json>,
+) -> Result<Json, toolkit::Refusal> {
     let mut members = vec![("key_terms".to_string(), Json::Arr(terms))];
     if let Some(root) = text(ask, "root") {
         members.push(("root".into(), Json::Str(root.into())));
-        if let Some(prelude) = backend.reserved_names_prelude() {
+        if backend.reserved_names_from_unit_includes() {
+            let writer = backend.writer().facts().map_err(|why| refuse(why.reason))?;
+            let prelude = writer
+                .get("unit_includes")
+                .and_then(Json::str)
+                .ok_or_else(|| refuse("the writer record states no unit_includes"))?;
             let record = Json::Obj(vec![("prelude".into(), Json::Str(prelude.into()))]);
             members.push(("reserved_names".into(), record));
         }
     }
     members.extend(backend.machine_ask(options));
-    Json::Obj(members)
+    Ok(Json::Obj(members))
 }
 
 /// The level and the options of an ask with the defaults the library's documents state put in, so that a build asked for nothing
@@ -140,12 +151,10 @@ pub fn tool_ask<B: Backend>(backend: &B, ask: &Json, options: &Json, terms: Vec<
 fn resolved_ask<B: Backend>(
     backend: &B,
     toolkit: &Toolkit,
-    ask: &Json,
     level: String,
     options: Json,
 ) -> Result<(String, Json), toolkit::Refusal> {
-    let dir = facts::facts_dir(None).map_err(refuse)?;
-    let cards = CardSet::new(&dir, &[], backend.card_names());
+    let cards = CardSet::new(backend.documents());
     let failed = |why: Failed| refuse(why.refusal().reason);
     let level = if level.is_empty() {
         backend.default_opt_level(&cards).map_err(failed)?
@@ -155,7 +164,7 @@ fn resolved_ask<B: Backend>(
     let Json::Obj(mut members) = options else {
         return Ok((level, options));
     };
-    let added = backend.default_options(&cards, toolkit, ask, &Json::Obj(members.clone()))?;
+    let added = backend.default_options(&cards, toolkit, &Json::Obj(members.clone()))?;
     members.extend(added);
     Ok((level, in_name_order(Json::Obj(members))))
 }
@@ -221,51 +230,38 @@ pub fn text_in<'a>(members: &'a [(String, Json)], key: &str) -> Option<&'a str> 
 /// # Errors
 /// Refuses a machine answer that states nothing usable, or the facts question the cards cannot answer.
 pub fn facts_for<B: Backend>(backend: &B, machine: &Json) -> Result<String, Failed> {
-    let dir = facts::facts_dir(None).map_err(Failed::Card)?;
-    let cards = CardSet::new(&dir, &[], backend.card_names());
+    let cards = CardSet::new(backend.documents());
     let (identity, stated) = backend.stated_machine(&cards, machine)?;
-    let (record, docs) = facts::split_stated(&stated)?;
+    let record = facts::stated_record(&stated)?;
     facts::answer(
-        &dir,
         backend,
         &identity,
-        &docs,
         &backend.probe(),
         &backend.read_stated(&record)?,
     )
 }
 
-/// The request of a lowering with its facts: a request that states `facts` (the replay tools, recorded corpora) is lowered as it
-/// is, its `machine` member dropped; one that states `machine` for the library's target gets the facts answer derived from it;
-/// one that states neither is refused by name.
+/// The request of a lowering and the library's facts answer for its target, which is no member of the request: the answer is
+/// derived from the request's `machine` (the answer of the library's own machine entry, which the request keeps and the answer
+/// hands on into the build asks), and the library states in the request what that machine adds.
 ///
 /// # Errors
-/// Refuses a request that is not JSON, states neither member, or whose machine has no answer for the library's target.
-pub fn with_facts<B: Backend>(backend: &B, request: &str) -> Result<String, Refusal> {
+/// Refuses a request that is not a JSON object or states no `machine`, and a machine answer the facts cannot be derived from.
+pub fn with_facts<B: Backend>(backend: &B, request: &str) -> Result<(String, String), Refusal> {
     let mut json = Contract::parse(request)?.0;
     let Json::Obj(parts) = &mut json else {
-        return Ok(request.into());
+        return Err(bad("lower: the request is not a JSON object"));
     };
     let machine = parts
         .iter()
-        .position(|(k, _)| k == "machine")
-        .map(|at| parts.remove(at).1);
-    if parts.iter().any(|(k, _)| k == "facts") {
-        return Ok(json.to_text());
-    }
-    let Some(machine) = machine else {
-        return Err(bad("lower: the request states neither `machine` (the answer of the library's machine) nor `facts`"));
-    };
-    let target = format!("{:?}", backend.target());
-    let own = machine.get(&target).ok_or_else(|| {
-        bad(format!(
-            "lower: the request's `machine` has no answer for the target {target}"
-        ))
-    })?;
-    let answer = facts_for(backend, own).map_err(Failed::refusal)?;
-    backend.with_facts_request(own, &answer, parts)?;
-    parts.push(("facts".into(), Json::Obj(vec![(target, Json::Str(answer))])));
-    Ok(json.to_text())
+        .find(|(k, _)| k == "machine")
+        .map(|(_, machine)| machine.clone())
+        .ok_or_else(|| {
+            bad("lower: the request states no `machine` (the answer of the library's machine)")
+        })?;
+    let answer = facts_for(backend, &machine).map_err(Failed::refusal)?;
+    backend.with_facts_request(&machine, &answer, parts)?;
+    Ok((json.to_text(), answer))
 }
 
 /// The strings of a JSON list.
@@ -278,26 +274,30 @@ pub fn strings(j: Option<&Json>) -> Vec<String> {
     })
 }
 
-/// Builds one unit: `{"name", "text", "machine", "defines"?}` in; the toolkit's answer out with what a caller publishes and links
-/// from it: `artifact` (the object's file name), `source` (the source's), `format`, `seconds`, `files` (name to path) and
-/// `link_recipe`, the opaque instructions the link needs, which the caller hands back untouched in `parts`. The build itself is the
-/// backend's ([`Backend::build_unit`]).
+/// Builds one unit from the ask the merge made for it: `{"name", "text", "machine", "defines"?}` and the members the merge states
+/// besides (`key`, `meta`, `opt_level`, `block`), which the build does not read: `machine` is the text of the library's machine
+/// answer, `defines` the list the compile gets. The answer is the toolkit's with what a caller publishes and links from it:
+/// `artifact` (the object's file name), `source` (the source's), `format`, `seconds`, `files` (name to path) and `link_recipe`, the
+/// opaque instructions the link needs, which the caller hands back untouched in `parts`. The build itself is the backend's
+/// ([`Backend::build_unit`]).
 ///
 /// # Errors
-/// Refuses a request without a machine, a machine for another target, and what the tool side refuses.
+/// Refuses an ask without a machine or whose machine is not the text of an answer, a machine for another target, and what the
+/// tool side refuses.
 pub fn build<B: Backend>(
     backend: &B,
     request: &str,
     root: &Path,
 ) -> Result<String, toolkit::Refusal> {
     let req = parse("the build request", request)?;
-    let machine = req
-        .get("machine")
-        .ok_or_else(|| refuse("build: the request carries no `machine`"))?;
-    if let Some(reason) = text(machine, "tools_absent") {
+    let machine = text(&req, "machine").ok_or_else(|| {
+        refuse("build: the request carries no `machine` (the text of the machine answer)")
+    })?;
+    let machine = parse("the build request's machine", machine)?;
+    if let Some(reason) = text(&machine, "tools_absent") {
         return Err(toolkit::Refusal::new(toolkit::Kind::ToolAbsent, reason));
     }
-    backend.build_unit(&req, machine, root)
+    backend.build_unit(&req, &machine, root)
 }
 
 /// Links the library `name` of a set: `parts` are the build answers as given, `set_text` the text of the set. The link is the
@@ -360,7 +360,10 @@ pub fn link_parts<B: Backend>(
             ("key".into(), key),
         ]));
     }
-    let images_alone = image_recipe.filter(|_| backend.target() == Target::Device);
+    // a writer whose every unit is a loadable module of its own links its images alone when no part holds a host object
+    let writer = backend.writer().facts().map_err(|why| refuse(why.reason))?;
+    let unit_image = writer.get("unit_image") == Some(&Json::Bool(true));
+    let images_alone = image_recipe.filter(|_| unit_image);
     let recipe = host_recipe
         .or(images_alone)
         .ok_or_else(|| refuse("link: no part holds a host object"))?;

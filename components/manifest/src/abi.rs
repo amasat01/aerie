@@ -1,94 +1,162 @@
-//! The C face of the crate: three functions the binding's loader answers with. Each writes its text as the door's text calls do:
-//! the text and a NUL into `buf` when `cap` holds `len + 1` bytes, else only `len` is set and the status is [`TRUNC`]. The
-//! status is [`OK`] with the answer as the text, or [`REFUSED`] with the refusal sentence as the text.
-use std::ffi::{c_char, c_int, CStr};
+//! The C face of the crate: the functions the binding's loader answers its entries without a library with, each in the form
+//! and protocol of a table member that writes a reply (`contract/aerie.h`): the status is returned; a reply of another size is
+//! not written and is a bad argument; the answer, or the refusal's sentence without its step, is written once into bytes the
+//! reply keeps until [`omf_release`]. A text that is not UTF-8 is a bad argument; a refusal of the manifest is `RX_REFUSED`
+//! with the code `bad_request` (a text the manifest will not take).
+use std::ffi::{c_char, CStr};
 
 use crate::{roster, target};
 
-/// The door's status for an answer that was written.
-const OK: c_int = 0;
-/// The door's status for a refusal; the text is its sentence.
-const REFUSED: c_int = 1;
-/// The door's status for a buffer that is too small; `len` holds the size needed.
-const TRUNC: c_int = 3;
+pub use aerie_record::abi::ObReply;
 
-/// The text of the C string `text`, or the refusal that it is not UTF-8.
+/// The door's status for an answer.
+const OK: i32 = 0;
+/// The door's status for a refusal of a well-formed call.
+const REFUSED: i32 = 1;
+/// The door's status for a call that breaks the door's form.
+const BADARG: i32 = 2;
+
+/// The text of the C string `text`.
 ///
 /// # Safety
-/// `text` is a NUL-terminated string that stays valid for the call.
-unsafe fn read<'a>(text: *const c_char) -> Result<&'a str, String> {
-    CStr::from_ptr(text)
+/// `text` is NULL or a NUL-terminated string that stays valid for the call.
+unsafe fn read<'a>(text: *const c_char, what: &str) -> Result<&'a str, (i32, String)> {
+    if text.is_null() {
+        return Err((BADARG, format!("{what} is missing")));
+    }
+    // SAFETY: as the caller states.
+    unsafe { CStr::from_ptr(text) }
         .to_str()
-        .map_err(|_| "an argument is not UTF-8 text".to_string())
+        .map_err(|_| (BADARG, format!("{what} is not UTF-8")))
 }
 
-/// Writes `answer` into the caller's buffer by the text protocol and returns the status.
+/// Writes the answer or the refusal into `reply` and returns the status.
 ///
 /// # Safety
-/// `buf` holds `cap` bytes (or is null when `cap` is 0) and `len` is a valid pointer.
-unsafe fn write(
-    answer: Result<String, String>,
-    buf: *mut c_char,
-    cap: usize,
-    len: *mut usize,
-) -> c_int {
-    let (text, status) = match answer {
-        Ok(text) => (text, OK),
-        Err(text) => (text, REFUSED),
+/// `reply` is NULL or points at a reply the caller owns for the call.
+unsafe fn write(reply: *mut ObReply, answer: Result<String, (i32, String)>) -> i32 {
+    // SAFETY: as the caller states.
+    let Some(reply) = (unsafe { reply.as_mut() }) else {
+        return BADARG;
     };
-    *len = text.len();
-    if cap < text.len() + 1 {
-        return TRUNC;
+    if reply.struct_size as usize != std::mem::size_of::<ObReply>() {
+        return BADARG;
     }
-    std::ptr::copy_nonoverlapping(text.as_ptr().cast::<c_char>(), buf, text.len());
-    *buf.add(text.len()) = 0;
+    let (status, code, text) = match answer {
+        Ok(text) => (OK, c"", text),
+        Err((REFUSED, text)) => (REFUSED, c"bad_request", text),
+        Err((status, text)) => (status, c"", text),
+    };
+    let mut bytes = text.into_bytes();
+    reply.len = bytes.len();
+    reply.part_lens = [bytes.len(), 0, 0, 0];
+    bytes.push(0);
+    let kept = Box::into_raw(bytes.into_boxed_slice());
+    reply.n_parts = 1;
+    reply.code = code.as_ptr();
+    reply.text = kept.cast::<c_char>();
+    reply.keep = kept.cast();
     status
+}
+
+/// A refusal of the manifest: the sentence is the message.
+fn refused(sentence: String) -> (i32, String) {
+    (REFUSED, sentence)
+}
+
+/// Frees the bytes a reply of this face holds.
+///
+/// # Safety
+/// `reply` is NULL or a reply one of the functions below wrote and nobody released.
+#[no_mangle]
+pub unsafe extern "C" fn omf_release(reply: *mut ObReply) {
+    // SAFETY: as the caller states.
+    let Some(reply) = (unsafe { reply.as_mut() }) else {
+        return;
+    };
+    if !reply.keep.is_null() {
+        let kept = std::ptr::slice_from_raw_parts_mut(reply.keep.cast::<u8>(), reply.len + 1);
+        // SAFETY: `keep` is the boxed slice of `len + 1` bytes `write` made, released once.
+        drop(unsafe { Box::from_raw(kept) });
+        reply.keep = std::ptr::null_mut();
+        reply.text = std::ptr::null();
+    }
 }
 
 /// The canonical spelling of the target name `name` ([`target::canonical`]).
 ///
 /// # Safety
-/// `name` is a NUL-terminated string; `buf` holds `cap` bytes; `len` is valid.
+/// `name` is NULL or NUL-terminated; `reply` is NULL or a reply the caller owns.
 #[no_mangle]
-pub unsafe extern "C" fn omf_target_id(
-    name: *const c_char,
-    buf: *mut c_char,
-    cap: usize,
-    len: *mut usize,
-) -> c_int {
-    write(read(name).and_then(target::canonical), buf, cap, len)
+pub unsafe extern "C" fn omf_target_id(name: *const c_char, reply: *mut ObReply) -> i32 {
+    // SAFETY: as the caller states.
+    unsafe {
+        write(
+            reply,
+            read(name, "name").and_then(|n| target::canonical(n).map_err(refused)),
+        )
+    }
 }
 
 /// The roster of a JSON list of folders ([`roster::of_folders`]).
 ///
 /// # Safety
-/// `folders` is a NUL-terminated string; `buf` holds `cap` bytes; `len` is valid.
+/// `folders` is NULL or NUL-terminated; `reply` is NULL or a reply the caller owns.
 #[no_mangle]
-pub unsafe extern "C" fn omf_roster(
-    folders: *const c_char,
-    buf: *mut c_char,
-    cap: usize,
-    len: *mut usize,
-) -> c_int {
-    write(read(folders).and_then(roster::of_folders), buf, cap, len)
+pub unsafe extern "C" fn omf_roster(folders: *const c_char, reply: *mut ObReply) -> i32 {
+    // SAFETY: as the caller states.
+    unsafe {
+        write(
+            reply,
+            read(folders, "folders").and_then(|f| roster::of_folders(f).map_err(refused)),
+        )
+    }
 }
 
-/// The AERIE that serves a target, over a roster ([`roster::serving`]).
+/// The backend that serves a target, over a roster ([`roster::serving`]).
 ///
 /// # Safety
-/// `roster` and `target` are NUL-terminated strings; `buf` holds `cap` bytes; `len` is valid.
+/// `roster` and `target` are NULL or NUL-terminated; `reply` is NULL or a reply the caller owns.
 #[no_mangle]
 pub unsafe extern "C" fn omf_serving(
     roster: *const c_char,
     target: *const c_char,
-    buf: *mut c_char,
-    cap: usize,
-    len: *mut usize,
-) -> c_int {
-    write(
-        read(roster).and_then(|r| read(target).and_then(|t| roster::serving(r, t))),
-        buf,
-        cap,
-        len,
-    )
+    reply: *mut ObReply,
+) -> i32 {
+    // SAFETY: as the caller states.
+    let answer =
+        unsafe { read(roster, "roster").and_then(|r| read(target, "target").map(|t| (r, t))) }
+            .and_then(|(r, t)| roster::serving(r, t).map_err(refused));
+    // SAFETY: as the caller states.
+    unsafe { write(reply, answer) }
+}
+
+/// The word a user reads for the backend named `name` ([`crate::target::shown`]).
+///
+/// # Safety
+/// `name` is NULL or NUL-terminated; `reply` is NULL or a reply the caller owns.
+#[no_mangle]
+pub unsafe extern "C" fn omf_shown(name: *const c_char, reply: *mut ObReply) -> i32 {
+    // SAFETY: as the caller states.
+    let answer = unsafe { read(name, "name") }.map(crate::target::shown);
+    // SAFETY: as the caller states.
+    unsafe { write(reply, answer) }
+}
+
+/// The name the manifest of the backend folder `folder` states ([`crate::manifest::read`]): the loader opens
+/// `libaerie_<name>` in that folder.
+///
+/// # Safety
+/// `folder` is NULL or NUL-terminated; `reply` is NULL or a reply the caller owns.
+#[no_mangle]
+pub unsafe extern "C" fn omf_name(folder: *const c_char, reply: *mut ObReply) -> i32 {
+    // SAFETY: as the caller states.
+    let answer = unsafe { read(folder, "folder") }.and_then(|f| {
+        let manifest = crate::manifest::read(std::path::Path::new(f)).map_err(refused)?;
+        let name = manifest.get("name").and_then(codec::json::J::str);
+        name.map(str::to_string)
+            .ok_or_else(|| refused(format!("{f}: the manifest states no name")))
+    });
+    // SAFETY: as the caller states.
+    unsafe { write(reply, answer) }
 }

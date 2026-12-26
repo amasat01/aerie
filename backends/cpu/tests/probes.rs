@@ -2,8 +2,8 @@
 //! declare with C linkage, a witness program built and run, its verdict kept in the store, and a witness that cannot be built.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::scratch;
-use rcore::json::J;
 use toolkit::{wire, Env, HeaderTree, Toolkit};
 
 const OWN: HeaderTree = HeaderTree {
@@ -13,7 +13,7 @@ const OWN: HeaderTree = HeaderTree {
 const WITNESS: &str = include_str!("data/gcc_masked_call.cpp");
 
 fn table() -> String {
-    r#"{"tools":{"compiler":{"rules":[{"path":"clang++"},{"path":"c++"},{"path":"g++"}]}},
+    r#"{"passed_variables":["PATH"],"tools":{"compiler":{"rules":[{"path":"clang++"},{"path":"c++"},{"path":"g++"}]}},
         "reserved_names":{"tool":"compiler","args":["-E","-P","-x","c++","-std=c++17","-I{include:own}","{source}"],
                           "system_headers":["cstdlib","cstdio","cstring","cmath","unistd.h"]}}"#
         .to_string()

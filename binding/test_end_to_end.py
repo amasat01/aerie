@@ -8,11 +8,14 @@ a device unit.
 """
 
 import ctypes
+import gc
 import json
 import os
 import subprocess
 import sys
 import tempfile
+
+import numpy as np
 
 LEAF = (
     "(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', '%s'), ('quantity', None), "
@@ -21,13 +24,17 @@ LEAF = (
 ADD = "(('kind', 'add'), ('literal', None))"
 ASSIGN = "(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'))"
 REQUEST = {
-    "v": 1,
     "name": "axpb",
-    "scalar": "Float64",
-    "targets": ["Host"],
+    "precision": "Float64",
+    "target": "host",
     "kind": {"guard": "Default", "active_set": False, "sink": "Plain"},
     "body": {"Plain": {"name": "axpb", "sinks": [3], "declared": [], "exempt": []}},
 }
+
+
+# The one backend a platform has no wheel for: the cuda wheel is built with a CUDA toolkit, on
+# Linux only (ci/wheels.py). Its folder may be absent there and nowhere else; cpu is never optional.
+NO_WHEEL = {"darwin": {"cuda"}}
 
 
 def library_of(folder):
@@ -59,16 +66,20 @@ class ManagedTensor(ctypes.Structure):
     ]
 
 
-def lanes(capsule, count):
-    """Return the float64 memory of a plane's DLPack capsule as a ctypes array of `count` lanes.
-
-    The array reads and writes the plane's own memory and is valid while the capsule is alive.
-    """
+def data_of(capsule):
+    """Return the address of the memory of a plane's DLPack capsule, valid while it is alive."""
     get = ctypes.pythonapi.PyCapsule_GetPointer
     get.restype = ctypes.c_void_p
     get.argtypes = [ctypes.py_object, ctypes.c_char_p]
-    tensor = ManagedTensor.from_address(get(capsule, b"dltensor_versioned"))
-    return (ctypes.c_double * count).from_address(tensor.data)
+    return ManagedTensor.from_address(get(capsule, b"dltensor_versioned")).data
+
+
+def samples(capsule, count):
+    """Return the float64 memory of a plane's DLPack capsule as a ctypes array of `count` samples.
+
+    The array reads and writes the plane's own memory and is valid while the capsule is alive.
+    """
+    return (ctypes.c_double * count).from_address(data_of(capsule))
 
 
 def run_through_runtime(o, lib, library, unit):
@@ -84,13 +95,13 @@ def run_through_runtime(o, lib, library, unit):
     # the unit's slots in its meta order: y (written), a, b
     planes = [door.plane_new([count], 2, 64, flags=o.EG_PLANE_ZERO) for _ in range(3)]
     capsules = [door.plane_dlpack(plane, (1, 0)) for plane in planes]
-    y_lanes, a_lanes, b_lanes = (lanes(capsule, count) for capsule in capsules)
+    y_samples, a_samples, b_samples = (samples(capsule, count) for capsule in capsules)
     for i in range(count):
-        a_lanes[i], b_lanes[i] = a_values[i], b_values[i]
+        a_samples[i], b_samples[i] = a_values[i], b_values[i]
     plan = door.plan_new(loaded, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, count)
     door.bind(plan, [0, 1, 2], planes)
     assert door.launch(plan) >= 1
-    assert list(y_lanes) == [a + b for a, b in zip(a_values, b_values)], list(y_lanes)
+    assert list(y_samples) == [a + b for a, b in zip(a_values, b_values)], list(y_samples)
 
     # an array that exports DLPack states its layout without being taken as a plane
     class Exporter:
@@ -104,14 +115,14 @@ def run_through_runtime(o, lib, library, unit):
     assert layout["device"][0] == 1 and layout["read_only"] is False, layout
     # a kernel that finishes nothing, takes no steps and picks no branch has no counter to read
     assert door.plan_counters(plan) == {"finished": None, "steps": None, "mix": ()}
-    # the same range in two even parts runs every lane once: the values are those of the whole range
+    # the same range in two even parts runs every sample once: the values of the whole range
     for i in range(count):
-        y_lanes[i] = 0.0
+        y_samples[i] = 0.0
     serial, compensated = o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED
     halves = door.plan_new(loaded, serial, compensated, count, split_evenly=2)
     door.bind(halves, [0, 1, 2], planes)
     assert door.launch(halves) >= 1
-    assert list(y_lanes) == [a + b for a, b in zip(a_values, b_values)], list(y_lanes)
+    assert list(y_samples) == [a + b for a, b in zip(a_values, b_values)], list(y_samples)
     try:
         door.plan_new(
             loaded, serial, compensated, count, part_base=[0], part_count=[count], split_evenly=2
@@ -120,6 +131,201 @@ def run_through_runtime(o, lib, library, unit):
         assert "two ways to partition" in str(two_ways)
     else:
         raise AssertionError("split_evenly beside part_base and part_count was accepted")
+    door.ctx_free()
+
+
+def run_over_caller_map(o, c, lib, machine, make_nodes, folder, done):
+    """Build y = a + b over a set of samples the caller lists and load it (a checked unit is not
+    refused), run it with every word in range, then with one word outside the samples.
+
+    The oracle is plain Python: a listed sample holds a + b, any other sample stays zero. The launch
+    with a word outside answers FAULT, and the reason names the unit and the word.
+    """
+    count = 8
+    root = tempfile.mkdtemp(prefix="aerie_map_")
+    cx, nodes, sinks = make_nodes()
+    kind = {"guard": "Default", "active_set": False, "samples": {"bits": 64, "prefix": False}}
+    request = {
+        **REQUEST,
+        "kind": {**kind, "sink": "Plain"},
+        "machine": machine,
+        "exports_block": False,
+    }
+    request["body"] = {"Plain": {**REQUEST["body"]["Plain"], "sinks": sinks}}
+    answer = json.loads(cx.backend_lower(lib, cx.dump(nodes), "", json.dumps(request)))
+    (unit,) = answer["units"]
+    names = [slot["name"] for slot in unit["meta"]["body"]["slots"]]
+    assert names.count("active_fault") == 1, names
+    roster = c.backend_roster(json.dumps([folder]))
+    plan = json.loads(c.backend_plan(roster, json.dumps(["host"])))
+    merged = json.loads(c.backend_merge(lib, json.dumps({"plan": plan, "answers": [answer]})))
+    builds = [
+        json.loads(c.backend_build(lib, json.dumps(b["ask"]), root)) for b in merged["builds"]
+    ]
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    linked = json.loads(
+        c.backend_link(lib, json.dumps(builds), json.dumps([merged]), f"libmap.{ext}", root)
+    )
+    door = o.Door(lib)
+    loaded = door.unit_load(
+        linked["library"], unit["meta"]["name"], bytes.fromhex(unit["meta"]["digest"])
+    )
+    # the caller binds every slot but the fault cells, which the door makes
+    bound = [at for at, name in enumerate(names) if name != "active_fault"]
+    values = {"a": [0.5 * i for i in range(count)], "b": [3.0 * i - 1.25 for i in range(count)]}
+
+    def launched(words, then=None):
+        planes, views = [], {}
+        for at in bound:
+            name = names[at]
+            if name == "active_map":
+                plane = door.plane_new([len(words)], 0, 64, flags=o.EG_PLANE_ZERO)
+            elif name == "active_count":
+                plane = door.plane_new([1], 1, 32, flags=o.EG_PLANE_ZERO)
+            else:
+                plane = door.plane_new([count], 2, 64, flags=o.EG_PLANE_ZERO)
+            views[name] = (plane, door.plane_dlpack(plane, (1, 0)))
+            planes.append(plane)
+        for name, (_, capsule) in views.items():
+            if name == "active_map":
+                (ctypes.c_int64 * len(words)).from_address(data_of(capsule))[:] = words
+            elif name == "active_count":
+                ctypes.c_uint32.from_address(data_of(capsule)).value = len(words)
+            elif name in values:
+                samples(capsule, count)[:] = values[name]
+        run = door.plan_new(loaded, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, count)
+        door.bind(run, bound, planes)
+        if then is not None:
+            # the bind checks the words it sees: a word written after it is for the generated read
+            (ctypes.c_int64 * len(words)).from_address(data_of(views["active_map"][1]))[:] = then
+        door.launch(run)
+        return list(samples(views["y"][1], count))
+
+    inside = launched([7, 5, 3, 1])
+    expected = [values["a"][i] + values["b"][i] if i in (7, 5, 3, 1) else 0.0 for i in range(count)]
+    assert inside == expected, (inside, expected)
+    done.append("end to end: a caller's map in range loads and runs as the unchecked build did")
+    try:
+        launched([7, 5, 3, 1], then=[7, 5, 99, 1])
+    except o.Fault as why:
+        reason = str(why)
+        assert unit["meta"]["name"] in reason, reason
+        assert "index map entry 99 names no sample of the plan's" in reason, reason
+        done.append("end to end: a word outside the samples answers FAULT: " + reason)
+    else:
+        raise AssertionError("a map word outside the samples was run")
+    door.ctx_free()
+
+
+def run_over_caller_map_on_card(o, c, cuda, answered, make_nodes, folder, done):
+    """Build y = a + b for the card over a set of samples the caller lists, in 32- and 64-bit map
+    words, and launch it on device 0 with every word in range, then with one word outside the
+    samples written after the bind.
+
+    The oracle is NumPy: a listed sample holds a + b, any other stays zero. A word outside the
+    samples answers FAULT naming the map's slot and the word; its sample is skipped and the other
+    listed samples are written.
+    """
+    count = 8
+    root = tempfile.mkdtemp(prefix="aerie_map_card_")
+    values = {"a": 0.5 * np.arange(count), "b": 3.0 * np.arange(count) - 1.25}
+    door = o.Door(cuda, device=0)
+
+    def on_card(array, code):
+        plane = door.plane_new(
+            list(array.shape), code, array.dtype.itemsize * 8, kind=o.EG_MEM_DEVICE
+        )
+        host = door.plane_wrap(array)
+        door.copy(host, plane)
+        door.plane_free(host)
+        return plane
+
+    for bits, word in ((32, np.int32), (64, np.int64)):
+        cx, nodes, sinks = make_nodes()
+        request = {
+            **REQUEST,
+            "target": "cuda",
+            "machine": answered,
+            "exports_block": False,
+            "kind": {
+                "guard": "Default",
+                "active_set": False,
+                "samples": {"bits": bits, "prefix": False},
+                "sink": "Plain",
+            },
+        }
+        request["body"] = {"Plain": {**REQUEST["body"]["Plain"], "sinks": sinks}}
+        answer = json.loads(cx.backend_lower(cuda, cx.dump(nodes), "", json.dumps(request)))
+        (unit,) = answer["units"]
+        names = [slot["name"] for slot in unit["meta"]["body"]["slots"]]
+        assert names.count("active_fault") == 1, names
+        roster = c.backend_roster(json.dumps([folder]))
+        plan = json.loads(c.backend_plan(roster, json.dumps(["cuda"])))
+        merged = json.loads(c.backend_merge(cuda, json.dumps({"plan": plan, "answers": [answer]})))
+        builds = [
+            json.loads(c.backend_build(cuda, json.dumps(b["ask"]), root)) for b in merged["builds"]
+        ]
+        linked = json.loads(
+            c.backend_link(cuda, json.dumps(builds), json.dumps([merged]), "libmap_card.so", root)
+        )
+        loaded = door.unit_load(
+            linked["library"], unit["meta"]["name"], bytes.fromhex(unit["meta"]["digest"])
+        )
+        # the caller binds every slot but the fault cells, which the door makes
+        bound = [at for at, name in enumerate(names) if name != "active_fault"]
+
+        def launched(words, then=None):
+            planes, views = [], {}
+            for at in bound:
+                name = names[at]
+                if name == "active_map":
+                    plane = on_card(np.array(words, dtype=word), 0)
+                elif name == "active_count":
+                    plane = on_card(np.array([len(words)], dtype=np.uint32), 1)
+                elif name in values:
+                    plane = on_card(values[name].copy(), 2)
+                else:
+                    plane = on_card(np.zeros(count), 2)
+                views[name] = plane
+                planes.append(plane)
+            run = door.plan_new(loaded, o.EG_STRUCTURE_DEVICE, o.EG_REDUCE_COMPENSATED, count)
+            door.bind(run, bound, planes)
+            if then is not None:
+                # the bind checks the words it sees; a word written after it meets the kernel read
+                host = door.plane_wrap(np.array(then, dtype=word))
+                door.copy(host, views["active_map"])
+                door.plane_free(host)
+            try:
+                door.launch(run)
+                fault = None
+            except o.Fault as why:
+                fault = str(why)
+            y = np.zeros(count)
+            host = door.plane_wrap(y)
+            door.copy(views["y"], host)
+            door.plane_free(host)
+            return y, fault
+
+        def expected(words):
+            listed = [w for w in words if 0 <= w < count]
+            return np.where(np.isin(np.arange(count), listed), values["a"] + values["b"], 0.0)
+
+        inside, fault = launched([7, 5, 3, 1])
+        assert fault is None and np.array_equal(inside, expected([7, 5, 3, 1])), (inside, fault)
+        done.append(f"end to end: a caller's {bits}-bit map in range runs on the card")
+        map_slot = names.index("active_map")
+        for stray in (99, -2):
+            words = [7, 5, stray, 1]
+            y, fault = launched([7, 5, 3, 1], then=words)
+            assert fault is not None, f"a {bits}-bit map word {stray} was run on the card"
+            assert unit["meta"]["name"] in fault, fault
+            assert f"slot {map_slot} ('active_map')" in fault, fault
+            assert f"index map entry {stray} names no sample of the plan's {count}" in fault, fault
+            assert np.array_equal(y, expected(words)), (y, expected(words))
+        done.append(
+            f"end to end: a {bits}-bit map word outside the samples on the card answers FAULT "
+            "naming the map's slot and the word; its sample is skipped, the others are written"
+        )
     door.ctx_free()
 
 
@@ -167,28 +373,117 @@ def raise_through_the_binding(o, c, lib, root, done, raises):
     [kernel] = json.loads(c.backend_raise(lib, json.dumps(asked)))["kernels"]
     assert kernel["name"] == "physics::band" and kernel["planes"], kernel
     reader = o.Ctx()
-    walk = reader.canonical(reader.load(kernel["ir"]), "()", None, "()")
+    walk = reader.canonical(reader.load(kernel["ir"]), "(IndexWidth(bits=32),)", None, "()")
     with open(os.path.join(tests, "expected", "digests.txt")) as recorded:
         expected = next(line.split()[2] for line in recorded if line.split()[1] == "band")
     assert reader.digest(walk) == expected, (reader.digest(walk), expected)
     done.append("end to end: raise gives the recorded digest of a C++ kernel")
     named = json.dumps({**asked, "cxx": "/usr/bin/c++"})
     e = raises(o.NotWritten, lambda: c.backend_raise(lib, named), "raise: a named compiler")
-    assert "names cxx" in str(e) and getattr(e, "code", None) == "bad_request", (e, e.code)
+    assert '"cxx" is not one of' in str(e) and getattr(e, "code", None) == "bad_request", (
+        e,
+        e.code,
+    )
     done.append("end to end: raise refuses a request that names a compiler, by name")
 
 
-def run(done, o, raises, folders, header_abi, make_nodes):
-    """Check the cpu folder end to end and the cuda folder's refusals; folders maps name to path."""
+# the fixture corpus of the lowering: one call per line, its dump and its request
+CORPUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "replay", "tests", "data")
+CORPUS = os.path.join(CORPUS, "typed_calls.jsonl")
+
+
+def published_corpus_kernel(c, lib, folder_of_lib, machine, work, root, name):
+    """Lower the host call `name` of the fixture corpus from the machine, merge it on the plan of
+    the host, run every build the merge asks for with the ask as the merge made it, link, publish
+    into a folder under work and answer the record published.json holds.
+
+    Nothing between the entries is written here: each answer is handed on as given.
+    """
+    with open(CORPUS) as lines:
+        call = next(row for row in map(json.loads, lines) if row["name"] == name)
+    request = {**call["request"], "target": "host", "machine": machine}
+    answer = c.backend_lower(lib, call["dump"], call["dialects"], json.dumps(request))
+    roster = c.backend_roster(json.dumps([folder_of_lib]))
+    plan = c.backend_plan(roster, json.dumps(["host"]))
+    asked = {"plan": json.loads(plan), "answers": [json.loads(answer)]}
+    merged = json.loads(c.backend_merge(lib, json.dumps(asked)))
+    assert merged["builds"], f"{name}: the merge asks for no build"
+    builds = [
+        json.loads(c.backend_build(lib, json.dumps(b["ask"]), root)) for b in merged["builds"]
+    ]
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    library = f"lib{name}.{ext}"
+    linked = json.loads(
+        c.backend_link(lib, json.dumps(builds), json.dumps([merged]), library, root)
+    )
+    key_inputs = {
+        "steps": [{"identity": c.backend_identity(lib), "machine_key": machine["key"]}],
+        "requests": [json.dumps(request)],
+        "dumps": [call["dump"]],
+    }
+    key = json.loads(c.backend_build_key(json.dumps(key_inputs)))["key"]
+    inputs = {
+        "where": "folder",
+        "key": key,
+        "name": name,
+        "answer": merged,
+        "builds": builds,
+        "link": linked,
+    }
+    folder = os.path.join(work, "published", name)
+    os.makedirs(os.path.dirname(folder), exist_ok=True)
+    c.backend_publish(lib, json.dumps(inputs), folder)
+    return json.loads(c.backend_published(folder, json.dumps({"key": key})))
+
+
+# the members the published description of the corpus kernel states: those of every unit, those
+# its request's planes and broadcast pattern give, the costs the merge states and the record's own
+PUBLISHED_MEMBERS = {
+    "kernel", "precision", "exec_access", "digest", "params", "mutables", "arg_widths",
+    "arg_shapes", "arg_dtypes", "slot_shapes", "wide_inputs", "plane_outputs", "zeroed_outputs",
+    "dispatch", "planes_written", "buffers", "arg_spec", "arg_mirrors", "terminated_readonly",
+    "launch", "slots", "broadcast", "unused_planes", "dispatch_costs",
+    "address_bytes", "reads_first", "planes", "loads", "targets",
+}  # fmt: skip
+
+
+def check_published_corpus_kernel(c, lib, folder_of_lib, machine, work, root, done):
+    """A corpus kernel goes from lower to published through the asks the merge makes, and the
+    description it publishes states every member a binder reads of it and the machine the build
+    ran on.
+    """
+    name = "square_over_c_host"
+    record = published_corpus_kernel(c, lib, folder_of_lib, machine, work, root, name)
+    assert record["units"], record
+    for unit in record["units"]:
+        description = unit["description"]
+        absent = PUBLISHED_MEMBERS - set(description)
+        assert not absent, (unit["name"], sorted(absent))
+        built = description["targets"]["host"]
+        assert built["stated"] == machine["stated"], (unit["name"], built.get("stated"))
+        assert built["format"], (unit["name"], built)
+        assert isinstance(built["seconds"], float) and built["seconds"] > 0, (unit["name"], built)
+        assert isinstance(built["complaint"], str), (unit["name"], built)
+        assert "argv" not in built and "report" not in built, (unit["name"], built)
+    done.append(f"end to end: {name} of the corpus is published through the merge's own asks")
+
+
+def run(done, not_run, o, raises, folders, make_nodes):
+    """Check the cpu folder end to end and the cuda folder's refusals; folders maps name to path.
+
+    A cuda folder that is absent where the platform has no cuda wheel (``NO_WHEEL``) makes the
+    cuda rows ones that do not apply: they are listed in ``not_run`` by name. Any other missing
+    folder fails.
+    """
     work = tempfile.mkdtemp(prefix="aerie_e2e_")
     root = os.path.join(work, "store")
     c = o.Ctx()
     manifest, path = library_of(folders["cpu"])
-    assert manifest["door"] == header_abi
+    assert "door" not in manifest and "runtime" not in manifest
     assert manifest["targets"][0]["request"] == "host"
-    assert manifest["targets"][0]["target"] == "Host"
-    done.append("end to end: the cpu manifest names its door and its target")
-    lib = c.backend_open(path)
+    assert "cut" not in manifest["targets"][0]
+    done.append("end to end: the cpu manifest states its target and neither a door nor a runtime")
+    lib = c.backend_open(os.path.dirname(path))
     ask = {"target": "host", "options": {}, "opt_level": "", "root": root}
     machine = json.loads(c.backend_machine(lib, json.dumps(ask)))
     assert machine["tools_absent"] is None, machine["tools_absent"]
@@ -211,7 +506,7 @@ def run(done, o, raises, folders, header_abi, make_nodes):
     # the kernel: y = a + b
     c3, dump_nodes, sinks = make_nodes()
     # a set carries the self-check exports block once, in its own text: the unit is asked without it
-    request = {**REQUEST, "machine": {"Host": machine}, "exports_block": False}
+    request = {**REQUEST, "machine": machine, "exports_block": False}
     request["body"]["Plain"]["sinks"] = sinks
     answer = json.loads(c3.backend_lower(lib, c3.dump(dump_nodes), "", json.dumps(request)))
     units = answer["units"]
@@ -219,9 +514,9 @@ def run(done, o, raises, folders, header_abi, make_nodes):
     done.append(f"end to end: lower answers {len(units)} unit(s) for the host from the machine")
     parts, metas, keys = [], [], set()
     for unit in units:
-        host = next(t for t in unit["texts"] if t["target"] == "Host")
+        host = next(t for t in unit["texts"] if t["key"] == "host")
         name = unit["meta"]["name"]
-        asked = json.dumps({"name": name, "text": host["text"], "machine": machine})
+        asked = json.dumps({"name": name, "text": host["text"], "machine": json.dumps(machine)})
         built = json.loads(c.backend_build(lib, asked, root))
         assert os.path.isfile(built["files"][built["artifact"]]), built
         assert os.path.isfile(built["files"][built["source"]]), built
@@ -233,28 +528,47 @@ def run(done, o, raises, folders, header_abi, make_nodes):
         parts.append(built)
         metas.append(unit["meta"])
     done.append("end to end: build compiled each unit once and answered a hit the second time")
-    merged = json.loads(c.backend_merge(lib, json.dumps([answer])))
+    roster = c.backend_roster(json.dumps([os.path.dirname(path)]))
+    plan = json.loads(c.backend_plan(roster, json.dumps(["host"])))
+    merged = json.loads(c.backend_merge(lib, json.dumps({"plan": plan, "answers": [answer]})))
     assert [u["meta"]["name"] for u in merged["units"]] == [m["name"] for m in metas], merged
     done.append("end to end: merge answers the one answer of the lowering")
-    set_text = c.backend_set_text(lib, json.dumps({"v": 1, "units": metas}))
     ext = "dylib" if sys.platform == "darwin" else "so"
-    linked = json.loads(c.backend_link(lib, json.dumps(parts), set_text, f"libe2e.{ext}", root))
+    linked = json.loads(
+        c.backend_link(lib, json.dumps(parts), json.dumps([merged]), f"libe2e.{ext}", root)
+    )
     library = linked["library"]
     ctypes.CDLL(library)
     names = exported(library)
-    entries = {u["meta"]["host_entry"] for u in units}
+    entries = {u["meta"]["targets"][0]["entry"] for u in units}
     assert entries <= names, f"entries {sorted(entries - names)} are not exported"
     done.append(
         f"end to end: link made {os.path.basename(library)}; it loads and exports "
         f"{len(entries)} entry(ies) (nm: calling one needs the runtime)"
     )
     run_through_runtime(o, lib, library, units[0])
+    run_over_caller_map(o, c, lib, machine, make_nodes, os.path.dirname(path), done)
     done.append("end to end: the linked unit runs through the cpu library's runtime: y = a + b")
-    stats = json.loads(c.backend_state(lib, "stats", root))
+    check_published_corpus_kernel(c, lib, os.path.dirname(path), machine, work, root, done)
+    stats = json.loads(c.backend_state(lib, root))
     assert stats["tool_runs"] >= len(units) + 2 and stats["hits"] >= len(units), stats
     done.append("end to end: state counts the tool runs and the hits")
+    with open(os.path.join(root, "store.json")) as marker:
+        marked = json.load(marker)
+    assert marked == {"format": "aerie-store", "version": 1}, marked
+    assert os.path.isdir(os.path.join(root, "units")), sorted(os.listdir(root))
+    assert not [n for n in os.listdir(root) if len(n) == 2], sorted(os.listdir(root))
+    removed = json.loads(c.backend_store("reset", root))["removed"]
+    assert "units" in removed and os.listdir(root) == ["store.json"], (removed, os.listdir(root))
+    done.append(
+        "end to end: a build marks a clean root, slots sit under units, reset leaves the marker"
+    )
     raise_through_the_binding(o, c, lib, root, done, raises)
-    e = raises(o.BadRequest, lambda: c.backend_merge(lib, "[]"), "merge: no answers")
+    e = raises(
+        o.BadRequest,
+        lambda: c.backend_merge(lib, json.dumps({"plan": plan, "answers": []})),
+        "merge: no answers",
+    )
     assert "a merge of no answers" in str(e), str(e)
     done.append("end to end: merge refuses an empty list of answers by name")
     # a refusal of the tool side reaches the caller as NotWritten, whatever its kind
@@ -278,15 +592,27 @@ def run(done, o, raises, folders, header_abi, make_nodes):
     e = raises(
         o.BadRequest,
         lambda: c3.backend_lower(lib, c3.dump(dump_nodes), "", json.dumps(neither)),
-        "lower: neither machine nor facts",
+        "lower: no machine",
     )
-    assert "neither `machine`" in str(e) and "nor `facts`" in str(e), str(e)
-    done.append("end to end: lower refuses a request with neither machine nor facts by name")
+    assert "states no `machine`" in str(e), str(e)
+    done.append("end to end: lower refuses a request without a machine by name")
+    # the exporter class of run_through_runtime holds its door in a cycle (a class refers to
+    # itself); a door alive keeps its backend from closing, so the cycle is collected first
+    gc.collect()
     c.backend_close(lib)
     # the cuda folder: with no device tool, machine says why and build refuses by name;
     # with one, machine states the tool that was found
+    if not os.path.isdir(folders["cuda"]):
+        assert "cuda" in NO_WHEEL.get(sys.platform, ()), (
+            f"{folders['cuda']} is missing, and {sys.platform} has a cuda wheel"
+        )
+        not_run.append(
+            "end to end: the cuda rows (machine, build, lower) do not apply: no cuda wheel for "
+            + sys.platform
+        )
+        return
     _, cuda_path = library_of(folders["cuda"])
-    cuda = c.backend_open(cuda_path)
+    cuda = c.backend_open(os.path.dirname(cuda_path))
     answered = json.loads(
         c.backend_machine(cuda, json.dumps({"target": "cuda", "options": {}, "opt_level": ""}))
     )
@@ -316,14 +642,22 @@ def run(done, o, raises, folders, header_abi, make_nodes):
         assert "compiler" in stated["tools"] or "runtime" in stated, stated
         done.append("end to end: cuda machine states the device tool it found")
         # with a device tool, a device unit is built: its image and the recipe the host link takes
-        unit_request = {"name": "k", "text": "__global__ void k() {}", "machine": answered}
+        unit_request = {
+            "name": "k",
+            "text": "__global__ void k() {}",
+            "machine": json.dumps(answered),
+        }
         built = json.loads(c.backend_build(cuda, json.dumps(unit_request), root))
         assert built["artifact"] in ("k.ptx", "k.cubin"), built["artifact"]
         assert built["link_recipe"]["unit"] == "k", built["link_recipe"]
         done.append("end to end: cuda build writes " + built["artifact"] + " with its link recipe")
+        if answered["runs_here"]:
+            run_over_caller_map_on_card(o, c, cuda, answered, make_nodes, folders["cuda"], done)
+        else:
+            not_run.append("end to end: a caller's map on the card: " + answered["why"])
     else:
         assert "HAWK_NVCC" in answered["tools_absent"], answered
-        refused_unit = {"name": "k", "text": "int x;", "machine": answered}
+        refused_unit = {"name": "k", "text": "int x;", "machine": json.dumps(answered)}
         e = raises(
             o.NotWritten,
             lambda: c.backend_build(cuda, json.dumps(refused_unit), root),
@@ -333,8 +667,8 @@ def run(done, o, raises, folders, header_abi, make_nodes):
         # a device unit's text needs no tool: without a device compiler it takes the card's release
     device = {
         **REQUEST,
-        "targets": ["Device"],
-        "machine": {"Device": answered},
+        "target": "cuda",
+        "machine": answered,
     }
     if not tooled:
         # a tooled machine takes the format its answer states: a newer compiler refuses "Ptx"
@@ -342,8 +676,30 @@ def run(done, o, raises, folders, header_abi, make_nodes):
     device["body"] = {"Plain": {**REQUEST["body"]["Plain"], "sinks": sinks}}
     written = json.loads(c3.backend_lower(cuda, c3.dump(dump_nodes), "", json.dumps(device)))
     unit = written["units"][0]
-    assert [t["target"] for t in unit["texts"]] == ["Device"], unit["texts"]
+    assert [t["key"] for t in unit["texts"]] == ["cuda"], unit["texts"]
     if not tooled:
-        assert unit["meta"]["device_compiler"] == "nvcc 12.6", unit["meta"]["device_compiler"]
+        facts = {f["name"]: f["value"] for f in unit["meta"]["targets"][0]["facts"]}
+        assert facts["compiler"] == "nvcc 12.6", facts
     done.append("end to end: cuda lower writes the device text")
+    # a build of both libraries: the cpu library lowers its own text from a request that names
+    # no other library
+    cpu = c.backend_open(os.path.dirname(path))
+    beside = {
+        **REQUEST,
+        "machine": machine,
+        "exports_block": False,
+        "body": {"Plain": {**REQUEST["body"]["Plain"], "sinks": sinks}},
+    }
+    lowered = json.loads(c3.backend_lower(cpu, c3.dump(dump_nodes), "", json.dumps(beside)))
+    assert [t["key"] for t in lowered["units"][0]["texts"]] == ["host"], lowered["units"][0]
+    for member, value in (("companions", ["cuda"]), ("writers", {"cuda": c.backend_writer(cuda)})):
+        stated = json.dumps({**beside, member: value})
+        e = raises(
+            o.BadRequest,
+            lambda stated=stated: c3.backend_lower(cpu, c3.dump(dump_nodes), "", stated),
+            f"cpu lower: a request that states {member}",
+        )
+        assert f"request key {member}" in str(e), str(e)
+    c.backend_close(cpu)
+    done.append("end to end: a cpu request lowers its own text and refuses other libraries")
     c.backend_close(cuda)

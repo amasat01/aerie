@@ -1,32 +1,45 @@
 //! Backends and data documents for the unit tests of this crate. The crate ships no documents of its own; the tests read the
-//! shipped documents of the two libraries, merged into one directory in the temporary folder, and lower through a backend of
-//! each kind that carries no identity.
-use crate::backend::{Backend, Renderer};
+//! fixture documents of the base's own test data, compiled in, and lower through a backend of each kind that carries no identity.
+use crate::backend::{Backend, Writer};
 use crate::facts::FusionRow;
 use crate::facts::{answer, stated_text, CardSet, Failed};
-use crate::lower::card::{BuildNumbers, ContractionRoute, TargetCards, WarpForm, WideLimits};
+use crate::lower::card::{
+    BuildNumbers, ContractionRoute, SettingKind, TargetCards, WarpForm, WideLimits,
+};
 use crate::lower::image::ImageCommand;
 use crate::lower::request::KernelRequest;
 use crate::lower::unit_meta::{DispatchCosts, StepsPair, StepsRegime, StepsTable};
-use aether_writers::contract::types::Target;
-use aether_writers::contract::types::{
+use aether_contract::json::Contract;
+use aether_contract::json::Json;
+use aether_contract::refuse::Refusal;
+use aether_contract::types::{
     Build, FoldForm, FoldLimits, FormSettings, LaneSettings, Scalar, WideCard, DEFAULT_CELLS_ROW,
     DEFAULT_WARPS,
 };
-use aether_writers::contract::Contract;
-use aether_writers::contract::Json;
-use aether_writers::refuse::Refusal;
 use raptor_wings::team::WarpEntry;
 use std::ffi::CStr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// The documents the test backends accept as stated: fixture documents of the base's own test data.
-pub const ALL_CARDS: &[&str] = &["numbers.json", "fusion.json"];
-
-/// The folder of the fixture documents.
-pub fn shipped() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/facts")
+/// Which fixture backend a test asks: the one that writes host functions or the one that writes device kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The fixture host backend.
+    Host,
+    /// The fixture device backend.
+    Device,
 }
+
+/// The documents the test backends hold: fixture documents of the base's own test data.
+pub const DOCUMENTS: &[(&str, &str)] = &[
+    (
+        "numbers.json",
+        include_str!("../tests/data/facts/numbers.json"),
+    ),
+    (
+        "fusion.json",
+        include_str!("../tests/data/facts/fusion.json"),
+    ),
+];
 
 /// The machine record a test host states: what its writer reads of the machine, as one fixture answer.
 const HOST_MACHINE: &str = include_str!("../tests/data/host_machine.json");
@@ -34,6 +47,27 @@ const HOST_MACHINE: &str = include_str!("../tests/data/host_machine.json");
 const DEVICE_MACHINE: &str = include_str!("../tests/data/device_machine.json");
 /// The architecture word a test device states when the caller states none.
 pub const DEFAULT_ARCH: &str = "slow_a";
+
+/// A facts answer of the test host that states its wing's writer record and nothing else: what the decisions over a build read.
+pub fn host_writer_facts() -> String {
+    Json::Obj(vec![("writer".into(), writer_record(&TestHost))]).to_text()
+}
+
+/// A facts answer of the test device that states its wing's writer record and nothing else.
+pub fn device_writer_facts() -> String {
+    Json::Obj(vec![("writer".into(), writer_record(&TestDevice))]).to_text()
+}
+
+/// The writer record of the test backend `backend`, as its wing answers it.
+///
+/// # Panics
+/// Panics when the wing refuses to state its writer.
+pub fn writer_record(backend: &impl Backend) -> Json {
+    backend
+        .writer()
+        .facts()
+        .expect("the wing states its writer")
+}
 
 /// A host backend for tests.
 #[derive(Default)]
@@ -46,7 +80,7 @@ pub struct TestDevice;
 impl Backend for TestHost {
     type Probe = ();
     type Stated = ();
-    fn target_name(&self) -> &'static str {
+    fn target_id(&self) -> &'static str {
         "host"
     }
     fn probe(&self) {}
@@ -65,11 +99,11 @@ impl Backend for TestHost {
     fn identity(&self) -> &'static str {
         ""
     }
-    fn target(&self) -> Target {
-        Target::Host
+    fn documents(&self) -> &'static [(&'static str, &'static str)] {
+        DOCUMENTS
     }
-    fn card_names(&self) -> &'static [&'static str] {
-        ALL_CARDS
+    fn settings(&self, _: &CardSet) -> Result<Vec<(String, SettingKind)>, Refusal> {
+        Ok(kinds_of(&SETTINGS))
     }
     fn machine(
         &self,
@@ -119,8 +153,11 @@ impl Backend for TestHost {
     ) -> Result<String, toolkit::Refusal> {
         Err(toolkit::Refusal::bad("the test backend has no tool side"))
     }
-    fn render(&self) -> Renderer {
-        aether_writers::host_render
+    fn writer(&self) -> Writer {
+        Writer::of(writer_host::door::aw_wing_host())
+    }
+    fn raise(&self, _request: &str) -> Result<String, toolkit::Refusal> {
+        Err(toolkit::Refusal::bad("the test backend does not raise"))
     }
     fn toolkit(&self) -> Result<&'static toolkit::Toolkit, toolkit::Refusal> {
         Err(toolkit::Refusal::bad("the test backend has no tool side"))
@@ -132,7 +169,7 @@ impl Backend for TestDevice {
     type Probe = ();
     /// The architecture word the caller states, none for the default.
     type Stated = Option<String>;
-    fn target_name(&self) -> &'static str {
+    fn target_id(&self) -> &'static str {
         "accel"
     }
     fn probe(&self) {}
@@ -154,11 +191,12 @@ impl Backend for TestDevice {
     fn identity(&self) -> &'static str {
         ""
     }
-    fn target(&self) -> Target {
-        Target::Device
+    fn documents(&self) -> &'static [(&'static str, &'static str)] {
+        DOCUMENTS
     }
-    fn card_names(&self) -> &'static [&'static str] {
-        ALL_CARDS
+    fn settings(&self, _: &CardSet) -> Result<Vec<(String, SettingKind)>, Refusal> {
+        let all: Vec<&str> = SETTINGS.into_iter().chain(LAUNCHED_SETTINGS).collect();
+        Ok(kinds_of(&all))
     }
     fn machine(
         &self,
@@ -209,8 +247,11 @@ impl Backend for TestDevice {
     ) -> Result<String, toolkit::Refusal> {
         Err(toolkit::Refusal::bad("the test backend has no tool side"))
     }
-    fn render(&self) -> Renderer {
-        aether_writers::cuda_render
+    fn writer(&self) -> Writer {
+        Writer::of(writer_device::door::aw_wing_device())
+    }
+    fn raise(&self, _request: &str) -> Result<String, toolkit::Refusal> {
+        Err(toolkit::Refusal::bad("the test backend does not raise"))
     }
     fn toolkit(&self) -> Result<&'static toolkit::Toolkit, toolkit::Refusal> {
         Err(toolkit::Refusal::bad("the test backend has no tool side"))
@@ -219,7 +260,7 @@ impl Backend for TestDevice {
 
 /// The cards `request` is lowered with, through the test backend of the target it names.
 pub fn load_cards(request: &KernelRequest, docs: &CardSet) -> Result<crate::lower::Cards, Refusal> {
-    match request.targets.contains(&Target::Device) {
+    match request.target == TestDevice.target_id() {
         true => crate::lower::Cards::load(&TestDevice, request, docs),
         false => crate::lower::Cards::load(&TestHost, request, docs),
     }
@@ -240,7 +281,7 @@ pub struct FixtureCards {
     image: Option<ImageCommand>,
 }
 
-/// The settings of the build both kinds declare; a request stating a setting no target declares is refused.
+/// The settings of the build both kinds declare; a request stating a setting no target declares has it reset.
 const SETTINGS: [&str; 8] = [
     "fold_form",
     "wide_form",
@@ -278,6 +319,8 @@ fn shared_numbers() -> BuildNumbers {
         block_run: 1024,
         tile_min: 64,
         tile_max: 1024,
+        interchanges_loops: true,
+        serial_samples: false,
         // a matrix up to this order is held by one thread; larger ones take a team
         linalg_max_dim: 32,
         linalg_team_max_dim: 4096,
@@ -293,9 +336,8 @@ fn shared_numbers() -> BuildNumbers {
         group_local_scratch_bytes: None,
         box_lanes: vec![("float64".into(), 16), ("float32".into(), 8)],
         steps_reverse: None,
-        device_steps_reverse: None,
         wide: wide.to_vec(),
-        settings: SETTINGS.map(String::from).to_vec(),
+        wide_forms: ["auto", "thread", "team"].map(String::from).to_vec(),
     }
 }
 
@@ -330,6 +372,7 @@ fn shared_build(numbers: &BuildNumbers, launched: bool) -> Build {
             row_scalars: vec![],
             slice_min: Some(128),
             forced: false,
+            tile_bytes: Some(40960),
         }),
     }
 }
@@ -339,7 +382,7 @@ impl FixtureCards {
     pub fn host() -> FixtureCards {
         let mut deciding = shared_numbers();
         let steps = StepsTable {
-            regime: StepsRegime::Lanes,
+            regime: StepsRegime::Samples,
             widths: vec![4, 4, 2],
             ks: vec![8, 4, 8],
             lo: vec![1.0, 1.0, 1.0],
@@ -362,12 +405,12 @@ impl FixtureCards {
     /// # Errors
     /// Refuses facts that state no architecture.
     pub fn device(request: &KernelRequest) -> Result<FixtureCards, Refusal> {
-        let facts = Contract::parse(request.facts_for(Target::Device)?)?.0;
+        let facts = Contract::parse(request.own_facts()?)?.0;
         let arch = facts
             .get("device_arch")
-            .and_then(aether_writers::contract::Json::str)
+            .and_then(aether_contract::json::Json::str)
             .ok_or_else(|| {
-                aether_writers::refuse::bad("the device facts answer names no architecture")
+                aether_contract::refuse::bad("the device facts answer names no architecture")
             })?;
         let entry = |scalar: &str| WarpEntry {
             kind: "eigh".into(),
@@ -383,9 +426,6 @@ impl FixtureCards {
             .map(entry)
             .collect();
         deciding.warp_size = Some(32);
-        deciding
-            .settings
-            .extend(LAUNCHED_SETTINGS.map(String::from));
         let steps = StepsTable {
             regime: StepsRegime::PerResident,
             widths: vec![2],
@@ -393,11 +433,12 @@ impl FixtureCards {
             lo: vec![0.1],
             hi: vec![6.4],
         };
-        deciding.device_steps_reverse = Some(steps.clone());
+        deciding.steps_reverse = Some(steps.clone());
         let image = request.image_format.as_ref().map(|_| ImageCommand {
             compiler: "devcc 1.0".into(),
             flags: format!("-image -arch={arch}"),
-            isa_version: 85,
+            format: 2,
+            numbers: vec![("image_isa".into(), 85)],
         });
         Ok(FixtureCards {
             build: shared_build(&deciding, true),
@@ -415,9 +456,6 @@ impl TargetCards for FixtureCards {
     }
     fn box_lanes(&self) -> &[(String, i64)] {
         &self.deciding.box_lanes
-    }
-    fn settings(&self) -> &[String] {
-        &self.deciding.settings
     }
     fn steps_reverse(&self) -> StepsPair {
         match self.launched {
@@ -442,11 +480,9 @@ impl TargetCards for FixtureCards {
     }
     fn warp_form(&self, _scalar: Scalar) -> Option<WarpForm> {
         self.launched.then_some(WarpForm {
-            card_row: false,
             warp_size: 32,
             slice_min: 128,
             team_min: 128,
-            tile_bytes: 40960,
         })
     }
     fn image(&self) -> Option<&ImageCommand> {
@@ -491,21 +527,32 @@ impl TargetCards for FixtureCards {
 /// The compiler identity the fixture backends are asked for: they ignore it.
 const FIXTURE_COMPILER: &str = "/usr/bin/tool || Tool version 1.0 || 0";
 
-/// The facts answer of the test host under the shipped fixture cards, the documents `docs` laid over them.
-pub fn host_facts(docs: &[(String, String)]) -> String {
-    answer(&shipped(), &TestHost, FIXTURE_COMPILER, docs, &(), &()).unwrap()
+/// The facts answer of the test host under the fixture cards.
+pub fn host_facts() -> String {
+    answer(&TestHost, FIXTURE_COMPILER, &(), &()).unwrap()
 }
 
-/// The facts answer of the test device under the shipped fixture cards, for the architecture word `arch` (none: the default) and
-/// the documents `docs` laid over them.
-pub fn device_facts(arch: Option<&str>, docs: &[(String, String)]) -> String {
-    answer(
-        &shipped(),
-        &TestDevice,
-        FIXTURE_COMPILER,
-        docs,
-        &(),
-        &arch.map(String::from),
-    )
-    .unwrap()
+/// The facts answer of the test device under the fixture cards, for the architecture word `arch` (none: the default).
+pub fn device_facts(arch: Option<&str>) -> String {
+    answer(&TestDevice, FIXTURE_COMPILER, &(), &arch.map(String::from)).unwrap()
+}
+
+/// The kinds of the keys `keys`: the four that change what a caller binds, and the rest that change a text only.
+fn kinds_of(keys: &[&str]) -> Vec<(String, SettingKind)> {
+    const SURFACE: [&str; 4] = [
+        "wide_form",
+        "linalg_form",
+        "route_to_ordered",
+        "auto_segmented_set",
+    ];
+    keys.iter()
+        .map(|key| {
+            let kind = if SURFACE.contains(key) {
+                SettingKind::Surface
+            } else {
+                SettingKind::Text
+            };
+            ((*key).to_string(), kind)
+        })
+        .collect()
 }

@@ -1,6 +1,6 @@
 #!/bin/sh
 # The rules an AERIE library's exports must satisfy, as functions over plain lists (one name per line on standard input) so that
-# ci/export_rules_test.sh can feed them synthetic lists. Sourced by check_exports.sh and ci/dist.sh; each function prints what it
+# ci/export_rules_test.sh can feed them synthetic lists. Sourced by check_exports.sh and ci/conformance.sh; each function prints what it
 # refuses and prints nothing, with status 0, for a clean list.
 
 # The global symbols a library defines, one name per line, without the leading underscore of macOS.

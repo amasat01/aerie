@@ -1,17 +1,14 @@
 #!/bin/sh
 # Builds each backend found under backends/ (a folder holding aerie.json) and puts its library, manifest and data files in one
 # folder, dist/<library>: dist/aerie_cpu for backends/cpu, and so on (ci/backends.sh names the library).
-# Usage: sh ci/dist.sh   (from the repository root; the build needs the AERIE_*_HEADERS variables the gate exports)
-# aerie.json is the manifest source of the library with the door number (contract/aerie.h, the one source of it) and the version
-# of ci/version.sh put in. A manifest source may hold a line `@RUNTIME@`: it becomes the runtime member when the built library
-# carries the runtime door (it defines eg_ctx_new), else the line is dropped, so the manifest states what the library has.
+# Usage: sh ci/dist.sh   (from the repository root; the libraries prune their own headers while they build, so nothing is exported first)
+# aerie.json is the manifest source of the library with the version of ci/version.sh put in. The door number and the runtime door are
+# the library's to state, never the manifest's.
 set -e
 cd "$(dirname "$0")/.."
-. ./ci/export_rules.sh
 . ./ci/backends.sh
 JOBS=${JOBS:-2}
 case $(uname -s) in Darwin) ext=dylib ;; *) ext=so ;; esac
-door=$(sed -n 's/^#define OB_ABI \([0-9]*\).*/\1/p' contract/aerie.h)
 version=$(sh ci/version.sh)
 for id in $(backend_ids); do
   name=$(backend_library "$id")
@@ -20,10 +17,5 @@ for id in $(backend_ids); do
   rm -rf "$folder"; mkdir -p "$folder"
   cp target/release/lib$name.$ext "$folder/"
   cp -R backends/$id/facts "$folder/facts"
-  if [ "$(defined_names "$folder/lib$name.$ext" | door_mode)" = "with the device runtime" ]; then
-    runtime='s/@RUNTIME@/"runtime": "eagle-door\/1",/'
-  else
-    runtime='/@RUNTIME@/d'
-  fi
-  sed -e "s/@DOOR@/$door/" -e "s/@VERSION@/$version/" -e "$runtime" backends/$id/aerie.json > "$folder/aerie.json"
+  sed -e "s/@VERSION@/$version/" backends/$id/aerie.json > "$folder/aerie.json"
 done

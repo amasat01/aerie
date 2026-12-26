@@ -5,16 +5,17 @@
 //! `{depfile}`, `{include:<tree>}` (the served folder of an embedded header tree) and any place the request's `places` states. A
 //! list place (`{defines}`, `{objects}`) is an element of its own and stands for one element per item. A request's `as` renames a
 //! tool place (`{"compiler": "host_compiler"}` makes `{compiler}` the tool the table calls `host_compiler`). A place nobody fills
-//! is refused by name. The key of a build covers the text, the template as given (not the paths it is filled with), the lists,
-//! the extra flags, the request's own `key_terms`, the identity of every tool the template names and the digest of every tree it
-//! includes: the same request on the same machine is the same slot.
+//! is refused by name. The key of a build covers, first, the identity of the library the toolkit belongs to, then the text, the template as given (not the paths it is filled with), the lists,
+//! the extra flags, the request's own `key_terms`, the identity of every tool the template names, the digest of every tree it
+//! includes and the environment the tools run under (the variables the table's `passed_variables` states, and
+//! nothing else of the process's): the same request on the same machine is the same slot.
 use crate::discover::Machine;
 use crate::refusal::{Done, Kind, Refusal};
 use crate::store::{Built, Entry, Store};
 use crate::toolkit::Toolkit;
 use crate::wire;
-use rcore::json::J;
-use rcore::sha256;
+use codec::json::J;
+use codec::sha256;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -28,15 +29,14 @@ pub const SOURCE_BUDGET_BYTES: u64 = 8 << 20;
 pub const TIMEOUT_SECONDS: u64 = 1800;
 /// How many characters of a tool's complaint a refusal carries.
 const COMPLAINT_CHARS: usize = 4000;
-/// What a tool's complaint says when it ran out of memory under the cap; the last is a driver naming a child a signal ended.
-const ALLOCATION_FAILURES: [&str; 7] = [
+/// What a tool's complaint says when it ran out of memory under the cap.
+const ALLOCATION_FAILURES: [&str; 6] = [
     "bad_alloc",
     "cannot allocate memory",
     "out of memory",
     "unable to allocate",
     "memory exhausted",
     "failed to map segment",
-    "signal terminated program",
 ];
 
 /// One tool run asked of the toolkit, from a request.
@@ -71,6 +71,34 @@ pub(crate) struct Job {
     runtime: Option<runtime_job::RuntimeJob>,
 }
 
+/// Refuses `value`, the `what` of a request, unless it is one path component made of identifier characters (letters, digits, `_`,
+/// `-` and inner dots, never a leading dot or two dots in a row): it is joined into a path, so a `/` or a `..` would write outside
+/// the folder the request owns. An empty `value` is allowed where `empty` says so (an output with no suffix).
+pub(crate) fn one_component(what: &str, value: &str, empty: bool) -> Done<()> {
+    let plain = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    let tidy = !value.starts_with('.') && !value.contains("..");
+    match (value.is_empty(), plain && tidy) {
+        (true, _) if empty => Ok(()),
+        (false, true) => Ok(()),
+        _ => Err(Refusal::bad(format!(
+            "request: {what} {value:?} is not one path component of letters, digits, `_`, `-` and `.`"
+        ))),
+    }
+}
+
+/// Refuses a file suffix (`.cpp`, `.o`, or none) that is not a dot and one path component.
+fn suffix(what: &str, value: &str) -> Done<()> {
+    match value.strip_prefix('.') {
+        Some(rest) => one_component(what, rest, false),
+        None if value.is_empty() => Ok(()),
+        None => Err(Refusal::bad(format!(
+            "request: {what} {value:?} does not start with a dot"
+        ))),
+    }
+}
+
 impl Job {
     /// The job a request states. `source_suffix` defaults to `.cpp` and `output_suffix` to `.o`.
     pub(crate) fn from_request(req: &J) -> Done<Job> {
@@ -80,19 +108,25 @@ impl Job {
                 let v = v.str().ok_or_else(|| {
                     Refusal::bad(format!("request: {key} member {k} is not text"))
                 })?;
-                out.push((k.clone(), v.to_string()));
+                out.push((k.to_string(), v.to_string()));
             }
             Ok(out)
         };
         let mut lists = vec![];
         for (place, items) in req.get("lists").map_or(&[][..], J::obj) {
-            lists.push((place.clone(), items.strs()));
+            lists.push((place.to_string(), items.strs()));
         }
+        let name = wire::text(req, "name", "request")?;
+        let source_suffix = wire::text_or(req, "source_suffix", ".cpp");
+        let output_suffix = wire::text_or(req, "output_suffix", ".o");
+        one_component("name", name, false)?;
+        suffix("source_suffix", source_suffix)?;
+        suffix("output_suffix", output_suffix)?;
         Ok(Job {
-            name: wire::text(req, "name", "request")?.to_string(),
+            name: name.to_string(),
             text: wire::text(req, "text", "request")?.to_string(),
-            source_suffix: wire::text_or(req, "source_suffix", ".cpp").to_string(),
-            output_suffix: wire::text_or(req, "output_suffix", ".o").to_string(),
+            source_suffix: source_suffix.to_string(),
+            output_suffix: output_suffix.to_string(),
             template: wire::texts(req, "template", "request")?,
             lists,
             extra: wire::texts(req, "extra", "request")?,
@@ -234,18 +268,32 @@ fn digest(parts: &[&str]) -> String {
     sha256::hex(parts.join("\0").as_bytes())
 }
 
+/// The non-empty lines of a tool's complaint, at most [`COMPLAINT_CHARS`] characters of them, joined by newlines.
+fn complaint_text(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.join("\n").chars().take(COMPLAINT_CHARS).collect()
+}
+
 /// What the report of a published tool run states.
 pub(crate) fn report_of(meta: &J) -> J {
     wire::obj(vec![
         ("argv", meta.get("argv").cloned().unwrap_or(J::Null)),
         ("seconds", meta.get("seconds").cloned().unwrap_or(J::Null)),
         ("elf", meta.get("elf").cloned().unwrap_or(J::Null)),
+        (
+            "complaint_lines",
+            meta.get("complaint_lines").cloned().unwrap_or(J::Null),
+        ),
+        (
+            "complaint",
+            meta.get("complaint").cloned().unwrap_or(J::Null),
+        ),
     ])
 }
 
 impl Toolkit {
     /// Builds one unit: the request (JSON; see the module text) gives the unit; the answer is
-    /// `{"files": {"output": path}, "key", "hit", "figures", "report": {"argv", "seconds", "elf"}}`; with `keep_source` the files
+    /// `{"files": {"output": path}, "key", "hit", "figures", "report": {"argv", "seconds", "elf", "complaint_lines", "complaint"}}`; with `keep_source` the files
     /// also hold `"source"`. A second call for the same unit runs no tool.
     ///
     /// # Errors
@@ -288,7 +336,7 @@ impl Toolkit {
                 format!("the translation unit of {:?} is {size} bytes, over the compile budget of {budget} bytes{note}: a source this large is too wide for one compile; narrow the kernel or raise the budget for one build", job.name),
             ));
         }
-        let machine = self.tools(Some(root))?;
+        let machine = self.tools()?;
         if let (Some(runtime), false) = (&job.runtime, machine.replaced.is_empty()) {
             return self.run_runtime_job(job, runtime, &machine, root);
         }
@@ -311,16 +359,18 @@ impl Toolkit {
                 ));
             }
         }
-        let key = self.job_key(job, &machine);
-        Store::new(root).get_or_build(&key, |scratch| {
+        let key = self.job_key(job, &machine)?;
+        Store::new(root).get_or_build_holding(&key, deps_hold, |scratch| {
             self.compile_into(job, &machine, root, scratch)
         })
     }
 
     /// The key of `job`: see the module text.
-    pub(crate) fn job_key(&self, job: &Job, machine: &Machine) -> String {
+    pub(crate) fn job_key(&self, job: &Job, machine: &Machine) -> Done<String> {
         let mut parts: Vec<String> = vec![
-            "toolkit.build/1".into(),
+            self.library_identity()?.to_string(),
+            "toolkit.build/4".into(),
+            machine.environment.clone(),
             job.text.clone(),
             job.source_suffix.clone(),
             job.output_suffix.clone(),
@@ -336,16 +386,26 @@ impl Toolkit {
         parts.extend(job.extra.iter().cloned());
         parts.push("terms".into());
         parts.extend(job.key_terms.iter().cloned());
+        // every value the request fills a place with is read by the tool, so each is a term
+        parts.extend(job.places.iter().map(|(p, v)| format!("place {p}={v}")));
         for place in places_in(&job.template) {
             if let Some(name) = place.strip_prefix("include:") {
-                if let Some(tree) = self.trees.iter().find(|t| t.name == name) {
-                    parts.push(format!("tree {name} {}", tree.digest()));
+                if let Some(digest) = self.tree_digest(name) {
+                    parts.push(format!("tree {name} {digest}"));
+                } else if let Some((_, folder)) = job.places.iter().find(|(p, _)| *p == place) {
+                    // a header folder the request names by path: what is in it is read, so what is in it is a term
+                    parts.push(format!(
+                        "folder {name} {}",
+                        crate::headers::folder_digest(Path::new(folder))?
+                    ));
                 }
             } else if let Some(tool) = machine.tool(job.tool_of(&place)) {
                 parts.push(format!("tool {place} {}", tool.identity));
             }
         }
-        digest(&parts.iter().map(String::as_str).collect::<Vec<_>>())
+        Ok(digest(
+            &parts.iter().map(String::as_str).collect::<Vec<_>>(),
+        ))
     }
 
     /// The argv of `job` with every place filled; `output` and `scratch` are this run's own paths.
@@ -437,6 +497,12 @@ impl Toolkit {
                 "figures",
                 self.figures(job.figures.as_deref(), &done.stderr, &head)?,
             ),
+            ("deps", read_deps(job, root, scratch)?),
+            (
+                "complaint_lines",
+                wire::n(done.stderr.lines().filter(|l| !l.trim().is_empty()).count() as u64),
+            ),
+            ("complaint", wire::s(&complaint_text(&done.stderr))),
         ]);
         let mut files = vec![output];
         if job.keep_source {
@@ -465,17 +531,22 @@ impl Toolkit {
         machine: &Machine,
         dir: &Path,
     ) -> Refusal {
-        let cap = self.limit("address_cap", ADDRESS_CAP_BYTES).unwrap_or(0);
         let fix = self.fix_of(machine, &argv[0]);
         let lower = done.stderr.to_lowercase();
-        // The kernel ends a tool that passes its cap with a signal, before the tool can complain: under a cap that is the cap.
-        let ended_by_signal = done.code.is_none();
-        let complains_of_memory = ALLOCATION_FAILURES.iter().any(|m| lower.contains(m));
-        if cap > 0 && (ended_by_signal || complains_of_memory) {
+        // Only a cap that was in force can be what the tool ran into, and only its own complaint says it did: a signal is a signal
+        // (a crash, a kill), whatever caps were configured.
+        if done.capped && ALLOCATION_FAILURES.iter().any(|m| lower.contains(m)) {
+            let cap = self.limit("address_cap", ADDRESS_CAP_BYTES).unwrap_or(0);
             let note = self.limit_note("address_cap");
             return Refusal::new(
                 Kind::OutOfMemory,
-                format!("{label} ran under a {cap}-byte address-space cap{note}, so an allocation failure or a tool ended by a signal here means this translation unit is too large for one compile and not that the machine is out of memory"),
+                format!("{label} ran under a {cap}-byte address-space cap{note} and complained of an allocation, so this translation unit is too large for one compile and the machine is not out of memory"),
+            );
+        }
+        if ALLOCATION_FAILURES.iter().any(|m| lower.contains(m)) {
+            return Refusal::new(
+                Kind::OutOfMemory,
+                format!("{label} complained of an allocation with no address-space cap in force, so the machine is out of memory"),
             );
         }
         if matches!(done.code, Some(126 | 127)) {
@@ -488,9 +559,11 @@ impl Toolkit {
                 ),
             );
         }
-        let rc = done
-            .code
-            .map_or("a signal".to_string(), |c| format!("rc={c}"));
+        let rc = match (done.code, done.signal) {
+            (Some(code), _) => format!("rc={code}"),
+            (None, Some(signal)) => format!("ended by signal {signal}"),
+            (None, None) => "ended without an exit code".to_string(),
+        };
         let complaint: String = done.stderr.chars().take(COMPLAINT_CHARS).collect();
         Refusal::new(
             Kind::ToolFailed,
@@ -501,6 +574,50 @@ impl Toolkit {
             ),
         )
     }
+}
+
+/// The files the compiler read, as it stated them in the depfile of the build (`{depfile}` in the template): `[path, digest]` for
+/// each, outside the served header trees (the key holds their digests) and the scratch folder (the source itself). The compiler,
+/// not the toolkit, knows which system headers a unit includes, so this is the list the key could not state beforehand.
+fn read_deps(job: &Job, root: &Path, scratch: &Path) -> Done<J> {
+    if !job.template.iter().any(|e| e.contains("{depfile}")) {
+        return Ok(J::Arr(vec![].into()));
+    }
+    let file = scratch.join(format!("{}.d", job.name));
+    let Ok(text) = fs::read_to_string(&file) else {
+        return Ok(J::Arr(vec![].into()));
+    };
+    let served = root.join("headers");
+    let mut deps = vec![];
+    for path in crate::depfile::paths(&text) {
+        let path = PathBuf::from(path);
+        if path.starts_with(scratch) || path.starts_with(&served) {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|e| Refusal::io("cannot read", &path, &e))?;
+        deps.push(wire::strs(&[
+            path.display().to_string(),
+            sha256::hex(&bytes),
+        ]));
+    }
+    Ok(J::Arr(deps.into()))
+}
+
+/// Whether every file a slot's build read is still what it was: a header that changed under the same key (a system update, an edit
+/// in place) makes the slot stale.
+fn deps_hold(entry: &Entry) -> bool {
+    entry
+        .meta
+        .get("deps")
+        .map_or(&[][..], J::arr)
+        .iter()
+        .all(|dep| {
+            let pair = dep.strs();
+            match pair.as_slice() {
+                [path, digest] => fs::read(path).is_ok_and(|bytes| sha256::hex(&bytes) == *digest),
+                _ => false,
+            }
+        })
 }
 
 /// The key of a published slot: the name of its folder.

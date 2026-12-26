@@ -25,8 +25,29 @@ pub(crate) struct StageRecord {
     pub(crate) cells_in: Vec<String>,
     /// The cells it stores.
     pub(crate) cells_out: Vec<String>,
+    /// What the stage's unit ranges over.
+    pub(crate) space: StageSpace,
     /// The team the stage runs on, when it runs on one.
     pub(crate) team: Option<TeamRecord>,
+}
+
+/// What the unit of a stage ranges over.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StageSpace {
+    /// The samples of the launch.
+    Samples,
+    /// The run, once, after the cells it reads are folded: it has no samples, active set, box or team.
+    Run,
+    /// The keys of a keyed plane, once each, after the plane is folded: it has no samples, active set, box or team either. Every
+    /// keyed plane the stage reads keeps the same axes, so one of them states the keys.
+    Keys(KeyedRecord),
+}
+
+impl StageSpace {
+    /// Whether the stage has no samples to range over: its sinks are computed once per run or once per key.
+    pub(crate) fn is_apart(&self) -> bool {
+        !matches!(self, StageSpace::Samples)
+    }
 }
 
 /// The team a stage runs on and what one block of its launch is.
@@ -34,17 +55,17 @@ pub(crate) struct StageRecord {
 pub(crate) struct TeamRecord {
     /// The threads of one team.
     pub(crate) threads: i64,
-    /// The lanes one block of a warp per lane serves; one otherwise.
+    /// The lanes one block of a warp per sample serves; one otherwise.
     pub(crate) lanes: i64,
-    /// The warps of one team of a warp per lane; one otherwise.
+    /// The warps of one team of a warp per sample; one otherwise.
     pub(crate) warps: i64,
-    /// The keys a block of the launch stands for, when it stands for one (else it stands for a lane).
+    /// The keys a block of the launch stands for, when it stands for one (else it stands for a sample).
     pub(crate) keys: Option<KeysGrid>,
-    /// The chunk of lanes or the cell an ordered scatter's block stands for, when it stands for one.
+    /// The chunk of samples or the cell an ordered scatter's block stands for, when it stands for one.
     pub(crate) scatter: Option<ScatterGrid>,
 }
 
-/// A launch whose blocks are the chunks of lanes or the cells of an ordered scatter.
+/// A launch whose blocks are the chunks of samples or the cells of an ordered scatter.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ScatterGrid {
     /// `chunks` or `targets`.
@@ -64,29 +85,29 @@ pub(crate) struct KeysGrid {
     pub(crate) keyed: KeyedRecord,
 }
 
-/// A plane keyed by some lane axes that the runtime owns between stages.
+/// A plane keyed by some sample axes that the runtime owns between stages.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct KeyedRecord {
     /// The plane's name.
     pub(crate) name: String,
     /// The entries of one key's payload.
     pub(crate) width: i64,
-    /// The kept lane axes: a label and an extent, each when it has one.
+    /// The kept sample axes: a label and an extent, each when it has one.
     pub(crate) axes: Vec<(Option<String>, Option<i64>)>,
     /// The shape of one key's payload.
     pub(crate) payload: Vec<i64>,
 }
 
-/// A scratch plane the runtime makes once per kernel and lane count.
+/// A scratch plane the runtime makes once per kernel and sample count.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlaneRecord {
     /// The plane's name.
     pub(crate) name: String,
     /// The element type: `real` (the build's scalar type), or a plain type name.
     pub(crate) dtype: String,
-    /// The elements of each lane's slice.
-    pub(crate) per_lane: i64,
-    /// How the plane is laid out when it is not the default (`plane_major`: one plane per value of the lane).
+    /// The elements of one slice (a slice per sample, key, target or launch, as `unit` states).
+    pub(crate) size: i64,
+    /// How the plane is laid out when it is not the default (`plane_major`: one plane per value of the sample).
     pub(crate) layout: Option<String>,
     /// The keys one slice stands for, when the plane holds a value per key.
     pub(crate) keys: Option<KeyedRecord>,

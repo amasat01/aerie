@@ -2,7 +2,7 @@
 #![allow(dead_code)] // each test file uses a part of this module
 #![allow(clippy::cast_possible_truncation)] // the image builder's sizes are tiny
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
-use rcore::json::J;
+use codec::json::J;
 use std::fs;
 use std::path::{Path, PathBuf};
 use toolkit::wire;
@@ -58,7 +58,7 @@ pub fn runs(dir: &Path) -> usize {
 
 /// A tool table with one tool, `compiler`, found by the environment variable `var`.
 pub fn one_tool_table(var: &str) -> String {
-    format!("{{\"tools\":{{\"compiler\":{{\"rules\":[{{\"env\":\"{var}\",\"required\":true}}],\"fix\":\"set {var}\"}}}}}}")
+    format!("{{\"passed_variables\":[\"PATH\",\"CPATH\"],\"tools\":{{\"compiler\":{{\"rules\":[{{\"env\":\"{var}\",\"required\":true}}],\"fix\":\"set {var}\"}}}}}}")
 }
 
 /// A build request for the fake compiler.
@@ -164,4 +164,21 @@ pub fn elf_image(kernels: &[(&str, u32, u32)]) -> Vec<u8> {
     image[0x3C..0x3E].copy_from_slice(&5_u16.to_le_bytes());
     image[0x3E..0x40].copy_from_slice(&1_u16.to_le_bytes());
     image
+}
+
+/// A root that does not exist yet, under a fresh scratch folder.
+pub fn fresh_root(name: &str) -> PathBuf {
+    let root = scratch(name).join("root");
+    assert!(!root.exists());
+    root
+}
+
+/// A store build that writes one file, `out.txt`; it answers `Done` because that is the type a store build has.
+#[allow(clippy::unnecessary_wraps)]
+pub fn one_file_build(scratch: &Path) -> toolkit::refusal::Done<toolkit::store::Built> {
+    fs::write(scratch.join("out.txt"), "body").unwrap();
+    Ok(toolkit::store::Built {
+        files: vec!["out.txt".into()],
+        meta: J::Null,
+    })
 }

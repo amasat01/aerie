@@ -12,3 +12,6 @@ crate-type = ["cdylib"]
 [dependencies]
 aerie_lowering = { path = "../../../components/lowering" }
 aerie_embedded_c_lib = { package = "aerie_embedded_c", path = ".." }
+
+[lints]
+workspace = true

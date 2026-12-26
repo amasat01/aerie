@@ -1,0 +1,13 @@
+[package]
+name = "aerie_record"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The records of a build, written once and compiled: the unit description, the plan over the roster, the build key and the store of published builds."
+
+[dependencies]
+# the JSON reader and the digest the other crates of the tree already use; nothing is added to the tree
+codec = { path = "../../../raptor/rs/codec" }
+
+[lints]
+workspace = true

@@ -1,12 +1,17 @@
 //! One home per fact: a machine number (warp size, lane block, bank count, cache size, tile, SIMD width, thread count) is data of a
-//! card or facts file, never an UPPER_CASE number constant in code. The scan reads each crate's sources and judges names only: an
+//! card or facts file, never an `UPPER_CASE` number constant in code. The scan reads each crate's sources and judges names only: an
 //! item `const NAME: <integer type or array of integers> = <numbers>;` whose name carries a machine word is a hit, and the message
 //! lists each `file:line`. Arithmetic inside a function cannot be judged statically and is not checked here.
 //!
 //! A number of the algorithm or of a contract (the ladder a text is written for, the bound of a schema) is no machine number and
 //! says so in its own doc comment, in a line that starts `Not a machine number:` and gives the reason. The scan reads that line
 //! and requires a reason after it; a constant that does not carry the line is a hit whatever it is called.
-#![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -103,7 +108,7 @@ fn the_scan_sees_a_number_constant_with_a_machine_word_and_not_a_text_or_a_plain
     assert!(machine_constant("const WARP_SUM: &str = \"warp_sum\";").is_none());
     assert!(machine_constant("const OTHER: i64 = 5;").is_none());
     assert!(machine_constant("const SLOT_PARAM_PLANE: u32 = 1 << 1;").is_none());
-    assert!(machine_constant("const GEMM_PER_LANE: i64 = -1;").is_none());
+    assert!(machine_constant("const GEMM_PER_SAMPLE: i64 = -1;").is_none());
     assert!(machine_constant("    let warp = 32;").is_none());
 }
 

@@ -1,24 +1,28 @@
 //! The placement of wide values: a kernel for a device, or whose loops the host runs interchanged, keeps each wide value that
-//! needs a plane in a scratch plane, so the lane rows hold what a loop carries. The IR rewrite is the wing's; this module decides
+//! needs a plane in a scratch plane, so the sample rows hold what a loop carries. The IR rewrite is the wing's; this module decides
 //! when it runs, with which numbers of the deciding card, and how a two-path kernel's single step shares the planes of the fused
 //! body.
 use super::card::BuildNumbers;
 use super::real_bytes;
 use super::request::{KernelRequest, Member, WideForm};
 use super::{canonical, leaf_slots, Pending};
-use aether_writers::door;
-use aether_writers::ir::analysis::interchanged_loops;
-use aether_writers::refuse::{bad, fault, Refusal};
-use aether_writers::RxCtx;
+use crate::backend::InterchangedLoops;
+use aether_contract::refuse::{bad, fault, Refusal};
 use raptor_ir::door::RX_OK;
 use raptor_ir::record::Ctx;
 use raptor_wings::place::rw_wide_place;
+use rcore::integers::IndexWidth;
 use std::ffi::{c_int, CString};
 
-/// Whether the host runs the member's loops interchanged, which is when its wide values are placed in scratch planes.
-pub(super) fn interchanged(ctx: *mut Ctx, member: &Member) -> Result<bool, Refusal> {
-    let (walk, _) = canonical(ctx, member)?;
-    Ok(!interchanged_loops(ctx as *mut RxCtx, walk)?.is_empty())
+/// Whether the target runs the member's loops interchanged, as its backend answers, which is when its wide values are placed in
+/// scratch planes.
+pub(super) fn interchanged(
+    ctx: *mut Ctx,
+    member: &Member,
+    (width, interchanged_loops): (IndexWidth, InterchangedLoops),
+) -> Result<bool, Refusal> {
+    let (walk, _) = canonical(ctx, member, width)?;
+    Ok(!interchanged_loops(ctx, walk)?.is_empty())
 }
 
 /// The unit's body placed, and a two-path unit's single step placed beside it in planes of its own; whether anything changed.
@@ -28,7 +32,7 @@ pub(super) fn place_unit(
     card: &BuildNumbers,
     unit: &mut Pending,
 ) -> Result<bool, Refusal> {
-    let (walk, _) = canonical(ctx, &unit.member)?;
+    let (walk, _) = canonical(ctx, &unit.member, request.kernel_index_width()?)?;
     let held: Vec<String> = leaf_slots(ctx, walk)?.into_iter().map(|s| s.name).collect();
     let mut changed = false;
     if let Some(sinks) = place_sinks(ctx, request, card, &unit.member.sinks, &[])? {
@@ -36,7 +40,7 @@ pub(super) fn place_unit(
         changed = true;
     }
     if unit.one_step.is_some() {
-        let (walk, _) = canonical(ctx, &unit.member)?;
+        let (walk, _) = canonical(ctx, &unit.member, request.kernel_index_width()?)?;
         let made: Vec<String> = leaf_slots(ctx, walk)?
             .into_iter()
             .map(|slot| slot.name)
@@ -52,19 +56,19 @@ pub(super) fn place_unit(
         }
     }
     if changed {
-        share_planes(ctx, unit)?;
+        share_planes(ctx, unit, request.kernel_index_width()?)?;
     }
     Ok(changed)
 }
 
 /// Declares on the unit's body every argument its single step binds that the body does not, so both bodies read the planes of
 /// both.
-fn share_planes(ctx: *mut Ctx, unit: &mut Pending) -> Result<(), Refusal> {
+fn share_planes(ctx: *mut Ctx, unit: &mut Pending, width: IndexWidth) -> Result<(), Refusal> {
     let Some(step) = &unit.one_step else {
         return Ok(());
     };
-    let (own, _) = canonical(ctx, &unit.member)?;
-    let (other, _) = canonical(ctx, step)?;
+    let (own, _) = canonical(ctx, &unit.member, width)?;
+    let (other, _) = canonical(ctx, step, width)?;
     let held = leaf_slots(ctx, own)?;
     for slot in leaf_slots(ctx, other)? {
         if !held
@@ -87,7 +91,7 @@ pub(super) fn place_sinks(
     taken: &[String],
 ) -> Result<Option<Vec<u32>>, Refusal> {
     let limits = card
-        .wide_limits(real_bytes(request.scalar))
+        .wide_limits(real_bytes(request.precision))
         .ok_or_else(|| fault("the build card has no wide thresholds for the scalar"))?;
     let text = |text: String| CString::new(text).map_err(|_| bad("a NUL in a plane name"));
     let form = text(format!("{:?}", request.settings.fold_form).to_lowercase())?;
@@ -114,7 +118,7 @@ pub(super) fn place_sinks(
         )
     };
     if status != RX_OK {
-        return Err(door::failed(ctx as *mut RxCtx, status));
+        return Err(super::door_refusal(ctx, "place", status));
     }
     made.truncate(count);
     Ok((changed != 0).then_some(made))
