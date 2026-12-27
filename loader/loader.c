@@ -95,17 +95,13 @@ static void leave(ob_backend* lib)
         atomic_fetch_sub(&lib->word, 1);
 }
 
-/* Sets *out to a refusal "<step>: <message>" of status and code, holding lib's count (given back
-   when the answer cannot be allocated); returns status. */
-static int32_t refuse(ob_backend* lib, ob_answer** out, int32_t status, const char* code,
-    const char* step, const char* format, ...)
+/* Sets *out to a refusal of status and code whose text is "<step>: <message>", or the message alone
+   when named is 0, holding lib's count (given back when the answer cannot be allocated); returns
+   status. */
+static int32_t refuse_text(ob_backend* lib, ob_answer** out, int32_t status, const char* code,
+    const char* step, int named, const char* message)
 {
-    char message[4096];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(message, sizeof message, format, args);
-    va_end(args);
-    size_t len       = strlen(step) + 2 + strlen(message);
+    size_t len       = (named ? strlen(step) + 2 : 0) + strlen(message);
     ob_answer* found = calloc(1, sizeof *found + len + 1);
     if (!found) {
         leave(lib);
@@ -113,7 +109,10 @@ static int32_t refuse(ob_backend* lib, ob_answer** out, int32_t status, const ch
         return RX_REFUSED;
     }
     char* text = (char*)(found + 1);
-    snprintf(text, len + 1, "%s: %s", step, message);
+    if (named)
+        snprintf(text, len + 1, "%s: %s", step, message);
+    else
+        snprintf(text, len + 1, "%s", message);
     found->status       = status;
     found->n_parts      = 1;
     found->code         = known_code(code) ? known_code(code) : CODES[0];
@@ -123,6 +122,18 @@ static int32_t refuse(ob_backend* lib, ob_answer** out, int32_t status, const ch
     found->lib          = lib;
     *out                = found;
     return status;
+}
+
+/* The refusal "<step>: <message>" of status and code, the message made as printf makes it. */
+static int32_t refuse(ob_backend* lib, ob_answer** out, int32_t status, const char* code,
+    const char* step, const char* format, ...)
+{
+    char message[4096];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof message, format, args);
+    va_end(args);
+    return refuse_text(lib, out, status, code, step, 1, message);
 }
 
 /* Starts a call on lib: refuses a NULL or closed handle, else adds one to its count. */
@@ -186,7 +197,10 @@ static int32_t answer_reply(ob_backend* lib, void (*release)(ob_reply*), const c
         return refuse(lib, out, RX_PANIC, "", step, "the library's reply breaks the door: %s", why);
     }
     if (status != RX_OK) {
-        int32_t given = refuse(lib, out, status, reply->code, step, "%s", reply->text);
+        /* A step that declines a construct (RX_REFUSED, code "") states what the caller changes,
+           and its sentence is the answer; every other outcome keeps the step that locates it. */
+        int declined  = status == RX_REFUSED && (!reply->code || !*reply->code);
+        int32_t given = refuse_text(lib, out, status, reply->code, step, !declined, reply->text);
         release(reply);
         return given;
     }

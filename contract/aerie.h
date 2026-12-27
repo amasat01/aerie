@@ -24,10 +24,13 @@
      door_number (ob_open only: the library speaks another door number).
    - RX_PANIC: code "". A panic in the library ("<step>: panic in <step>"), or a library reply
      that breaks the reply protocol below.
-   Every refusal's text is "<step>: <message>". The step is the loader's open, close, load,
-   declare or canonical, else the entry's name without ob_; the loader writes "<step>: " for
-   every refusal, its own and the library's, and the step that refused writes the message. A code
-   is never in the text; a code is a static text of the loader, valid for the process.
+   Every refusal's text is "<step>: <message>", except the one a step gives to decline a construct
+   (RX_REFUSED with the code ""): there the text is the step's sentence alone, which names what the
+   caller changes. The step is the loader's open, close, load, declare or canonical, else the
+   entry's name without ob_; the loader writes "<step>: " for every other refusal, its own and the
+   library's, because there the step locates the defect, and the step that refused writes the
+   message. A code is never in the text; a code is a static text of the loader, valid for the
+   process.
 
    NULL AND CLOSED. The loader checks the arguments of every entry before any library code runs.
    An entry given out NULL returns RX_BADARG, writes nothing and calls nothing. lib NULL is refused

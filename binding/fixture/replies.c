@@ -66,6 +66,12 @@ static int32_t card(const char* name, ob_reply* reply)
         return write_reply(reply, RX_OK, "x", 1, 1, "io");
     if (strcmp(name, "code_on_badarg") == 0)
         return write_reply(reply, RX_BADARG, "x", 1, 1, "io");
+    if (strcmp(name, "declined") == 0)
+        return write_reply(reply, RX_REFUSED, "solve it before the steps", 25, 1, "");
+    if (strcmp(name, "tool_failed") == 0)
+        return write_reply(reply, RX_REFUSED, "the compiler failed", 19, 1, "tool_failed");
+    if (strcmp(name, "faulted") == 0)
+        return write_reply(reply, RX_PANIC, "an expectation of the walk did not hold", 39, 1, NULL);
     if (strcmp(name, "long") == 0) {
         atomic_fetch_add(&long_answers, 1);
         char* text = malloc(LONG_ANSWER + 1);

@@ -513,6 +513,16 @@ static void check_library_replies(const char* folder)
         want, sizeof want, "card: ob_reply: size %zu, the library's differs", sizeof(ob_reply));
     verdict(&r, r.status == RX_BADARG && strcmp(r.text, want) == 0,
         "a library reply of another size is refused naming the size");
+    ASK(&r, ob_card, lib, "declined");
+    verdict(&r, r.status == RX_REFUSED && strcmp(r.text, "solve it before the steps") == 0,
+        "a step that declines a construct reaches the caller as its sentence alone");
+    ASK(&r, ob_card, lib, "tool_failed");
+    verdict(&r, r.status == RX_REFUSED && strcmp(r.text, "card: the compiler failed") == 0,
+        "a refusal with a code keeps the step that gave it");
+    ASK(&r, ob_card, lib, "faulted");
+    verdict(&r,
+        r.status == RX_PANIC && strcmp(r.text, "card: an expectation of the walk did not hold") == 0,
+        "a fault of the pipeline keeps the step that locates it");
     int answered = ASK(&r, ob_card, lib, "long") == RX_OK && r.len == (size_t)1 << 21
         && r.part_lens[0] == r.len;
     ASK(&r, ob_card, lib, "long_answers");
