@@ -209,6 +209,70 @@ fn dispatched(class: &str) -> typed::Call {
     call("branches", &nodes, &[11], ("\"k\", \"a\", \"y\"", ""))
 }
 
+/// A dispatch whose first branch holds the products of 33 x 33 matrices and whose second holds those of 20 x 20 matrices.
+fn dispatched_unequally(class: &str) -> typed::Call {
+    let k = "Leaf|int32|()|'index'|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'k'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))";
+    let cast = "Op|i32|()|None|(#0,)|(('kind', 'cast'), ('literal', 'i32'))";
+    let b = "Leaf|f64|(20, 20)|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'b'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))";
+    let small = |x: usize, y: usize| {
+        format!("Op|f64|(20, 20)|None|(#{x}, #{y})|(('kind', 'mm'), ('literal', None))")
+    };
+    let first =
+        |of: usize| format!("Op|f64|()|None|(#{of},)|(('kind', 'component'), ('literal', (0, 0)))");
+    let dispatch = format!("{class}|f64|()|None|(#1, #5, #9, #5)|()");
+    let assign = "Assign|f64|()|None|(#10,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'), ('axes', ()))";
+    let nodes = [
+        k.into(),
+        cast.into(),
+        A.into(),
+        product(2, 2),
+        product(3, 3),
+        first(4),
+        b.into(),
+        small(6, 6),
+        small(7, 7),
+        first(8),
+        dispatch,
+        assign.into(),
+    ];
+    call("unequal", &nodes, &[11], ("\"k\", \"a\", \"b\", \"y\"", ""))
+}
+
+#[test]
+fn the_branches_of_a_group_that_hold_matrices_of_different_sizes_each_declare_their_own_slice() {
+    for class in ["AutoDispatch", "SegmentedDispatch"] {
+        let answer = lowered(&dispatched_unequally(class));
+        for unit in &answer.units {
+            for plane in &unit.meta.body.team_planes {
+                let slots: Vec<_> = unit
+                    .meta
+                    .body
+                    .slots
+                    .iter()
+                    .filter(|s| s.name == plane.name)
+                    .collect();
+                assert_eq!(slots.len(), 1, "{class} {}: {}", unit.meta.name, plane.name);
+                assert_eq!(
+                    slots[0].shape,
+                    [plane.size],
+                    "{class} {}: {}",
+                    unit.meta.name,
+                    plane.name
+                );
+            }
+        }
+        let sizes: Vec<i64> = answer
+            .units
+            .iter()
+            .flat_map(|u| u.meta.body.team_planes.iter().map(|p| p.size))
+            .collect();
+        assert!(
+            sizes.contains(&1089) && sizes.contains(&400),
+            "{class}: {sizes:?}"
+        );
+    }
+}
+
 #[test]
 fn the_branch_units_of_a_dispatch_group_record_their_planes_and_lookup_slots() {
     for class in ["AutoDispatch", "SegmentedDispatch"] {

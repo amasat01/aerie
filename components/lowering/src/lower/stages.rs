@@ -700,6 +700,35 @@ fn staged(
     Ok(out)
 }
 
+/// Whether the unit's note is a block of its own: a unit that covers one run of a segmented input is an alternative of its
+/// dispatch group, and a unit that only holds is no stage of anything.
+fn is_own_block(unit: &Pending, note: &Note) -> bool {
+    unit.segment.is_some() || note.stage.is_none()
+}
+
+/// The held planes the unit `at` of `pending` reads its made slots from, as the names and slice sizes: its own when its note is
+/// a block of its own, else those of the units that share the one sequence of stages. A name is only unique within a block, as
+/// the alternatives of a group each name their planes from `hd0`.
+pub(super) fn held_seen_by(pending: &[Pending], at: usize) -> Vec<(String, i64)> {
+    let own = pending[at]
+        .note
+        .as_ref()
+        .is_none_or(|note| is_own_block(&pending[at], note));
+    pending
+        .iter()
+        .enumerate()
+        .filter_map(|(i, unit)| Some((i, unit, unit.note.as_ref()?)))
+        .filter(|&(i, unit, note)| {
+            if own {
+                i == at
+            } else {
+                !is_own_block(unit, note)
+            }
+        })
+        .flat_map(|(_, _, note)| note.held.clone())
+        .collect()
+}
+
 /// The stage blocks from the notes of the units. The units that run one after the other (the stages of a cut kernel, the
 /// pieces of a chain) share one block. A unit that covers one run of a segmented input is an alternative of its dispatch
 /// group, never a stage after another branch: its note is a block of its own, with its own scratch planes.
@@ -711,7 +740,7 @@ pub(super) fn blocks(pending: &[Pending]) -> Vec<StageBlock> {
         let Some(note) = unit.note.as_ref() else {
             continue;
         };
-        if unit.segment.is_some() || note.stage.is_none() {
+        if is_own_block(unit, note) {
             let mut own = StageBlock {
                 holder: Some(unit.member.name.clone()),
                 ..StageBlock::default()

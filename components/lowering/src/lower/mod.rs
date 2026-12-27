@@ -608,14 +608,13 @@ fn written(
     mut pending: Vec<Pending>,
 ) -> Result<Vec<UnitAnswer>, Refusal> {
     // a warp unit's stage block states the team its writer answered, so the blocks are made once every unit is written
-    let held: Vec<(String, i64)> = pending
-        .iter()
-        .filter_map(|unit| unit.note.as_ref())
-        .flat_map(|note| note.held.clone())
+    let seen: Vec<Vec<(String, i64)>> = (0..pending.len())
+        .map(|at| stages::held_seen_by(&pending, at))
         .collect();
     let mut units = pending
         .iter_mut()
-        .map(|unit| write(ctx, request, cards, (unit, &held)))
+        .zip(&seen)
+        .map(|(unit, held)| write(ctx, request, cards, (unit, held)))
         .collect::<Result<Vec<_>, _>>()?;
     let blocks = stages::blocks(&pending);
     for block in &blocks {
