@@ -23,13 +23,15 @@ pub(super) fn shape(unit: &mut Unit) {
 
 /// The team the writer answered for a unit written as a warp per sample, as the stage block of the unit states it.
 pub(super) fn state_team(note: &mut Note, team: TeamAnswer) {
-    note.stage.team = Some(TeamRecord {
-        threads: team.threads,
-        lanes: team.lanes,
-        warps: team.warps,
-        keys: None,
-        scatter: None,
-    });
+    if let Some(stage) = note.stage.as_mut() {
+        stage.team = Some(TeamRecord {
+            threads: team.threads,
+            lanes: team.lanes,
+            warps: team.warps,
+            keys: None,
+            scatter: None,
+        });
+    }
 }
 
 /// Whether the request asks for the warp form, or leaves it to the automatic choice. Only this library's own writer decides: the form
@@ -168,13 +170,13 @@ fn note(ctx: *mut Ctx, member: &Member) -> Result<Note, Refusal> {
         return Err(stores_cells());
     }
     Ok(Note {
-        stage: super::stage_block::StageRecord {
+        stage: Some(super::stage_block::StageRecord {
             kernel: member.name.clone(),
             cells_in: vec![],
             cells_out: vec![],
             space: StageSpace::Samples,
             team: None,
-        },
+        }),
         cells: vec![],
         planes: vec![],
         held: vec![],

@@ -775,7 +775,8 @@ fn write_target(
     if pending
         .note
         .as_ref()
-        .is_some_and(|note| note.stage.space == stage_block::StageSpace::Run)
+        .and_then(|note| note.stage.as_ref())
+        .is_some_and(|stage| stage.space == stage_block::StageSpace::Run)
     {
         unit.form = Form::Once;
     }

@@ -40,8 +40,8 @@ use raptor_wings::team::{Grid as TeamGrid, Plane, TeamLimits, TeamSpec, Unit, Wa
 /// What the answer's stage block holds of one unit.
 #[derive(Clone)]
 pub(crate) struct Note {
-    /// The unit as a stage of its kernel.
-    pub stage: StageRecord,
+    /// The unit as a stage of its kernel; none for a whole unit that only holds values, which is no stage of anything.
+    pub stage: Option<StageRecord>,
     /// The cells of the kernel (carried by its first unit).
     pub cells: Vec<CellRecord>,
     /// The scratch planes the unit's placement made.
@@ -171,7 +171,7 @@ fn one_unit(
                 vec![]
             };
             if placed || !held.is_empty() {
-                unit.note = Some(whole_note(ctx, &unit, held)?);
+                unit.note = Some(whole_note(ctx, &unit, (placed, held))?);
             }
             Ok(vec![unit])
         }
@@ -207,24 +207,34 @@ fn placement_wanted(
     Ok(device || (cards.deciding.interchanges_loops && interchanged(ctx, member, asked)?))
 }
 
-/// What a placed or holding whole kernel says of itself: one stage, its cells and the planes its placement and its held plan made.
-fn whole_note(ctx: *mut Ctx, unit: &Pending, held: Vec<PlaneRecord>) -> Result<Note, Refusal> {
+/// What a placed or holding whole kernel says of itself: the planes its placement and its held plan made, and, when it is placed,
+/// the one stage it is and its cells. A unit that only holds is not split: it keeps its own cells and records no stage.
+fn whole_note(
+    ctx: *mut Ctx,
+    unit: &Pending,
+    (placed, held): (bool, Vec<PlaneRecord>),
+) -> Result<Note, Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let context = unsafe { &*ctx };
     let mut sinks = unit.member.sinks.clone();
     sinks.extend(unit.one_step.iter().flat_map(|step| step.sinks.clone()));
+    let cells = if placed {
+        cell_records(
+            stored_cells(context, &unit.member.sinks).map_err(wing)?,
+            &[],
+        )
+    } else {
+        vec![]
+    };
     Ok(Note {
-        stage: StageRecord {
+        stage: placed.then(|| StageRecord {
             kernel: unit.member.name.clone(),
             cells_in: vec![],
             cells_out: vec![],
             space: StageSpace::Samples,
             team: None,
-        },
-        cells: cell_records(
-            stored_cells(context, &unit.member.sinks).map_err(wing)?,
-            &[],
-        ),
+        }),
+        cells,
         held: slices(&held),
         planes: [planes_under(context, &sinks)?, held].concat(),
         keyed: vec![],
@@ -658,13 +668,13 @@ fn staged(
             boxable: unit.boxable && team.is_none() && !apart,
             team: team.clone(),
             note: Some(Note {
-                stage: StageRecord {
+                stage: Some(StageRecord {
                     kernel: name,
                     cells_in: stage.cells_in.clone(),
                     cells_out: stage.cells_out.clone(),
                     space,
                     team: team.as_ref().map(team_record),
-                },
+                }),
                 cells: if first { cells.clone() } else { vec![] },
                 planes,
                 held,
@@ -701,8 +711,11 @@ pub(super) fn blocks(pending: &[Pending]) -> Vec<StageBlock> {
         let Some(note) = unit.note.as_ref() else {
             continue;
         };
-        if unit.segment.is_some() {
-            let mut own = StageBlock::default();
+        if unit.segment.is_some() || note.stage.is_none() {
+            let mut own = StageBlock {
+                holder: Some(unit.member.name.clone()),
+                ..StageBlock::default()
+            };
             add(&mut own, note);
             alternatives.push(own);
         } else {
@@ -719,7 +732,7 @@ pub(super) fn blocks(pending: &[Pending]) -> Vec<StageBlock> {
 
 /// Adds what one unit's note says to a block; a scratch plane two stages share is recorded once.
 fn add(block: &mut StageBlock, note: &Note) {
-    block.stages.push(note.stage.clone());
+    block.stages.extend(note.stage.clone());
     block.cells.extend(note.cells.iter().cloned());
     block.keyed.extend(note.keyed.iter().cloned());
     block.source = block.source.take().or_else(|| note.source.clone());

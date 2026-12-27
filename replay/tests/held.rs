@@ -388,3 +388,36 @@ fn a_build_of_the_host_and_the_c_library_keeps_the_plan_of_each() {
         "the C library states no held slot"
     );
 }
+
+#[test]
+fn a_whole_unit_that_only_holds_records_its_planes_and_slots_and_no_stage() {
+    let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
+    let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    assert_eq!(answer.units.len(), 1, "a whole unit is not split");
+    let meta = &answer.units[0].meta;
+    assert!(meta.stages.is_empty(), "a unit that only holds is no stage");
+    assert!(meta.body.cells.is_empty(), "it stores no cell");
+    let planes: Vec<_> = meta
+        .body
+        .team_planes
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(planes, ["hd0", "hd1"]);
+    for plane in planes {
+        let slots = meta.body.slots.iter().filter(|s| s.name == plane);
+        assert_eq!(slots.count(), 1, "{plane} has its made slot");
+    }
+}
+
+#[test]
+fn a_whole_unit_that_is_placed_keeps_its_one_stage_block() {
+    let answer = lowered(
+        &typed::calls()
+            .into_iter()
+            .find(|c| c.name == "fill_mask_device")
+            .unwrap(),
+    );
+    let meta = &answer.units[0].meta;
+    assert_eq!(meta.stages.len(), 1);
+}

@@ -121,13 +121,13 @@ pub(super) fn expand(
         };
         let mut unit = Pending::of(&member, None);
         unit.note = cut.then_some(Note {
-            stage: StageRecord {
+            stage: Some(StageRecord {
                 kernel: member.name.clone(),
                 cells_in: vec![],
                 cells_out: vec![],
                 space: StageSpace::Samples,
                 team: None,
-            },
+            }),
             cells: vec![],
             held: vec![],
             planes: piece

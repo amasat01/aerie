@@ -1235,7 +1235,11 @@ pub(super) fn stages(
     block: &StageBlock,
     scatter_chunks: i64,
 ) -> Result<(), Refusal> {
-    let first = block.stages.first().map(|s| s.kernel.as_str());
+    let first = block
+        .stages
+        .first()
+        .map(|s| s.kernel.as_str())
+        .or(block.holder.as_deref());
     let refs: Vec<(String, String)> = units
         .iter()
         .map(|u| (u.meta.name.clone(), u.meta.digest.clone()))
@@ -1290,6 +1294,11 @@ pub(super) fn stages(
     for plane in &block.team_planes {
         planes.push(team_plane(plane, &mut keyed, &view)?);
     }
+    if block.stages.is_empty() {
+        // a unit that only holds is not split: it keeps its own cells and keyed planes, and states the planes its slots read
+        meta.body.team_planes = planes;
+        return bind_plane_dtypes(units, block);
+    }
     for stage in &block.stages {
         let (space, plane) = stage_space(&stage.space);
         let digest = refs
@@ -1341,7 +1350,11 @@ pub(super) fn stages(
     meta.body.scatter_chunks = if scatters { scatter_chunks } else { 0 };
     meta.body.team_planes = planes;
     state_keyed_outputs(units, at, block);
-    // a scratch plane is bound by the stage units under its own name: those slots hold the plane's element type
+    bind_plane_dtypes(units, block)
+}
+
+/// A scratch plane is bound by the units under its own name: those slots hold the plane's element type.
+fn bind_plane_dtypes(units: &mut [UnitAnswer], block: &StageBlock) -> Result<(), Refusal> {
     for unit in units.iter_mut() {
         for slot in &mut unit.meta.body.slots {
             let plane = block

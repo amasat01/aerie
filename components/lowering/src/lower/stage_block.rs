@@ -132,6 +132,8 @@ pub(crate) struct StageBlock {
     pub(crate) team_planes: Vec<PlaneRecord>,
     /// The keyed planes of the stages.
     pub(crate) keyed: Vec<KeyedRecord>,
+    /// The unit that carries the planes of a block with no stage: a whole unit that only holds values.
+    pub(crate) holder: Option<String>,
     /// The unit of a cut kernel that lists its stages and has no entry of its own: the caller's view of the kernel.
     pub(crate) source: Option<UnitMeta>,
 }
