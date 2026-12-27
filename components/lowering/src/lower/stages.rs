@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use super::active::{self, COUNT_PLANE, MAP_PLANE};
 use super::card::BuildNumbers;
 use super::meta_fill;
-use super::placed::{interchanged, place_sinks, place_unit};
+use super::placed::{hold_sinks, hold_unit, interchanged, place_sinks, place_unit};
 use super::request::{DeclaredSlot, KernelRequest, Member, PlaneFacts, ROLES};
 use super::stage_block::{
     CellRecord, KeyedRecord, KeysGrid, PlaneRecord, ScatterGrid, StageBlock, StageRecord,
@@ -29,6 +29,7 @@ use aether_contract::types::{
     Active, Dtype, Form, Grid, KeyAxis, Scalar, Step, StepOp, TeamShape, TeamStage, Walk,
 };
 use raptor_ir::record::{Ctx, Fault};
+use raptor_wings::held::HeldUnit;
 use raptor_wings::scatter;
 use raptor_wings::stages::Keyed;
 use raptor_wings::stages::{
@@ -45,6 +46,8 @@ pub(crate) struct Note {
     pub cells: Vec<CellRecord>,
     /// The scratch planes the unit's placement made.
     pub planes: Vec<PlaneRecord>,
+    /// The held planes among them, each with the elements of a slice: the door's made slots of the unit read them.
+    pub held: Vec<(String, i64)>,
     /// The keyed planes of the kernel (carried by its first unit).
     pub keyed: Vec<KeyedRecord>,
     /// The unit that lists the stages of a cut kernel (carried by its first unit).
@@ -52,7 +55,7 @@ pub(crate) struct Note {
 }
 
 /// A wing refusal as the refusal of the request.
-fn wing(why: Fault) -> Refusal {
+pub(super) fn wing(why: Fault) -> Refusal {
     match why {
         Fault::Refused(reason) => bad(reason),
         other => fault(format!("stages: {other:?}")),
@@ -159,10 +162,16 @@ fn one_unit(
             "the block stages of a sum over the samples of a key of this shape",
         )),
         Stages::Whole => {
-            if placement_wanted(ctx, request, cards, (&unit.member, unit.lanes.is_some()))?
-                && place_unit(ctx, request, card, &mut unit)?
-            {
-                unit.note = Some(whole_note(ctx, &unit)?);
+            let placed =
+                placement_wanted(ctx, request, cards, (&unit.member, unit.lanes.is_some()))?
+                    && place_unit(ctx, request, card, &mut unit)?;
+            let held = if cards.scratch_planes {
+                hold_unit(ctx, request, card, &mut unit)?
+            } else {
+                vec![]
+            };
+            if placed || !held.is_empty() {
+                unit.note = Some(whole_note(ctx, &unit, held)?);
             }
             Ok(vec![unit])
         }
@@ -198,8 +207,8 @@ fn placement_wanted(
     Ok(device || (cards.deciding.interchanges_loops && interchanged(ctx, member, asked)?))
 }
 
-/// What a placed whole kernel says of itself: one stage, its cells and the planes its placement made.
-fn whole_note(ctx: *mut Ctx, unit: &Pending) -> Result<Note, Refusal> {
+/// What a placed or holding whole kernel says of itself: one stage, its cells and the planes its placement and its held plan made.
+fn whole_note(ctx: *mut Ctx, unit: &Pending, held: Vec<PlaneRecord>) -> Result<Note, Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; it is only read here.
     let context = unsafe { &*ctx };
     let mut sinks = unit.member.sinks.clone();
@@ -216,10 +225,16 @@ fn whole_note(ctx: *mut Ctx, unit: &Pending) -> Result<Note, Refusal> {
             stored_cells(context, &unit.member.sinks).map_err(wing)?,
             &[],
         ),
-        planes: planes_under(context, &sinks)?,
+        held: slices(&held),
+        planes: [planes_under(context, &sinks)?, held].concat(),
         keyed: vec![],
         source: None,
     })
+}
+
+/// The planes of `held` as the names and slice sizes of the made slots that read them.
+fn slices(held: &[PlaneRecord]) -> Vec<(String, i64)> {
+    held.iter().map(|p| (p.name.clone(), p.size)).collect()
 }
 
 /// The cells as the answer records them: one a later stage reads is the runtime's own unless the caller declares it.
@@ -535,6 +550,42 @@ fn wide_wanted(
     Ok(wide)
 }
 
+/// The names the sinks of the stages of a cut use.
+fn stage_names(ctx: *mut Ctx, cut: &Cut) -> Result<Vec<String>, Refusal> {
+    // SAFETY: `ctx` is the live context the caller holds; it is only read here.
+    let context = unsafe { &*ctx };
+    let mut taken = vec![];
+    for stage in &cut.stages {
+        taken.extend(names_under(context, &stage.sinks).map_err(wing)?);
+    }
+    Ok(taken)
+}
+
+/// The held values of a stage placed in planes, which are added to `planes` with their names to `taken`: a plane of a key for a
+/// stage over keys. A team stage holds nothing: its sinks are markers.
+fn hold_stage(
+    ctx: *mut Ctx,
+    cards: &Cards,
+    (sinks, planes, taken): (&mut Vec<u32>, &mut Vec<PlaneRecord>, &mut Vec<String>),
+    (space, team): (&StageSpace, &Option<TeamSpec>),
+) -> Result<Vec<(String, i64)>, Refusal> {
+    if team.is_some() || !cards.scratch_planes {
+        return Ok(vec![]);
+    }
+    let (unit, keys) = match space {
+        StageSpace::Samples => (HeldUnit::Sample, None),
+        StageSpace::Run => (HeldUnit::Once, None),
+        StageSpace::Keys(keyed) => (HeldUnit::Key, Some(keyed)),
+    };
+    let fold_min = cards.deciding.rolled_fold_min;
+    let (held, made) = hold_sinks(ctx, (unit, fold_min), sinks, (taken, keys))?;
+    taken.extend(made.iter().map(|p| p.name.clone()));
+    let sizes = slices(&made);
+    planes.extend(made);
+    *sinks = held;
+    Ok(sizes)
+}
+
 /// The pending units of a cut kernel, its wide values placed in scratch planes shared across the stages.
 fn staged(
     ctx: *mut Ctx,
@@ -542,22 +593,9 @@ fn staged(
     cards: &Cards,
     (unit, cut): (Pending, Cut),
 ) -> Result<Vec<Pending>, Refusal> {
-    // SAFETY: `ctx` is the live context the caller holds; it is only read here.
-    let mut taken: Vec<String> = vec![];
-    for stage in &cut.stages {
-        taken.extend(names_under(unsafe { &*ctx }, &stage.sinks).map_err(wing)?);
-    }
+    let mut taken = stage_names(ctx, &cut)?;
     let cells = cell_records(cut.cells.clone(), &request.planes);
-    let keyed: Vec<KeyedRecord> = cut
-        .keyed
-        .iter()
-        .map(|k| KeyedRecord {
-            name: k.name.clone(),
-            width: k.width,
-            axes: k.kept.clone(),
-            payload: k.payload.clone(),
-        })
-        .collect();
+    let keyed: Vec<KeyedRecord> = cut.keyed.iter().map(keyed_record).collect();
     let made = cut_corrections(ctx, &cut)?;
     let wide = wide_wanted(ctx, request, cards, (&unit, &cut, &made))?;
     let mut out = vec![];
@@ -579,6 +617,12 @@ fn staged(
         let first = index == 0;
         let team = stage.team.clone();
         let space = space_record(stage, &cut.keyed, &unit.member.name)?;
+        let held = hold_stage(
+            ctx,
+            cards,
+            (&mut sinks, &mut planes, &mut taken),
+            (&space, &team),
+        )?;
         let apart = space.is_apart();
         let declared = match &team {
             Some(spec) if !spec.steps.is_empty() => {
@@ -623,6 +667,7 @@ fn staged(
                 },
                 cells: if first { cells.clone() } else { vec![] },
                 planes,
+                held,
                 keyed: if first { keyed.clone() } else { vec![] },
                 source: None,
             }),

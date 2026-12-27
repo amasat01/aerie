@@ -37,12 +37,15 @@ fn the_description_of_every_unit_of_the_fixture_states_its_meta() {
             let description = description_of(unit);
             let width = description.get("address_bytes").expect("address_bytes");
             assert_eq!(width.int(), i64::from(unit.meta.address_bytes));
+            // the made slots of a held plane are the door's, stated apart from the slots a caller binds
+            let held: Vec<&str> = description.get("held_slots").map_or_else(Vec::new, names);
             let slots: Vec<&str> = unit
                 .meta
                 .body
                 .slots
                 .iter()
                 .map(|s| s.name.as_str())
+                .filter(|name| !held.contains(name))
                 .collect();
             assert_eq!(
                 names(description.get("slots").expect("slots")),

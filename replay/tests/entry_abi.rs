@@ -154,8 +154,10 @@ fn door_planes_of(
                     .collect()
             })
         };
-        let (stated, door) = (names("arg_spec"), names("door_made"));
-        made.extend(door.clone());
+        // the door makes the planes of its own and the planes of the values a unit holds
+        let (stated, made_here) = (names("arg_spec"), names("door_made"));
+        let door = [made_here.clone(), names("held_slots")].concat();
+        made.extend(made_here);
         for text in &unit.texts {
             let bound = bound_by(&text.text, &text.entry);
             let caller: Vec<String> = bound

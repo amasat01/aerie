@@ -129,6 +129,7 @@ pub(super) fn expand(
                 team: None,
             },
             cells: vec![],
+            held: vec![],
             planes: piece
                 .planes
                 .into_iter()

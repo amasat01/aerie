@@ -695,13 +695,14 @@ fn differs(a: &UnitMeta, b: &UnitMeta) -> Option<&'static str> {
 /// The members of a description that only the target's own library states: the stage list and the units a split makes, the digests
 /// of the derived units its entries load, and the cells, team planes and wide inputs of its text.
 /// Also the counts of the finishing step that only a library's own text gives (a host text counts none).
-const PLAN_MEMBERS: [&str; 10] = [
+const PLAN_MEMBERS: [&str; 11] = [
     "contractions",
     "derived",
     "stages",
     "source",
     "cells",
     "team_planes",
+    "held_slots",
     "wide_inputs",
     "step_ops",
     "fp64_ops_ir",

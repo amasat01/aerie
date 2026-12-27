@@ -12,7 +12,7 @@ mod merge_input;
 mod typed;
 use aerie_lowering::lower::request::{IndexSet, KernelAnswer};
 use aerie_lowering::lower::unit_meta::{
-    DerivedRole, Dispatch, DispatchStrategy, LinkForm, SlotRole, UnitMeta, WireDtype,
+    DerivedRole, Dispatch, DispatchStrategy, LinkForm, SlotRole, UnitMeta, WideLayout, WireDtype,
 };
 use aerie_replay::Target;
 use aether_contract::json::Json;
@@ -226,7 +226,7 @@ fn an_automatic_group_built_for_both_targets_merges_to_one_meta_that_each_answer
 fn each_branch_unit_of_a_segmented_kernel_lists_itself_alone_as_its_stage_with_scratch_of_its_own()
 {
     // the branches are alternatives over runs of samples, never stages launched one after the other: a branch whose wide value is
-    // placed in scratch records one stage (itself) and a scratch plane, as a kernel that is not segmented does
+    // placed in scratch records one stage (itself) and its placement plane, as a kernel that is not segmented does
     let lowered = answer("fill_mask_seg_device");
     for name in [
         "fill_mask_seg__k0",
@@ -236,7 +236,13 @@ fn each_branch_unit_of_a_segmented_kernel_lists_itself_alone_as_its_stage_with_s
         let meta = unit(&lowered, name);
         let stages: Vec<&str> = meta.stages.iter().map(|s| s.unit.name.as_str()).collect();
         assert_eq!(stages, [name]);
-        assert_eq!(meta.body.team_planes.len(), 1, "{name}");
+        let planes: Vec<(&str, bool)> = meta
+            .body
+            .team_planes
+            .iter()
+            .map(|p| (p.name.as_str(), p.wide != WideLayout::None))
+            .collect();
+        assert_eq!(planes, [("hwd0", true)], "{name}");
     }
 }
 

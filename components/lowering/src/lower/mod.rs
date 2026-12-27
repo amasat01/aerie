@@ -235,6 +235,8 @@ pub(crate) struct Cards {
     writer: Writer,
     /// The backend's answer to which loops of a walk the target runs interchanged.
     interchanged_loops: InterchangedLoops,
+    /// Whether the backend's runtime makes the per-sample scratch planes that held values live in.
+    scratch_planes: bool,
     /// The numbers the steps decide on: the backend's own.
     deciding: card::BuildNumbers,
 }
@@ -255,6 +257,7 @@ impl Cards {
             artifact,
             writer: backend.writer(),
             interchanged_loops: B::interchanged_loops,
+            scratch_planes: backend.makes_scratch_planes(),
             deciding,
         })
     }
@@ -605,9 +608,14 @@ fn written(
     mut pending: Vec<Pending>,
 ) -> Result<Vec<UnitAnswer>, Refusal> {
     // a warp unit's stage block states the team its writer answered, so the blocks are made once every unit is written
+    let held: Vec<(String, i64)> = pending
+        .iter()
+        .filter_map(|unit| unit.note.as_ref())
+        .flat_map(|note| note.held.clone())
+        .collect();
     let mut units = pending
         .iter_mut()
-        .map(|unit| write(ctx, request, cards, unit))
+        .map(|unit| write(ctx, request, cards, (unit, &held)))
         .collect::<Result<Vec<_>, _>>()?;
     let blocks = stages::blocks(&pending);
     for block in &blocks {
@@ -652,10 +660,10 @@ fn write(
     ctx: *mut Ctx,
     request: &KernelRequest,
     cards: &Cards,
-    pending: &mut Pending,
+    (pending, held): (&mut Pending, &[(String, i64)]),
 ) -> Result<UnitAnswer, Refusal> {
     let (walk, digest) = canonical(ctx, &pending.member, request.kernel_index_width()?)?;
-    let texts = vec![write_target(ctx, request, cards, pending, walk)?];
+    let texts = vec![write_target(ctx, request, cards, (pending, held), walk)?];
     // the form only this library's target writes, for the record of its target
     let mut own_form = None;
     if pending.warp {
@@ -687,7 +695,7 @@ fn write(
         pending: &*pending,
         walk,
         digest: &digest,
-        typed: &typed_walk(ctx, walk)?,
+        typed: &held_shapes(typed_walk(ctx, walk)?, held),
         texts: &texts,
         route: cards.contraction_route(request)?,
         defines: &defines,
@@ -729,10 +737,11 @@ fn write_target(
     ctx: *mut Ctx,
     request: &KernelRequest,
     cards: &Cards,
-    pending: &Pending,
+    (pending, held): (&Pending, &[(String, i64)]),
     walk: u32,
 ) -> Result<TargetText, Refusal> {
-    let mut unit = unit_of(request, &pending.member, typed_walk(ctx, walk)?, cards);
+    let typed = held_shapes(typed_walk(ctx, walk)?, held);
+    let mut unit = unit_of(request, &pending.member, typed, cards);
     // a set has one host library, so its block is in the set text; a device unit's image is a module of its own and keeps its block
     if !pending.exports_block && !request.build_writers()?.own_unit_image {
         unit.exports = Exports::Text(String::new());
@@ -1146,6 +1155,19 @@ fn leaf_slots(ctx: *mut Ctx, walk: u32) -> Result<Vec<DeclaredSlot>, Refusal> {
 /// The names of the planes whose launch-start value the walk reads.
 fn prior_reads(ctx: *mut Ctx, walk: u32) -> Result<Vec<String>, Refusal> {
     Ok(walk_of(ctx, walk)?.prior.clone())
+}
+
+/// `walk` with the made slot of each held plane declared with the elements of a slice as its shape, which the writer and the door
+/// check against the plane.
+fn held_shapes(mut walk: Walk, held: &[(String, i64)]) -> Walk {
+    for slot in &mut walk.slots {
+        if let Some((_, size)) = held.iter().find(|(name, _)| *name == slot.name) {
+            if slot.role == Role::Lookup {
+                slot.shape = vec![*size];
+            }
+        }
+    }
+    walk
 }
 
 /// The walk's arguments, access class and finish, read back as the writers' typed walk.

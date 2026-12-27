@@ -10,6 +10,7 @@
 )]
 
 mod common;
+mod merge_input;
 mod pins;
 mod typed;
 use aerie_embedded_c_lib::CBackend;
@@ -19,19 +20,6 @@ use codec::json::{self, J};
 
 /// The file of the report pins, in `tests/data`.
 const PINS: &str = "embedded_report_digests.txt";
-
-/// The library's machine answer for this machine, as text; none when it has no C compiler.
-fn machine_of(root: &std::path::Path) -> Option<String> {
-    let ask = format!(
-        r#"{{"target": "embedded-c", "options": {{}}, "opt_level": "O1", "root": "{}"}}"#,
-        root.display()
-    );
-    let answer = tool::machine(&CBackend, &ask).unwrap();
-    match json::parse(&answer).unwrap().get("tools_absent") {
-        Some(J::Str(_)) => None,
-        _ => Some(answer),
-    }
-}
 
 /// The finished report of the build of the unit `name` whose text is `text`.
 fn report_of(machine: &str, name: &str, text: &str, root: &std::path::Path) -> String {
@@ -125,7 +113,7 @@ fn bench(test: &str) -> Option<(String, std::path::PathBuf)> {
     let root = std::env::temp_dir().join(format!("aerie_embedded_{test}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    machine_of(&root).map(|machine| (machine, root))
+    common::c_machine(&root).map(|machine| (machine, root))
 }
 
 #[test]
@@ -220,7 +208,7 @@ fn the_finished_report_of_every_unit_the_embedded_c_library_builds_is_the_pinned
     let root = std::env::temp_dir().join(format!("aerie_embedded_reports_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let Some(machine) = machine_of(&root) else {
+    let Some(machine) = common::c_machine(&root) else {
         return common::skipped(None, "the machine has no C compiler");
     };
     let found = found(&machine, &root);

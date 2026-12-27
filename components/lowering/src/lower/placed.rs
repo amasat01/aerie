@@ -5,12 +5,15 @@
 use super::card::BuildNumbers;
 use super::real_bytes;
 use super::request::{KernelRequest, Member, WideForm};
+use super::stage_block::{KeyedRecord, PlaneRecord};
 use super::{canonical, leaf_slots, Pending};
 use crate::backend::InterchangedLoops;
 use aether_contract::refuse::{bad, fault, Refusal};
 use raptor_ir::door::RX_OK;
 use raptor_ir::record::Ctx;
+use raptor_wings::held::{held_plan, HeldDtype, HeldPlane, HeldUnit};
 use raptor_wings::place::rw_wide_place;
+use raptor_wings::stages::names_under;
 use rcore::integers::IndexWidth;
 use std::ffi::{c_int, CString};
 
@@ -59,6 +62,84 @@ pub(super) fn place_unit(
         share_planes(ctx, unit, request.kernel_index_width()?)?;
     }
     Ok(changed)
+}
+
+/// The sinks with every value above the fold threshold that nothing writes straight held in a plane of its own, and the planes as
+/// the answer records them: a sample's plane for the samples of a unit, a plane of the run for a stage that runs once, a plane of a
+/// key for a stage over the keys of `keys`. `taken` are the names the planes must not reuse.
+pub(super) fn hold_sinks(
+    ctx: *mut Ctx,
+    (unit, fold_min): (HeldUnit, i64),
+    sinks: &[u32],
+    (taken, keys): (&[String], Option<&KeyedRecord>),
+) -> Result<(Vec<u32>, Vec<PlaneRecord>), Refusal> {
+    // SAFETY: `ctx` is the live context the caller holds; nothing else reads it while the plan rewrites the sinks.
+    let (held, planes) = held_plan(unsafe { &mut *ctx }, sinks, unit, fold_min, taken)
+        .map_err(super::stages::wing)?;
+    let record = |plane: HeldPlane| PlaneRecord {
+        name: plane.name,
+        dtype: held_word(plane.dtype).to_string(),
+        size: plane.size,
+        layout: None,
+        keys: keys.cloned().filter(|_| plane.unit == HeldUnit::Key),
+        per_target: None,
+        once: plane.unit == HeldUnit::Once,
+        wide: false,
+        fill: None,
+    };
+    Ok((held, planes.into_iter().map(record).collect()))
+}
+
+/// The word a plane record states a held plane's element type with.
+fn held_word(dtype: HeldDtype) -> &'static str {
+    match dtype {
+        HeldDtype::Real => "real",
+        HeldDtype::Bool => "bool",
+        HeldDtype::Int32 => "int32",
+        HeldDtype::Int64 => "int64",
+        HeldDtype::Uint32 => "uint32",
+        HeldDtype::Uint64 => "uint64",
+    }
+}
+
+/// The unit's body held, and a two-path unit's single step held beside it in planes of its own; the planes made, and whether the
+/// sinks changed.
+pub(super) fn hold_unit(
+    ctx: *mut Ctx,
+    request: &KernelRequest,
+    card: &BuildNumbers,
+    unit: &mut Pending,
+) -> Result<Vec<PlaneRecord>, Refusal> {
+    let mut taken = vec![];
+    for body in std::iter::once(&unit.member).chain(unit.one_step.as_ref()) {
+        // SAFETY: `ctx` is the live context the caller holds; it is only read here.
+        taken.extend(names_under(unsafe { &*ctx }, &body.sinks).map_err(super::stages::wing)?);
+    }
+    let mut made = vec![];
+    let fold_min = card.rolled_fold_min;
+    let (sinks, planes) = hold_sinks(
+        ctx,
+        (HeldUnit::Sample, fold_min),
+        &unit.member.sinks,
+        (&taken, None),
+    )?;
+    taken.extend(planes.iter().map(|p| p.name.clone()));
+    unit.member.sinks = sinks;
+    made.extend(planes);
+    if let Some(step) = unit.one_step.as_mut() {
+        let (sinks, planes) = hold_sinks(
+            ctx,
+            (HeldUnit::Sample, fold_min),
+            &step.sinks,
+            (&taken, None),
+        )?;
+        step.sinks = sinks;
+        made.extend(planes);
+    }
+    if !made.is_empty() {
+        share_planes(ctx, unit, request.kernel_index_width()?)?;
+    }
+    Ok(made)
 }
 
 /// Declares on the unit's body every argument its single step binds that the body does not, so both bodies read the planes of

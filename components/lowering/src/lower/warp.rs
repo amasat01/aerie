@@ -86,6 +86,7 @@ fn one_unit(
         warp: form.warp_size,
         slice_min: form.slice_min,
         team_min: form.team_min,
+        fold_min: deciding.rolled_fold_min,
         explicit,
     };
     let Some(main) = sliced(ctx, &unit.member, spec)? else {
@@ -176,6 +177,7 @@ fn note(ctx: *mut Ctx, member: &Member) -> Result<Note, Refusal> {
         },
         cells: vec![],
         planes: vec![],
+        held: vec![],
         keyed: vec![],
         source: None,
     })

@@ -145,13 +145,6 @@ fn describe(
     lists_stages: bool,
 ) -> Description {
     let slots = &meta.body.slots;
-    // the fault cells of a checked unit are the door's own: no table a caller binds from states them
-    let bindable: Vec<Slot> = slots
-        .iter()
-        .filter(|s| !is_fault_cells(request, &s.name))
-        .cloned()
-        .collect();
-    let scalar = scalar_word(meta.precision);
     // the unit that lists the stages this unit is one of, and this unit's place among them
     let listing = family.metas.iter().copied().find_map(|source| {
         let at = source
@@ -160,6 +153,11 @@ fn describe(
             .position(|st| st.unit.name == meta.name)?;
         Some((source, at))
     });
+    // the fault cells of a checked unit are the door's own: no table a caller binds from states them; nor are the slots of the
+    // held planes, which the door makes and binds in the plan of the target that holds the values
+    let held = held_slots(meta, family, listing);
+    let bindable = bindable_slots(slots, request, &held);
+    let scalar = scalar_word(meta.precision);
     let segmented = meta
         .body
         .dispatches
@@ -206,6 +204,7 @@ fn describe(
     }
     kept.extend(classify_index_planes(meta));
     kept.extend(door_made(slots, request));
+    kept.extend(held_member(&held));
     if let Some(tag) = &request.derivative {
         kept.push(("derivative".into(), value_of(&tag.write())));
     }
@@ -671,6 +670,50 @@ fn kernel_wide_members(meta: &UnitMeta, family: &Family, kept: &mut Vec<(Cow<'st
     if let Some(cap) = chunk_cap.filter(|cap| *cap > 0) {
         kept.push(("scatter_chunks".into(), number(cap)));
     }
+}
+
+/// The slots a caller binds: those of the unit but the door's own fault cells and the made slots of its held planes.
+fn bindable_slots(slots: &[Slot], request: &KernelRequest, held: &[String]) -> Vec<Slot> {
+    slots
+        .iter()
+        .filter(|s| !is_fault_cells(request, &s.name) && !held.contains(&s.name))
+        .cloned()
+        .collect()
+}
+
+/// The member that names the made slots of a unit's held planes, when it has some.
+fn held_member(held: &[String]) -> Option<(Cow<'static, str>, J)> {
+    (!held.is_empty()).then(|| {
+        let names = held.iter().map(|name| text(name));
+        ("held_slots".into(), J::Arr(names.collect()))
+    })
+}
+
+/// The names of the slots of `meta` that are the made slots of a held plane: a lookup slot of a unit no team runs that takes its
+/// extents from no other plane, read through a plane some unit of the family records without a promised fill. The door makes each
+/// such plane and binds the slot, so no caller binds it, and which of them a unit has is the plan of the target that lowered it.
+fn held_slots(
+    meta: &UnitMeta,
+    family: &Family,
+    listing: Option<(&UnitMeta, usize)>,
+) -> Vec<String> {
+    if listing.is_some_and(|(source, at)| source.stages[at].team.is_some()) {
+        return vec![];
+    }
+    let planes = |name: &str| {
+        family.metas.iter().any(|m| {
+            m.body
+                .team_planes
+                .iter()
+                .any(|p| p.name == name && !p.fill_promised)
+        })
+    };
+    meta.body
+        .slots
+        .iter()
+        .filter(|s| s.role == SlotRole::Lookup && s.like_slot.is_none() && planes(&s.name))
+        .map(|s| s.name.clone())
+        .collect()
 }
 
 /// The planes the unit's entry takes that the door makes and binds itself: no table a caller binds from states them.

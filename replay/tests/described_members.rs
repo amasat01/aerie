@@ -53,7 +53,17 @@ fn every_unit_of_the_fixture_states_its_slot_tables_for_every_slot_its_rule_cove
             for member in EVERY_UNIT {
                 at(member);
             }
-            let slots = &unit.meta.body.slots;
+            // the made slots of a held plane are the door's: the description states them apart from the table a caller binds
+            let held: Vec<&str> = description.get("held_slots").map_or_else(Vec::new, |list| {
+                list.arr().iter().filter_map(|n| n.str()).collect()
+            });
+            let slots: Vec<_> = unit
+                .meta
+                .body
+                .slots
+                .iter()
+                .filter(|s| !held.contains(&s.name.as_str()))
+                .collect();
             // a plane a unit both reads and writes has two slots of one name and one entry
             let mut every: Vec<&str> = slots.iter().map(|s| s.name.as_str()).collect();
             every.sort_unstable();
@@ -62,7 +72,7 @@ fn every_unit_of_the_fixture_states_its_slot_tables_for_every_slot_its_rule_cove
             dtypes.sort_unstable();
             assert_eq!(dtypes, every, "{}", call.name);
             assert_eq!(keys(at("slot_shapes")).len(), keys(at("arg_dtypes")).len());
-            for slot in slots {
+            for slot in slots.iter().copied() {
                 let shape = at("slot_shapes").get(&slot.name).unwrap().arr().len();
                 assert_eq!(shape, slot.shape.len(), "{}: {}", call.name, slot.name);
             }

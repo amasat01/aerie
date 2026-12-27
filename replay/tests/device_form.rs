@@ -660,18 +660,35 @@ fn a_device_with_a_known_card_and_a_host_beside_it_merge_for_every_call_of_the_f
 /// The members of a description the merge states for the library that loads the unit, whatever else the build holds.
 const STATED_BY_THE_MERGE: [&str; 3] = ["loads", "dispatch_costs", "targets"];
 
-/// `value` without the members the merge states for the library that loads the unit, at any depth (a stage's own description
-/// states them too).
-fn without_stated_by_the_merge(value: &Json) -> Json {
+/// `value` as a reader of the target `id` sees it at any depth: the members the merge states for the library that loads the unit
+/// left off, and each object that records the target's plan (a stage's own description does) overlaid by that plan, its members
+/// in name order.
+fn seen_by(value: &Json, id: &str) -> Json {
     match value {
-        Json::Arr(items) => Json::Arr(items.iter().map(without_stated_by_the_merge).collect()),
-        Json::Obj(members) => Json::Obj(
-            members
+        Json::Arr(items) => Json::Arr(items.iter().map(|item| seen_by(item, id)).collect()),
+        Json::Obj(members) => {
+            let plan = value
+                .get("targets")
+                .and_then(|t| t.get(id))
+                .and_then(|t| t.get("plan"));
+            let mut seen: Vec<(String, Json)> = members
                 .iter()
                 .filter(|(name, _)| !STATED_BY_THE_MERGE.contains(&name.as_str()))
-                .map(|(name, member)| (name.clone(), without_stated_by_the_merge(member)))
-                .collect(),
-        ),
+                .map(|(name, member)| {
+                    let held = plan.and_then(|p| p.get(name)).unwrap_or(member);
+                    (name.clone(), seen_by(held, id))
+                })
+                .collect();
+            if let Some(Json::Obj(own)) = plan {
+                for (name, member) in own {
+                    if !seen.iter().any(|(held, _)| held == name) {
+                        seen.push((name.clone(), seen_by(member, id)));
+                    }
+                }
+            }
+            seen.sort_by(|a, b| a.0.cmp(&b.0));
+            Json::Obj(seen)
+        }
         other => other.clone(),
     }
 }
@@ -690,13 +707,13 @@ fn effective(description: &Json, id: &str) -> Vec<(String, String)> {
         .filter(|(name, _)| !STATED_BY_THE_MERGE.contains(&name.as_str()))
         .map(|(name, member)| {
             let held = plan.and_then(|p| p.get(name)).unwrap_or(member);
-            (name.clone(), without_stated_by_the_merge(held).to_text())
+            (name.clone(), seen_by(held, id).to_text())
         })
         .collect();
     if let Some(Json::Obj(own)) = plan {
         for (name, member) in own {
             if !members.iter().any(|(held, _)| held == name) {
-                members.push((name.clone(), without_stated_by_the_merge(member).to_text()));
+                members.push((name.clone(), seen_by(member, id).to_text()));
             }
         }
     }

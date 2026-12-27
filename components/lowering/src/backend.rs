@@ -198,6 +198,12 @@ pub trait Backend: Default + Sync + 'static {
         let _ = (ctx, walk);
         Ok(vec![])
     }
+    /// Whether the library's runtime makes the per-sample scratch planes of a unit that holds a value above the fold threshold and
+    /// binds them: a library that states false has nothing held, and its units keep every value as a local of the text. The default
+    /// is true, the runtime door's own.
+    fn makes_scratch_planes(&self) -> bool {
+        true
+    }
     /// The form of the artifact the library builds for the request, as its own word (the word the request's `image_format` and the
     /// answer's `device_image_format` carry); none when the request is for no target that builds one. The base carries the word and
     /// never reads it.

@@ -141,6 +141,10 @@ impl Backend for CBackend {
             .as_ref()
             .map_err(Clone::clone)
     }
+    fn makes_scratch_planes(&self) -> bool {
+        false
+    }
+
     fn writer(&self) -> Writer {
         Writer::of(writer_c::door::aw_wing_c())
     }
