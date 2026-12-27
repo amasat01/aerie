@@ -783,7 +783,13 @@ fn write_target(
     if pending.warp {
         warp::shape(&mut unit);
     }
-    if pending.boxable {
+    // the lane copies of a box bind one sample's slice of every held plane, so each would overwrite the others' values: a unit that
+    // holds values is written for one sample at a time
+    let holds = pending
+        .note
+        .as_ref()
+        .is_some_and(|note| !note.held.is_empty());
+    if pending.boxable && !holds {
         let box_lanes = cards.target.box_lanes();
         unit.thread_box = boxed::thread_box(ctx, request, &pending.member.sinks, box_lanes)?;
     }

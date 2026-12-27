@@ -11,6 +11,7 @@ mod common;
 mod merge_input;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
+use aerie_lowering::lower::unit_meta::Wire;
 use aerie_lowering::lower::unit_meta::{PlaneUnit, SlotRole, WireDtype};
 use aerie_replay::Target;
 use aether_contract::json::{Contract, Json};
@@ -420,4 +421,55 @@ fn a_whole_unit_that_is_placed_keeps_its_one_stage_block() {
     );
     let meta = &answer.units[0].meta;
     assert_eq!(meta.stages.len(), 1);
+}
+
+/// A kernel a thread box can serve: its samples are two axes (a sample divided by 256) and it reads a table at the fast axis only,
+/// so its lanes run along the slow axis. Each lane builds a vector of `n` entries from its own sample, an `n x n` outer product
+/// of it and the square of the square of that.
+fn boxable_call(n: usize) -> typed::Call {
+    let t = |s: &str| s.to_string();
+    let matrix = |kind: &str, a: usize, b: usize| {
+        format!("Op|f64|({n}, {n})|None|(#{a}, #{b})|(('kind', '{kind}'), ('literal', None))")
+    };
+    let nodes: Vec<String> = vec![
+        t("Leaf|f64|()|None|()|(('kind', 'table_read'), ('role', 'lookup'), ('name', 'tab'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))"),
+        t("SampleIndex|i32|()|None|()|()"),
+        t("Const|i32|()|None|()|(('literal', 256),)"),
+        t("Op|i32|()|None|(#1, #2)|(('kind', 'div'), ('literal', None))"),
+        t("Op|i32|()|None|(#3, #2)|(('kind', 'mul'), ('literal', None))"),
+        t("Op|i32|()|None|(#1, #4)|(('kind', 'sub'), ('literal', None))"),
+        t("At|f64|()|None|(#0, #5)|(('kind', 'at'), ('literal', None), ('edge', 'clamp'))"),
+        t("Op|f64|()|None|(#3,)|(('kind', 'cast'), ('literal', 'f64'))"),
+        t("Op|f64|()|None|(#6, #7)|(('kind', 'add'), ('literal', None))"),
+        format!("Op|f64|({n},)|None|({})|(('kind', 'vec'), ('literal', None))", vec!["#8"; n].join(", ")),
+        format!("Op|f64|({n}, {n})|None|(#9, #9)|(('kind', 'outer'), ('literal', None))"),
+        matrix("mm", 10, 10),
+        matrix("mm", 11, 11),
+        t("Op|f64|()|None|(#12,)|(('kind', 'component'), ('literal', (0, 0)))"),
+        t("Assign|f64|()|None|(#13,)|(('kind', 'assign'), ('role', 'mutable'), ('name', 'f'), ('axes', ()))"),
+    ];
+    call("boxed", &nodes, &[14], ("\"tab\", \"f\"", ""))
+}
+
+/// Whether the unit of the answer is written as a thread box, from its record and its text.
+fn boxed(answer: &KernelAnswer) -> (bool, bool) {
+    let unit = &answer.units[0];
+    (
+        unit.meta.put().to_text().contains("\"thread_box\":{"),
+        unit.texts.iter().any(|t| t.text.contains("hawk_box_own")),
+    )
+}
+
+#[test]
+fn a_kernel_that_holds_nothing_is_still_written_as_a_thread_box() {
+    let answer = lowered(&boxable_call(4));
+    assert_eq!(answer.units[0].meta.body.team_planes, []);
+    assert_eq!(boxed(&answer), (true, true));
+}
+
+#[test]
+fn a_unit_that_holds_values_is_not_a_thread_box_as_its_box_copies_would_share_one_slice() {
+    let answer = lowered(&boxable_call(33));
+    assert_eq!(held(&answer), [(PlaneUnit::Sample, 1089, true)]);
+    assert_eq!(boxed(&answer), (false, false));
 }
