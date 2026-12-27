@@ -69,13 +69,13 @@ pub(super) fn place_unit(
 /// key for a stage over the keys of `keys`. `taken` are the names the planes must not reuse.
 pub(super) fn hold_sinks(
     ctx: *mut Ctx,
-    (unit, fold_min): (HeldUnit, i64),
+    unit: HeldUnit,
     sinks: &[u32],
     (taken, keys): (&[String], Option<&KeyedRecord>),
 ) -> Result<(Vec<u32>, Vec<PlaneRecord>), Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; nothing else reads it while the plan rewrites the sinks.
-    let (held, planes) = held_plan(unsafe { &mut *ctx }, sinks, unit, fold_min, taken)
-        .map_err(super::stages::wing)?;
+    let (held, planes) =
+        held_plan(unsafe { &mut *ctx }, sinks, unit, taken).map_err(super::stages::wing)?;
     let record = |plane: HeldPlane| PlaneRecord {
         name: plane.name,
         dtype: held_word(plane.dtype).to_string(),
@@ -107,7 +107,6 @@ fn held_word(dtype: HeldDtype) -> &'static str {
 pub(super) fn hold_unit(
     ctx: *mut Ctx,
     request: &KernelRequest,
-    card: &BuildNumbers,
     unit: &mut Pending,
 ) -> Result<Vec<PlaneRecord>, Refusal> {
     let mut taken = vec![];
@@ -116,23 +115,12 @@ pub(super) fn hold_unit(
         taken.extend(names_under(unsafe { &*ctx }, &body.sinks).map_err(super::stages::wing)?);
     }
     let mut made = vec![];
-    let fold_min = card.rolled_fold_min;
-    let (sinks, planes) = hold_sinks(
-        ctx,
-        (HeldUnit::Sample, fold_min),
-        &unit.member.sinks,
-        (&taken, None),
-    )?;
+    let (sinks, planes) = hold_sinks(ctx, HeldUnit::Sample, &unit.member.sinks, (&taken, None))?;
     taken.extend(planes.iter().map(|p| p.name.clone()));
     unit.member.sinks = sinks;
     made.extend(planes);
     if let Some(step) = unit.one_step.as_mut() {
-        let (sinks, planes) = hold_sinks(
-            ctx,
-            (HeldUnit::Sample, fold_min),
-            &step.sinks,
-            (&taken, None),
-        )?;
+        let (sinks, planes) = hold_sinks(ctx, HeldUnit::Sample, &step.sinks, (&taken, None))?;
         step.sinks = sinks;
         made.extend(planes);
     }

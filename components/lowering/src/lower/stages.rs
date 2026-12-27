@@ -166,7 +166,7 @@ fn one_unit(
                 placement_wanted(ctx, request, cards, (&unit.member, unit.lanes.is_some()))?
                     && place_unit(ctx, request, card, &mut unit)?;
             let held = if cards.scratch_planes {
-                hold_unit(ctx, request, card, &mut unit)?
+                hold_unit(ctx, request, &mut unit)?
             } else {
                 vec![]
             };
@@ -587,8 +587,7 @@ fn hold_stage(
         StageSpace::Run => (HeldUnit::Once, None),
         StageSpace::Keys(keyed) => (HeldUnit::Key, Some(keyed)),
     };
-    let fold_min = cards.deciding.rolled_fold_min;
-    let (held, made) = hold_sinks(ctx, (unit, fold_min), sinks, (taken, keys))?;
+    let (held, made) = hold_sinks(ctx, unit, sinks, (taken, keys))?;
     taken.extend(made.iter().map(|p| p.name.clone()));
     let sizes = slices(&made);
     planes.extend(made);
