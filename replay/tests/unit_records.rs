@@ -733,3 +733,24 @@ fn a_kernel_of_index_width_64_lowers_to_uint64_winner_and_finish_planes_in_units
         );
     }
 }
+
+/// The meta of the unit library the binding's own tests load (`binding/fixture/auto_set_meta.c`) is what the lowering writes for the
+/// AUTO group of the fixture, so a rule the runtime checks at load (the facts a host target states) never leaves it behind.
+/// `AERIE_RECORD_PINS=1` writes the file again.
+#[test]
+fn the_meta_the_binding_loads_is_the_one_the_lowering_writes_for_its_dispatch_group() {
+    let found = answer("mix_auto_set_host").meta_source;
+    let path = format!(
+        "{}/../binding/fixture/auto_set_meta.c",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    if std::env::var_os("AERIE_RECORD_PINS").is_some() {
+        std::fs::write(&path, &found).unwrap();
+        return;
+    }
+    let held = std::fs::read_to_string(&path).expect("the fixture");
+    assert!(
+        held == found,
+        "the fixture is not what the lowering writes: run the replay tests with AERIE_RECORD_PINS=1 and test the binding again"
+    );
+}
