@@ -928,6 +928,10 @@ c3 = o.Ctx()
 a3, b3 = mk(c3, "Leaf", [], LEAF % "a"), mk(c3, "Leaf", [], LEAF % "b")
 s3 = mk(c3, "Op", [a3, b3], ADD)
 every = [a3, b3, s3, mk(c3, "Assign", [s3], "(('name', 'y'),)")]
+# the unit states the bound of one thread's stack for a host body its library's own build card
+# states, as a lowering by that library does
+shipped_form = json.loads(c.backend_card(lib, "build.json"))["form"]
+UNIT["build"]["form"]["host_stack_bytes"] = shipped_form["host_stack_bytes"]
 render_in = lambda cx, nodes, opened, contract: cx.backend_render(  # noqa: E731
     opened, cx.dump(nodes), "", NO_SLOTS, None, "[]", [3], contract
 )[0]

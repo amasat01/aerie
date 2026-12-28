@@ -147,7 +147,7 @@ impl BuildNumbers {
         let frame = stated(self.held_frame_bytes);
         [
             frame,
-            frame.and(stated(self.host_stack_bytes)),
+            stated(self.host_stack_bytes),
             frame.and(self.group_local_scratch_bytes),
         ]
     }
@@ -433,5 +433,22 @@ pub fn positive(value: i64, key: &str) -> Result<i64, Refusal> {
     match value > 0 {
         true => Ok(value),
         false => Err(fault(format!("facts: {key} must be positive, got {value}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TargetCards;
+
+    /// Oracle: the stack bound is the host's own build fact, apart from its frame: a build that states the bytes one thread's stack
+    /// gives a host body and no frame states that bound to the writer, and one that states neither states none.
+    #[test]
+    fn a_build_without_a_frame_states_its_stack_bound_to_the_writer() {
+        let mut numbers = crate::testing::FixtureCards::host().deciding().clone();
+        numbers.held_frame_bytes = 0;
+        numbers.host_stack_bytes = 2_097_152;
+        assert_eq!(numbers.frame_numbers()[..2], [None, Some(2_097_152)]);
+        numbers.host_stack_bytes = 0;
+        assert_eq!(numbers.frame_numbers()[..2], [None, None]);
     }
 }

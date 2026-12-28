@@ -396,6 +396,8 @@ impl FixtureCards {
         };
         deciding.steps_reverse = Some(steps.clone());
         deciding.group_local_scratch_bytes = Some(65536);
+        // the host form states the bytes of stack arrays one function may declare: the writer refuses a form that states none
+        deciding.host_stack_bytes = 2_097_152;
         FixtureCards {
             build: shared_build(&deciding, false),
             deciding,
