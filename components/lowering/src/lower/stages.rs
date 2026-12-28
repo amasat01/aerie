@@ -11,7 +11,10 @@ use std::collections::BTreeSet;
 use super::active::{self, COUNT_PLANE, MAP_PLANE};
 use super::card::BuildNumbers;
 use super::meta_fill;
-use super::placed::{held_stage, hold_sinks, hold_unit, interchanged, place_sinks, place_unit};
+use super::placed::{
+    held_stage, hold_sinks, hold_unit, interchanged, lower_least_squares, lower_unit, place_sinks,
+    place_unit,
+};
 use super::request::{DeclaredSlot, KernelRequest, Member, PlaneFacts, ROLES};
 use super::stage_block::{
     CellRecord, KeyedRecord, KeysGrid, PlaneRecord, ScatterGrid, StageBlock, StageRecord,
@@ -162,6 +165,7 @@ fn one_unit(
             "the block stages of a sum over the samples of a key of this shape",
         )),
         Stages::Whole => {
+            lower_unit(ctx, cards.target.numbers().linalg_max_dim, &mut unit)?;
             let placed =
                 placement_wanted(ctx, request, cards, (&unit.member, unit.lanes.is_some()))?
                     && place_unit(ctx, request, card, &mut unit)?;
@@ -616,6 +620,15 @@ fn hold_stage(
     Ok((sizes, thread_box))
 }
 
+/// The sinks of a stage with its least-squares nodes lowered, as the writer lowers them; a team stage's sinks are markers.
+fn lowered_stage(ctx: *mut Ctx, cards: &Cards, stage: &Stage) -> Result<Vec<u32>, Refusal> {
+    if stage.team.is_some() {
+        return Ok(stage.sinks.clone());
+    }
+    let max_dim = cards.target.numbers().linalg_max_dim;
+    Ok(lower_least_squares(ctx, &stage.sinks, max_dim)?.unwrap_or_else(|| stage.sinks.clone()))
+}
+
 /// The pending units of a cut kernel, its wide values placed in scratch planes shared across the stages.
 fn staged(
     ctx: *mut Ctx,
@@ -634,7 +647,7 @@ fn staged(
             0 => unit.member.name.clone(),
             n => format!("{}_{}", unit.member.name, n + 1),
         };
-        let mut sinks = stage.sinks.clone();
+        let mut sinks = lowered_stage(ctx, cards, stage)?;
         let mut planes = team_planes(stage.team.as_ref(), request.precision == Scalar::Emulated);
         if wide && stage.team.is_none() && stage.space == Space::Samples {
             if let Some(placed) = place_sinks(ctx, request, &cards.deciding, &sinks, &taken)? {

@@ -12,6 +12,7 @@ use aether_contract::refuse::{bad, fault, Refusal};
 use raptor_ir::door::RX_OK;
 use raptor_ir::record::Ctx;
 use raptor_wings::held::{held_plan, HeldDtype, HeldLayout, HeldPlane, HeldStage, HeldUnit};
+use raptor_wings::lstsq::rw_lstsq_lowered;
 use raptor_wings::place::rw_wide_place;
 use raptor_wings::stages::names_under;
 use rcore::integers::IndexWidth;
@@ -265,4 +266,57 @@ pub(super) fn place_sinks(
     }
     made.truncate(count);
     Ok((changed != 0).then_some(made))
+}
+
+/// The sinks with every least-squares node lowered at the build's `max_dim`, the largest dimension one sample factors alone, or none
+/// when there is no such node. The writer lowers the same nodes with the same limit before it renders, so the held plan is made
+/// over the nodes it will read: the normal matrix a solve makes exists only once it is lowered.
+pub(super) fn lower_least_squares(
+    ctx: *mut Ctx,
+    sinks: &[u32],
+    max_dim: Option<i64>,
+) -> Result<Option<Vec<u32>>, Refusal> {
+    let limit = max_dim.unwrap_or(0);
+    let (mut made, mut count, mut changed) = (vec![0u32; sinks.len()], 0usize, 0 as c_int);
+    // SAFETY: `ctx` is the caller's live context; the buffers are sized as the header states, and a null limit is a target that states none.
+    let status = unsafe {
+        rw_lstsq_lowered(
+            ctx,
+            sinks.as_ptr(),
+            sinks.len(),
+            max_dim
+                .as_ref()
+                .map_or(std::ptr::null(), |_| &raw const limit),
+            made.as_mut_ptr(),
+            made.len(),
+            &raw mut count,
+            &raw mut changed,
+        )
+    };
+    if status != RX_OK {
+        return Err(super::door_refusal(ctx, "least squares", status));
+    }
+    made.truncate(count);
+    Ok((changed != 0).then_some(made))
+}
+
+/// Lowers the least-squares nodes of the unit's body and of its single step in one pass, so a node both share is lowered once.
+pub(super) fn lower_unit(
+    ctx: *mut Ctx,
+    max_dim: Option<i64>,
+    unit: &mut Pending,
+) -> Result<(), Refusal> {
+    let step = unit
+        .one_step
+        .as_ref()
+        .map_or(&[][..], |step| &step.sinks[..]);
+    let all = [unit.member.sinks.as_slice(), step].concat();
+    if let Some(lowered) = lower_least_squares(ctx, &all, max_dim)? {
+        let (body, step) = lowered.split_at(unit.member.sinks.len());
+        unit.member.sinks = body.to_vec();
+        if let Some(one_step) = unit.one_step.as_mut() {
+            one_step.sinks = step.to_vec();
+        }
+    }
+    Ok(())
 }
