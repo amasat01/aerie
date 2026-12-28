@@ -129,7 +129,6 @@ pub(super) fn hold_unit(
     let stage = HeldStage {
         unit: HeldUnit::Sample,
         layout: held_layout(request)?,
-        boxed: None,
     };
     let (sinks, planes) = hold_sinks(ctx, stage, &unit.member.sinks, (&taken, None))?;
     taken.extend(planes.iter().map(|p| p.name.clone()));

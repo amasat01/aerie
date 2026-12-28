@@ -597,7 +597,6 @@ fn hold_stage(
     let stage = HeldStage {
         unit,
         layout: held_layout(request)?,
-        boxed: None,
     };
     let (held, made) = hold_sinks(ctx, stage, sinks, (taken, keys))?;
     taken.extend(made.iter().map(|p| p.name.clone()));
