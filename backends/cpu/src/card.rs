@@ -75,7 +75,7 @@ impl TargetCards for HostCards {
 
 /// The build numbers of the host, with the caller's settings (fold form, warps, bounds, fold width) at their defaults.
 fn build_of(numbers: &BuildNumbers) -> Build {
-    let [frame, stack, scratch] = numbers.frame_numbers();
+    let [frame, scratch] = numbers.frame_numbers();
     Build {
         form: FormSettings {
             lazy_leaf_width: numbers.lazy_leaf_width,
@@ -83,7 +83,6 @@ fn build_of(numbers: &BuildNumbers) -> Build {
             lean_width: Some(numbers.lean_width),
             uniform_run: Some(numbers.uniform_run),
             held_frame_bytes: frame,
-            host_stack_bytes: stack,
             group_local_scratch_bytes: scratch,
         },
         fold_form: FoldForm::default(),
@@ -111,10 +110,8 @@ pub fn host_build_of(docs: &CardSet, box_lanes_max: i64) -> Result<BuildNumbers,
 }
 
 /// The bytes of a group's scratch and work arrays that may stay local to the unit's text, together; beyond it the entries are held
-/// in planes by the runtime. The groups of a launch run on the workers of the host pool, which the runtime starts with a stack of
-/// 8 MiB, and every stack array of one host function counts against the build's `host_stack_bytes` (2 MiB, which the runtime
-/// states too and checks at load: a launch's own thread runs lanes only with that much and 1 MiB more left). 64 KiB of a group's
-/// scratch leaves the rest of that bound to the unit's other arrays.
+/// in planes by the runtime. The arrays live in the scratch each host thread holds for the unit, so this bounds one group's share
+/// of it, not a stack.
 fn group_local_scratch_bytes(top: &mut Keys) -> Result<i64, Refusal> {
     let bytes = number(top, "group_local_scratch_bytes")?;
     if bytes > 0 {
@@ -173,7 +170,6 @@ pub fn host_build(text: &str, box_lanes_max: i64) -> Result<BuildNumbers, Refusa
             box_lanes_max,
         )?,
         held_frame_bytes: number(&mut form, "held_frame_bytes")?,
-        host_stack_bytes: number(&mut form, "host_stack_bytes")?,
         steps_reverse: Some(steps_reverse(top.req("steps_reverse")?, "build.json")?),
         wide: wide_thresholds(&section(&mut top, "host_wide")?)?,
         wide_forms: wide_form_names(

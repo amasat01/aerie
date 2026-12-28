@@ -521,7 +521,7 @@ fn a_host_unit_whose_values_stay_in_one_samples_run_records_no_plane_slot_or_hel
     assert_eq!(answer.units.len(), 1, "a whole unit is not split");
     assert_eq!(frame_records(&answer), (0, 0, 0));
     let text = &answer.units[0].texts[0].text;
-    assert!(text.contains("alignas(64) Real hawk_fr"), "{text}");
+    assert!(text.contains("Real* const hawk_fr"), "{text}");
     assert!(!text.contains("lut_hd"), "{text}");
 }
 
@@ -564,12 +564,9 @@ fn described_alone(answer: &KernelAnswer, key: &str) -> Json {
 /// The values the text keeps in arrays of the body's own frame and their bytes, counted from the declarations of the array.
 fn frame_arrays_of(text: &str) -> (usize, usize) {
     let mut found = (0, 0);
-    for line in text
-        .lines()
-        .filter(|l| l.contains("alignas(64) Real hawk_fr"))
-    {
+    for line in text.lines().filter(|l| l.contains("Real* const hawk_fr")) {
         let size: usize = line
-            .split_once('[')
+            .rsplit_once("Real[")
             .and_then(|(_, rest)| rest.split_once(']'))
             .and_then(|(n, _)| n.parse().ok())
             .expect("an array with its size");
@@ -595,7 +592,7 @@ fn the_description_of_a_host_unit_says_how_many_values_it_keeps_in_local_arrays_
 
 #[test]
 fn the_runtime_is_handed_no_figure_of_the_local_arrays_a_host_unit_keeps() {
-    // the runtime's key for the host knows one fact, the stack bytes, and refuses any other by name, so the figures of the
+    // the runtime's key for the host knows one fact, the scratch bytes, and refuses any other by name, so the figures of the
     // description travel in no record the runtime reads: not in the meta, not as a fact of the unit's target
     let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
     let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
@@ -608,7 +605,7 @@ fn the_runtime_is_handed_no_figure_of_the_local_arrays_a_host_unit_keeps() {
         unit.meta.targets.iter().all(|target| target
             .facts
             .iter()
-            .all(|fact| fact.name == "host_stack_bytes")),
+            .all(|fact| fact.name == "host_scratch_bytes")),
         "{:?}",
         unit.meta.targets
     );
@@ -728,43 +725,49 @@ fn the_description_a_cut_kernel_nests_for_a_stage_states_the_local_arrays_the_un
     assert!(compared > 0, "a stage keeps local arrays");
 }
 
-/// The bytes of stack arrays one host function may declare, as the host card states them.
-fn card_stack_bytes() -> i64 {
-    let card = Contract::parse(include_str!("../../backends/cpu/facts/build.json"))
-        .expect("the host card")
-        .0;
-    let found = card
-        .get("form")
-        .and_then(|form| form.get("host_stack_bytes"))
-        .map(Json::to_text)
-        .expect("the card states it");
-    found.parse().expect("a whole number")
-}
-
-/// The `host_stack_bytes` each target record of each unit of the answer states, none for a record that states none.
-fn stack_facts(answer: &KernelAnswer) -> Vec<Option<i64>> {
+/// The `host_scratch_bytes` each target record of each unit of the answer states, none for a record that states none.
+fn scratch_facts(answer: &KernelAnswer) -> Vec<Option<i64>> {
     answer
         .units
         .iter()
         .flat_map(|unit| &unit.meta.targets)
-        .map(|target| target.number("host_stack_bytes"))
+        .map(|target| target.number("host_scratch_bytes"))
+        .collect()
+}
+
+/// The figure the host text of each unit of the answer exports as `<entry>_scratch_bytes`, read from the text itself.
+fn exported_scratch(answer: &KernelAnswer) -> Vec<Option<i64>> {
+    answer
+        .units
+        .iter()
+        .filter_map(|unit| unit.texts.first())
+        .map(|written| {
+            let text = &written.text;
+            // the exported constant is the layout's own total: both lines are the writer's one figure
+            text.lines()
+                .any(|l| l.contains("_scratch_bytes = hawk_scratch_total;"))
+                .then_some(())?;
+            let line = text.lines().find(|l| l.contains("hawk_scratch_total = "))?;
+            line.split_once(" = ")?.1.trim_end_matches(';').parse().ok()
+        })
         .collect()
 }
 
 #[test]
-fn the_card_of_the_host_states_two_mebibytes_of_stack_arrays() {
-    assert_eq!(card_stack_bytes(), 2_097_152);
-}
-
-#[test]
-fn every_host_target_of_a_unit_states_the_stack_bytes_of_the_card() {
+fn every_host_target_of_a_unit_states_the_figure_its_text_exports() {
     let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
     let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
-    assert_eq!(stack_facts(&answer), [Some(card_stack_bytes())]);
+    let exported = exported_scratch(&answer);
+    assert!(exported[0].is_some_and(|bytes| bytes > 0), "{exported:?}");
+    assert_eq!(scratch_facts(&answer), exported);
+    assert_eq!(
+        answer.units[0].texts[0].facts.host_scratch_bytes,
+        exported[0]
+    );
 }
 
 #[test]
-fn every_host_target_of_a_cut_kernel_states_them_its_nested_stage_units_included() {
+fn every_host_target_of_a_cut_kernel_states_its_own_unit_figure_its_nested_stage_units_included() {
     let first = "Op|f64|()|None|(#2,)|(('kind', 'component'), ('literal', (0, 0)))";
     let total = "ReduceSamples|f64|()|None|(#3,)|(('op', 'sum'), ('key', None), ('count', None), ('contract', 'auto'), ('kept', ()), ('grid', ()))";
     let scaled = "Op|f64|(33, 33)|None|(#2, #4)|(('kind', 'mul'), ('literal', None))";
@@ -778,22 +781,24 @@ fn every_host_target_of_a_cut_kernel_states_them_its_nested_stage_units_included
         store(5),
     ];
     let answer = lowered(&call("cut", &nodes, &[6], ("\"a\", \"out\"", "")));
-    let stated = stack_facts(&answer);
+    let stated = scratch_facts(&answer);
     assert!(stated.len() > 1, "a kernel cut into stages");
-    assert!(
-        stated
-            .iter()
-            .all(|bytes| *bytes == Some(card_stack_bytes())),
-        "{stated:?}"
-    );
-    // a unit's description states it among the facts of its host target, and so does each stage it nests
+    assert!(stated.iter().all(Option::is_some), "{stated:?}");
+    assert_eq!(stated, exported_scratch(&answer));
+    // a unit's description states its own figure, and so does each stage it nests
     let merged =
         aerie_lowering::lower::merge(&merge_input::input(&["host"], &[&answer.to_json()])).unwrap();
     let merged = KernelAnswer::from_json(&merged).expect("a merged answer");
     for unit in merged.units.iter().filter(|u| !u.meta.targets.is_empty()) {
+        let own = answer
+            .units
+            .iter()
+            .find(|u| u.meta.name == unit.meta.name)
+            .and_then(|u| u.texts.first()?.facts.host_scratch_bytes)
+            .expect("the unit's figure");
         let text = unit.description.clone().expect("a description");
         assert!(
-            text.contains("\"host_stack_bytes\":2097152"),
+            text.contains(&format!("\"host_scratch_bytes\":{own}")),
             "{}: {text}",
             unit.meta.name
         );
@@ -801,12 +806,31 @@ fn every_host_target_of_a_cut_kernel_states_them_its_nested_stage_units_included
 }
 
 #[test]
-fn the_device_and_the_plain_c_library_state_no_stack_bytes() {
+fn the_description_of_a_host_unit_states_the_writers_scratch_figure_and_that_of_a_device_unit_states_none(
+) {
+    let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
+    let host = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    let figure = host.units[0].texts[0]
+        .facts
+        .host_scratch_bytes
+        .expect("a host figure");
+    let stated = described_alone(&host, "host")
+        .get("host_scratch_bytes")
+        .map(Json::to_text);
+    assert_eq!(stated, Some(figure.to_string()));
+    let device = lowered_on_planes(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    assert!(described_alone(&device, "cuda")
+        .get("host_scratch_bytes")
+        .is_none());
+}
+
+#[test]
+fn the_device_and_the_plain_c_library_state_no_scratch_bytes() {
     let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
     let device = lowered_on_planes(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
-    assert!(stack_facts(&device).iter().all(Option::is_none));
+    assert!(scratch_facts(&device).iter().all(Option::is_none));
     let Some(embedded) = embedded_answer() else {
         return common::skipped(None, "the machine has no C compiler");
     };
-    assert!(stack_facts(&embedded).iter().all(Option::is_none));
+    assert!(scratch_facts(&embedded).iter().all(Option::is_none));
 }

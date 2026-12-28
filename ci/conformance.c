@@ -819,30 +819,17 @@ static const char RENDER_CONTRACT[]
       "\"dtype\":\"F64\",\"shape\":[],\"index\":1,\"zeroed\":false},{\"role\":\"Mutable\",\"name\":"
       "\"y\",\"dtype\":\"F64\",\"shape\":[],\"index\":2,\"zeroed\":false}]},\"rows\":1,\"build\":{"
       "\"form\":{\"lazy_leaf_width\":32,\"rolled_fold_min\":16,\"lean_width\":4,\"uniform_run\":32"
-      "%s},\"fold_form\":\"Auto\",\"lanes\":{\"run_max\":32,\"block_run\":1024,\"tile\":[64,1024]},"
+      "},\"fold_form\":\"Auto\",\"lanes\":{\"run_max\":32,\"block_run\":1024,\"tile\":[64,1024]},"
       "\"linalg_max_dim\":32,\"cells_row\":32,\"blend\":true,\"warps\":1},\"machine\":{\"isa\":"
       "\"Arm64\",\"exact_libm\":true,\"routed_pow\":false,\"select_weight\":{}},\"exports\":"
       "\"Derived\",\"literal_table\":false,\"planed_scratch\":[]}";
 
-/* Writes the render contract of the unit named name into out: its build states the bound of one
-   thread's stack for a host body when the library's own build card states one, as a lowering by
-   that library does, and none when the card states none. Returns 0 when the card cannot be read or
-   the contract does not fit. */
-static int render_contract(ob_backend* lib, const char* name, char* out, size_t size)
+/* Writes the render contract of the unit named name into out. Returns 0 when the contract does
+   not fit. */
+static int render_contract(const char* name, char* out, size_t size)
 {
-    static const char key[] = "\"host_stack_bytes\"";
-    reading* r              = malloc(sizeof *r);
-    char member[64]         = "";
-    int read                = r && ASK(r, ob_card, lib, "build.json") == RX_OK;
-    const char* at          = read ? strstr(r->text, key) : NULL;
-    if (at) {
-        at += sizeof key - 1;
-        at += strspn(at, " :");
-        snprintf(member, sizeof member, ",%s:%ld", key, strtol(at, NULL, 10));
-    }
-    free(r);
-    int len = snprintf(out, size, RENDER_CONTRACT, name, member);
-    return read && len > 0 && (size_t)len < size;
+    int len = snprintf(out, size, RENDER_CONTRACT, name);
+    return len > 0 && (size_t)len < size;
 }
 
 struct rendering {
@@ -858,7 +845,7 @@ static void* render_in_rounds(void* arg)
     char name[32], contract[2048];
     const rx_node sinks[] = { 3 };
     snprintf(name, sizeof name, "unit%dx", self->number);
-    int stated = render_contract(self->lib, name, contract, sizeof contract);
+    int stated = render_contract(name, contract, sizeof contract);
     self->wrong += stated ? 0 : 1;
     for (int round = 0; r && stated && round < ROUNDS; round++) {
         int status = ASK(r, ob_render, self->lib, RENDER_DUMP, sizeof RENDER_DUMP - 1, "", NO_SLOTS,
@@ -956,8 +943,8 @@ static void check_build(ob_backend* lib, const char* own, const char* units)
         return;
     }
     const rx_node sinks[] = { 3 };
-    if (!render_contract(lib, "conformance_unit", contract, sizeof contract)) {
-        fail(check, "the library's build card could not be read into the render contract");
+    if (!render_contract("conformance_unit", contract, sizeof contract)) {
+        fail(check, "the render contract does not fit its buffer");
         return;
     }
     static char rendered[1 << 16], unit[1 << 21];

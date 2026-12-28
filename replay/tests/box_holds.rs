@@ -159,7 +159,7 @@ fn a_device_unit_that_holds_values_keeps_its_held_planes_element_major_and_the_h
     let device = text_of(Target::Device, 256);
     assert!(device.contains("hawk_hd0_10_v[i]"), "{device}");
     let host = text_of(Target::Host, 256);
-    assert!(host.contains("alignas(64) Real hawk_fr"), "{host}");
+    assert!(host.contains("Real* const hawk_fr"), "{host}");
     assert!(!host.contains("lut_hd"), "{host}");
 }
 
@@ -240,7 +240,7 @@ fn a_host_request_with_a_group_other_than_one_is_written_with_the_frame_the_plan
         let text = &answer.units[0].texts[0].text;
         assert!(text.contains("lut_hd"), "group {group}: {text}");
         assert!(
-            !text.contains("alignas(64) Real hawk_fr"),
+            !text.contains("Real* const hawk_fr"),
             "group {group}: {text}"
         );
     }

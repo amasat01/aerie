@@ -683,13 +683,22 @@ def check_auto_set(door, done, raises):
     import tempfile
 
     source = open(os.path.join(HERE, "fixture", "auto_set_meta.c")).read()
-    entries = re.findall(r'M\(entry, "([^"]+)"\)', source)
     root = os.environ["AERIE_EAGLE_SRC"]
-    # the meta carries no code: the entries are empty functions, and the size block is the one every
-    # unit library exports (GRefMirror, ScalarHandle, IntHandle, the index type, the triple)
-    stubs = "".join(f"void {name}(void) {{}}\n" for name in entries) + (
-        "#include <stdint.h>\nconst uint64_t eagle_layout_sizes[5] = {40, 32, 32, 4, 24};\n"
-    )
+    # the meta carries no code: the entries are empty functions, each with the scratch constant its
+    # host text exports (the figure its meta states), and the size block is the one every unit
+    # library exports (GRefMirror, ScalarHandle, IntHandle, the index type, the triple)
+    figures = {
+        unit: number
+        for unit, number in re.findall(
+            r'u(\d+)_t0_f0 = [^\n]*M\(name, "host_scratch_bytes"\)[^\n]*M\(number, (\d+)\)', source
+        )
+    }
+    stubs = "#include <stdint.h>\n"
+    for unit, entry in re.findall(r'u(\d+)_t0 = [^\n]*M\(entry, "([^"]+)"\)', source):
+        stubs += (
+            f"void {entry}(void) {{}}\nconst uint64_t {entry}_scratch_bytes = {figures[unit]};\n"
+        )
+    stubs += "const uint64_t eagle_layout_sizes[5] = {40, 32, 32, 4, 24};\n"
     flags = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
     names = 'M(name, "dispatch0"), M(k, 3), M(reserved0, 0), M(branches, u0_d0_branches)'
     classify = "M(classify, &u0_d0_classify), " + names
@@ -2331,7 +2340,7 @@ def check_handle_lifetime(door, done, raises):
     door.host_node_free(node)
     done.append("a handle a call is using is not freed under it; a call after the free is refused")
 
-    # a free the door refuses (a callback must not call the door on its context) leaves the handle
+    # a free the door refuses (a callback must not launch on its own context) leaves the handle
     # live and open to calls, and a later free frees it
     used, other = door.plane_wrap(np.zeros(1)), door.plane_wrap(np.ones(1))
     refusals = []

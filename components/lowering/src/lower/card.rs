@@ -111,8 +111,6 @@ pub struct BuildNumbers {
     /// The bytes a host body's frame gives the held values that stay inside one sample's run of the body (and the structs of its
     /// factorisations); 0 for a target whose body has no frame.
     pub held_frame_bytes: i64,
-    /// The bytes every stack array of one host function may take together, as the writer sums them; 0 for a target that states none.
-    pub host_stack_bytes: i64,
     /// The measured rows of the `steps_reverse` choice of the target the library serves, which its own card states; none for a
     /// library whose card states none.
     pub steps_reverse: Option<StepsTable>,
@@ -139,17 +137,13 @@ const WIDE_PATTERNS: [&str; 5] = ["read", "slot_read", "rotate", "write", "accum
 const WIDE_WIDTHS: [i64; 2] = [4, 8];
 
 impl BuildNumbers {
-    /// The frame numbers of the build record: the bytes a body's frame may take, the bytes of every stack array of a host function,
-    /// and the scratch a group declares there; each none where the build states none.
+    /// The frame numbers of the build record: the bytes a body's frame may take and the scratch a group declares there; each none
+    /// where the build states none.
     #[must_use]
-    pub fn frame_numbers(&self) -> [Option<i64>; 3] {
+    pub fn frame_numbers(&self) -> [Option<i64>; 2] {
         let stated = |bytes: i64| (bytes > 0).then_some(bytes);
         let frame = stated(self.held_frame_bytes);
-        [
-            frame,
-            stated(self.host_stack_bytes),
-            frame.and(self.group_local_scratch_bytes),
-        ]
+        [frame, frame.and(self.group_local_scratch_bytes)]
     }
 
     /// The wide-value thresholds for a scalar of `real_bytes` bytes.
@@ -433,22 +427,5 @@ pub fn positive(value: i64, key: &str) -> Result<i64, Refusal> {
     match value > 0 {
         true => Ok(value),
         false => Err(fault(format!("facts: {key} must be positive, got {value}"))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::TargetCards;
-
-    /// Oracle: the stack bound is the host's own build fact, apart from its frame: a build that states the bytes one thread's stack
-    /// gives a host body and no frame states that bound to the writer, and one that states neither states none.
-    #[test]
-    fn a_build_without_a_frame_states_its_stack_bound_to_the_writer() {
-        let mut numbers = crate::testing::FixtureCards::host().deciding().clone();
-        numbers.held_frame_bytes = 0;
-        numbers.host_stack_bytes = 2_097_152;
-        assert_eq!(numbers.frame_numbers()[..2], [None, Some(2_097_152)]);
-        numbers.host_stack_bytes = 0;
-        assert_eq!(numbers.frame_numbers()[..2], [None, None]);
     }
 }

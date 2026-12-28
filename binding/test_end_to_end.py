@@ -134,6 +134,78 @@ def run_through_runtime(o, lib, library, unit):
     door.ctx_free()
 
 
+def run_scratch_kernel(o, c, lib, machine, folder, done):
+    """Build a host kernel whose wide values live in the scratch the runtime hands each thread, load
+    it and run it serially and on a team, and compare with the exact value.
+
+    `y = (outer(u, u) @ outer(u, u))[0, 0]` with `u` the 33 entries of the sample's `a`: every entry
+    of the product is 33 * a^4, a sum of equal terms of a small dyadic number, so any order of the
+    sum gives these bits. The unit states the figure its text exports and the runtime compares the
+    two at load, so the load row is the check that the relay is whole.
+    """
+    count = 8
+    root = tempfile.mkdtemp(prefix="aerie_scratch_")
+    leaf = LEAF % "a"
+    column = (
+        "Op|f64|(33,)|None|(" + ", ".join(["#0"] * 33) + ")|(('kind', 'vec'), ('literal', None))"
+    )
+    dump = "\n".join(
+        [
+            "raptor.ir.dump/3",
+            f"n|Leaf|f64|()|None|()|{leaf[:-1]}, ('axes', ()))",
+            f"n|{column}",
+            "n|Op|f64|(33, 33)|None|(#1, #1)|(('kind', 'outer'), ('literal', None))",
+            "n|Op|f64|(33, 33)|None|(#2, #2)|(('kind', 'mm'), ('literal', None))",
+            "n|Op|f64|()|None|(#3,)|(('kind', 'component'), ('literal', (0, 0)))",
+            "n|Assign|f64|()|None|(#4,)|"
+            "(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'), ('axes', ()))",
+            "root|#5",
+            "",
+        ]
+    )
+    request = {
+        **REQUEST,
+        "name": "scratch_rows",
+        "machine": machine,
+        "exports_block": False,
+        "planes": ["a", "y"],
+        "body": {"Plain": {"name": "scratch_rows", "sinks": [5], "declared": [], "exempt": []}},
+    }
+    answer = json.loads(c.backend_lower(lib, dump, "", json.dumps(request)))
+    (unit,) = answer["units"]
+    facts = {f["name"]: f.get("value") for f in unit["meta"]["targets"][0]["facts"]}
+    stated = facts.get("host_scratch_bytes")
+    assert stated is not None and stated > 0, facts
+    assert set(facts) == {"host_scratch_bytes"}, facts
+    roster = c.backend_roster(json.dumps([folder]))
+    plan = json.loads(c.backend_plan(roster, json.dumps(["host"])))
+    merged = json.loads(c.backend_merge(lib, json.dumps({"plan": plan, "answers": [answer]})))
+    builds = [
+        json.loads(c.backend_build(lib, json.dumps(b["ask"]), root)) for b in merged["builds"]
+    ]
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    library = json.loads(
+        c.backend_link(lib, json.dumps(builds), json.dumps([merged]), f"libscratch.{ext}", root)
+    )["library"]
+    door = o.Door(lib)
+    loaded = door.unit_load(library, unit["meta"]["name"], bytes.fromhex(unit["meta"]["digest"]))
+    names = [slot["name"] for slot in unit["meta"]["body"]["slots"]]
+    wanted = [33 * (0.5 * i) ** 4 for i in range(count)]
+    for structure in (o.EG_STRUCTURE_HOST_SERIAL, o.EG_STRUCTURE_HOST_TEAM):
+        planes = [door.plane_new([count], 2, 64, flags=o.EG_PLANE_ZERO) for _ in names]
+        views = {n: door.plane_dlpack(p, (1, 0)) for n, p in zip(names, planes)}
+        samples(views["a"], count)[:] = [0.5 * i for i in range(count)]
+        run = door.plan_new(loaded, structure, o.EG_REDUCE_COMPENSATED, count)
+        door.bind(run, list(range(len(names))), planes)
+        door.launch(run)
+        got = list(samples(views["y"], count))
+        assert got == wanted, (structure, got, wanted)
+    done.append(
+        f"end to end: a host unit with {stated} bytes of scratch per thread loads against its "
+        "library's constant and runs serially and on a team to the exact values"
+    )
+
+
 def run_over_caller_map(o, c, lib, machine, make_nodes, folder, done):
     """Build y = a + b over a set of samples the caller lists and load it (a checked unit is not
     refused), run it with every word in range, then with one word outside the samples.
@@ -548,6 +620,7 @@ def run(done, not_run, o, raises, folders, make_nodes):
     )
     run_through_runtime(o, lib, library, units[0])
     run_over_caller_map(o, c, lib, machine, make_nodes, os.path.dirname(path), done)
+    run_scratch_kernel(o, c, lib, machine, os.path.dirname(path), done)
     done.append("end to end: the linked unit runs through the cpu library's runtime: y = a + b")
     check_published_corpus_kernel(c, lib, os.path.dirname(path), machine, work, root, done)
     stats = json.loads(c.backend_state(lib, root))

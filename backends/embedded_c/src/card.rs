@@ -75,7 +75,7 @@ impl TargetCards for HostCards {
 
 /// The build numbers of the host, with the caller's settings (fold form, warps, bounds, fold width) at their defaults.
 fn build_of(numbers: &BuildNumbers) -> Build {
-    let [frame, stack, scratch] = numbers.frame_numbers();
+    let [frame, scratch] = numbers.frame_numbers();
     Build {
         form: FormSettings {
             lazy_leaf_width: numbers.lazy_leaf_width,
@@ -83,7 +83,6 @@ fn build_of(numbers: &BuildNumbers) -> Build {
             lean_width: Some(numbers.lean_width),
             uniform_run: Some(numbers.uniform_run),
             held_frame_bytes: frame,
-            host_stack_bytes: stack,
             group_local_scratch_bytes: scratch,
         },
         fold_form: FoldForm::default(),
@@ -174,7 +173,6 @@ pub fn host_build(text: &str, box_lanes_max: i64) -> Result<BuildNumbers, Refusa
             box_lanes_max,
         )?,
         held_frame_bytes: 0,
-        host_stack_bytes: 0,
         steps_reverse: Some(steps_reverse(top.req("steps_reverse")?, "build.json")?),
         wide: wide_thresholds(&section(&mut top, "host_wide")?)?,
         wide_forms: wide_form_names(

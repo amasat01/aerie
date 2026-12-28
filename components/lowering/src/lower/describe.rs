@@ -25,6 +25,9 @@ struct Family<'a> {
     /// What the held plan put in the local arrays of each unit's body, in the order of `metas`: for the description alone, so the
     /// description of a unit and the one a cut kernel nests for its stage state the same.
     locals: Vec<HeldFrame>,
+    /// The bytes of scratch each host thread holds for each unit's body, as its host text's writer states them, in the order of
+    /// `metas`; none for a unit with no host text.
+    scratch: Vec<Option<i64>>,
     /// `{"unit", ...}` of each unit that is a dense contraction, with the record the library states of it.
     contractions: Vec<J>,
     /// The name of the unit a runtime loads for the kernel and the derived kernels it states; none when it has none.
@@ -40,6 +43,15 @@ impl Family<'_> {
             .find(|(meta, _)| meta.name == name)
             .map_or_else(HeldFrame::default, |(_, local)| *local)
     }
+
+    /// The bytes of scratch each host thread holds for the unit named `name`, none when it has no host text.
+    fn scratch_of(&self, name: &str) -> Option<i64> {
+        self.metas
+            .iter()
+            .zip(&self.scratch)
+            .find(|(meta, _)| meta.name == name)
+            .and_then(|(_, bytes)| *bytes)
+    }
 }
 
 /// Fills the description of every unit of `units` from its meta and the request. The backend that loads the unit and the costs
@@ -53,6 +65,10 @@ pub fn fill(request: &KernelRequest, units: &mut [UnitAnswer]) {
             .map(|at| (units[at].meta.name.clone(), derived)),
         metas: units.iter().map(|u| &u.meta).collect(),
         locals: units.iter().map(|u| u.local).collect(),
+        scratch: units
+            .iter()
+            .map(|u| u.texts.iter().find_map(|t| t.facts.host_scratch_bytes))
+            .collect(),
         contractions: units
             .iter()
             .filter_map(|u| {
@@ -220,8 +236,7 @@ fn describe(
     }
     kept.extend(classify_index_planes(meta));
     kept.extend(door_made(slots, request));
-    kept.extend(held_member(&held));
-    kept.extend(local_arrays_member(family.local_of(&meta.name)));
+    kept.extend(text_members(&held, family, &meta.name));
     if let Some(tag) = &request.derivative {
         kept.push(("derivative".into(), value_of(&tag.write())));
     }
@@ -696,6 +711,19 @@ fn bindable_slots(slots: &[Slot], request: &KernelRequest, held: &[String]) -> V
         .filter(|s| !is_fault_cells(request, &s.name) && !held.contains(&s.name))
         .cloned()
         .collect()
+}
+
+/// The members that only the unit's own host text and held plan state: the made slots of its held planes, the values it keeps in
+/// local arrays and the scratch each host thread holds for it.
+fn text_members(held: &[String], family: &Family, name: &str) -> Vec<(Cow<'static, str>, J)> {
+    let mut members: Vec<(Cow<'static, str>, J)> = held_member(held).into_iter().collect();
+    members.extend(local_arrays_member(family.local_of(name)));
+    members.extend(
+        family
+            .scratch_of(name)
+            .map(|bytes| ("host_scratch_bytes".into(), number(bytes))),
+    );
+    members
 }
 
 /// The member that names the made slots of a unit's held planes, when it has some.

@@ -795,27 +795,27 @@ fn image_facts(parts: &Parts, text: &TargetText) -> Vec<m::TargetFact> {
     facts
 }
 
-/// The facts of a target's record: those of its device image, and, for a host target, the bytes of stack arrays one host function
-/// may declare, which the runtime reads and checks against its own. A target whose card states none (the device, the plain-C
-/// library) states none.
+/// The facts of a target's record: those of its device image, and, for a host target, the bytes of scratch each host thread holds
+/// for the unit, which the writer states and the runtime compares with the constant its library exports. A target whose text
+/// states none (the device, the plain-C library) states none.
 fn target_facts(parts: &Parts, text: &TargetText) -> Vec<m::TargetFact> {
     let mut facts = if parts.artifact.is_some() {
         image_facts(parts, text)
     } else {
         vec![]
     };
-    if parts.card.host_stack_bytes > 0 {
+    if let Some(bytes) = text.facts.host_scratch_bytes {
         facts.push(m::TargetFact {
-            name: HOST_STACK_BYTES.into(),
-            value: m::FactValue::Number(parts.card.host_stack_bytes),
+            name: HOST_SCRATCH_BYTES.into(),
+            value: m::FactValue::Number(bytes),
         });
         facts.sort_by(|a, b| a.name.cmp(&b.name));
     }
     facts
 }
 
-/// The fact of a host target that states the bytes of stack arrays one function of its text may declare together.
-const HOST_STACK_BYTES: &str = "host_stack_bytes";
+/// The fact of a host target that states the bytes of scratch each host thread holds for one unit.
+const HOST_SCRATCH_BYTES: &str = "host_scratch_bytes";
 
 /// The fast entries the image of the library's text holds, as the fact naming each and its function: an entry the writer placed
 /// under a macro only when the build defines that macro for the text, an entry under none always.

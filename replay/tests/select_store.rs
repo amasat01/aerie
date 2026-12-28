@@ -135,7 +135,7 @@ fn guard_lines(text: &str) -> usize {
 /// The arrays of the body's own frame, one line each.
 fn frame_lines(text: &str) -> usize {
     text.lines()
-        .filter(|l| l.contains("alignas(64) Real hawk_fr"))
+        .filter(|l| l.contains("Real* const hawk_fr"))
         .count()
 }
 

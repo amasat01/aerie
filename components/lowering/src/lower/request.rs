@@ -488,6 +488,9 @@ fn written_facts(facts: &Facts) -> Json {
     if let Some(slot) = facts.fault_slot {
         o.push(("fault_slot".into(), Json::Num(slot.to_string())));
     }
+    if let Some(bytes) = facts.host_scratch_bytes {
+        o.push(("host_scratch_bytes".into(), Json::Num(bytes.to_string())));
+    }
     if let Some(team) = &facts.team {
         o.push((
             "team".into(),
@@ -579,6 +582,10 @@ fn read_written_facts(json: &Json, symbol: String) -> Result<Facts, Refusal> {
         .opt("fault_slot")
         .map(|j| int_of(j, "fault_slot"))
         .transpose()?;
+    let host_scratch_bytes = k
+        .opt("host_scratch_bytes")
+        .map(|j| int_of(j, "host_scratch_bytes"))
+        .transpose()?;
     let team = k
         .opt("team")
         .map(|j| {
@@ -605,6 +612,7 @@ fn read_written_facts(json: &Json, symbol: String) -> Result<Facts, Refusal> {
         persist_gate,
         range_gate,
         fault_slot,
+        host_scratch_bytes,
         team,
     })
 }
