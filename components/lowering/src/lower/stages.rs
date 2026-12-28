@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use super::active::{self, COUNT_PLANE, MAP_PLANE};
 use super::card::BuildNumbers;
 use super::meta_fill;
-use super::placed::{held_layout, hold_sinks, hold_unit, interchanged, place_sinks, place_unit};
+use super::placed::{held_stage, hold_sinks, hold_unit, interchanged, place_sinks, place_unit};
 use super::request::{DeclaredSlot, KernelRequest, Member, PlaneFacts, ROLES};
 use super::stage_block::{
     CellRecord, KeyedRecord, KeysGrid, PlaneRecord, ScatterGrid, StageBlock, StageRecord,
@@ -24,12 +24,12 @@ use super::{
     typed_walk, Cards, Pending, FINISHED_PLANE,
 };
 use aether_contract::refuse::{bad, fault, nib, Refusal};
-use aether_contract::types::Role;
 use aether_contract::types::{
     Active, Dtype, Form, Grid, KeyAxis, Scalar, Step, StepOp, TeamShape, TeamStage, Walk,
 };
+use aether_contract::types::{Role, ThreadBox};
 use raptor_ir::record::{Ctx, Fault};
-use raptor_wings::held::{HeldLayout, HeldStage, HeldUnit};
+use raptor_wings::held::HeldUnit;
 use raptor_wings::scatter;
 use raptor_wings::stages::Keyed;
 use raptor_wings::stages::{
@@ -165,8 +165,9 @@ fn one_unit(
             let placed =
                 placement_wanted(ctx, request, cards, (&unit.member, unit.lanes.is_some()))?
                     && place_unit(ctx, request, card, &mut unit)?;
+            super::boxed::decide(ctx, request, cards, &mut unit)?;
             let held = if cards.scratch_planes {
-                hold_unit(ctx, request, &mut unit)?
+                hold_unit(ctx, request, cards, &mut unit)?
             } else {
                 vec![]
             };
@@ -571,28 +572,48 @@ fn stage_names(ctx: *mut Ctx, cut: &Cut) -> Result<Vec<String>, Refusal> {
     Ok(taken)
 }
 
+/// The names and slice sizes of the planes a stage holds.
+type Slices = Vec<(String, i64)>;
+
 /// The held values of a stage placed in planes, which are added to `planes` with their names to `taken`: a plane of a key for a
-/// stage over keys. A team stage holds nothing: its sinks are markers.
+/// stage over keys. A team stage holds nothing: its sinks are markers. The stage's thread box is decided on its sinks as they stand
+/// when `of_unit` names the unit it may box (its slots decide whether the text can be a box), the values are planned for it, and it
+/// is dropped when it cannot give every lane its slices; the box that stands is returned.
 fn hold_stage(
     ctx: *mut Ctx,
-    cards: &Cards,
+    (request, cards): (&KernelRequest, &Cards),
     (sinks, planes, taken): (&mut Vec<u32>, &mut Vec<PlaneRecord>, &mut Vec<String>),
-    (space, team, layout): (&StageSpace, &Option<TeamSpec>, HeldLayout),
-) -> Result<Vec<(String, i64)>, Refusal> {
+    (space, team, of_unit): (&StageSpace, &Option<TeamSpec>, Option<&Member>),
+) -> Result<(Slices, Option<ThreadBox>), Refusal> {
+    let mut thread_box = match of_unit {
+        Some(_) => super::boxed::thread_box(ctx, request, sinks, cards.target.box_lanes())?,
+        None => None,
+    };
     if team.is_some() || !cards.scratch_planes {
-        return Ok(vec![]);
+        return Ok((vec![], thread_box));
     }
     let (unit, keys) = match space {
         StageSpace::Samples => (HeldUnit::Sample, None),
         StageSpace::Run => (HeldUnit::Once, None),
         StageSpace::Keys(keyed) => (HeldUnit::Key, Some(keyed)),
     };
-    let (held, made) = hold_sinks(ctx, HeldStage { unit, layout }, sinks, (taken, keys))?;
+    let boxed = super::boxed::axis_of(thread_box.as_ref());
+    let stage = held_stage(request, unit, boxed)?;
+    let (mut held, mut made) = hold_sinks(ctx, stage, sinks, (taken, keys))?;
+    if let Some(found) = thread_box.as_ref().filter(|_| boxed.is_some()) {
+        let boxed_text =
+            of_unit.is_some_and(|member| super::boxed::text_can_be_box(request, member));
+        if !made.is_empty() && !super::boxed::stands_with_holds(cards, found, boxed_text) {
+            thread_box = None;
+            let stage = held_stage(request, unit, None)?;
+            (held, made) = hold_sinks(ctx, stage, sinks, (taken, keys))?;
+        }
+    }
     taken.extend(made.iter().map(|p| p.name.clone()));
     let sizes = slices(&made);
     planes.extend(made);
     *sinks = held;
-    Ok(sizes)
+    Ok((sizes, thread_box))
 }
 
 /// The pending units of a cut kernel, its wide values placed in scratch planes shared across the stages.
@@ -607,7 +628,6 @@ fn staged(
     let keyed: Vec<KeyedRecord> = cut.keyed.iter().map(keyed_record).collect();
     let made = cut_corrections(ctx, &cut)?;
     let wide = wide_wanted(ctx, request, cards, (&unit, &cut, &made))?;
-    let layout = held_layout(request)?;
     let mut out = vec![];
     for (index, stage) in cut.stages.iter().enumerate() {
         let name = match index {
@@ -627,13 +647,14 @@ fn staged(
         let first = index == 0;
         let team = stage.team.clone();
         let space = space_record(stage, &cut.keyed, &unit.member.name)?;
-        let held = hold_stage(
-            ctx,
-            cards,
-            (&mut sinks, &mut planes, &mut taken),
-            (&space, &team, layout),
-        )?;
         let apart = space.is_apart();
+        let boxable = unit.boxable && team.is_none() && !apart;
+        let (held, thread_box) = hold_stage(
+            ctx,
+            (request, cards),
+            (&mut sinks, &mut planes, &mut taken),
+            (&space, &team, boxable.then_some(&unit.member)),
+        )?;
         let declared = match &team {
             Some(spec) if !spec.steps.is_empty() => {
                 let mut held: Vec<DeclaredSlot> = unit
@@ -665,7 +686,8 @@ fn staged(
             // a stage over the run or over the keys has no samples to range over
             active: unit.active.clone().filter(|_| !apart),
             lanes: unit.lanes.clone().filter(|_| !apart),
-            boxable: unit.boxable && team.is_none() && !apart,
+            boxable,
+            thread_box,
             team: team.clone(),
             note: Some(Note {
                 stage: Some(StageRecord {

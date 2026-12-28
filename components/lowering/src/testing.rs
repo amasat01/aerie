@@ -335,6 +335,7 @@ fn shared_numbers() -> BuildNumbers {
         // a target that writes a group states the limit of its own; the shared numbers state none
         group_local_scratch_bytes: None,
         box_lanes: vec![("float64".into(), 16), ("float32".into(), 8)],
+        held_box_stride_min: None,
         steps_reverse: None,
         wide: wide.to_vec(),
         wide_forms: ["auto", "thread", "team"].map(String::from).to_vec(),
@@ -426,6 +427,7 @@ impl FixtureCards {
             .map(entry)
             .collect();
         deciding.warp_size = Some(32);
+        deciding.held_box_stride_min = Some(32);
         let steps = StepsTable {
             regime: StepsRegime::PerResident,
             widths: vec![2],

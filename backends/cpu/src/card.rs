@@ -168,6 +168,7 @@ pub fn host_build(text: &str, box_lanes_max: i64) -> Result<BuildNumbers, Refusa
             "build.json",
             box_lanes_max,
         )?,
+        held_box_stride_min: None,
         steps_reverse: Some(steps_reverse(top.req("steps_reverse")?, "build.json")?),
         wide: wide_thresholds(&section(&mut top, "host_wide")?)?,
         wide_forms: wide_form_names(

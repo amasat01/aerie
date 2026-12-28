@@ -108,6 +108,10 @@ pub struct BuildNumbers {
     pub group_local_scratch_bytes: Option<i64>,
     /// The lanes one thread serves in a thread box, by scalar type name; a type with no entry is built without a box.
     pub box_lanes: Vec<(String, i64)>,
+    /// The least distance between the samples of a thread's lanes at which a thread box that holds values is kept, for a target
+    /// whose writer runs one sample per thread (the lanes of a warp then touch that many runs of consecutive samples); none for a
+    /// target that boxes such a unit at any distance.
+    pub held_box_stride_min: Option<i64>,
     /// The measured rows of the `steps_reverse` choice of the target the library serves, which its own card states; none for a
     /// library whose card states none.
     pub steps_reverse: Option<StepsTable>,

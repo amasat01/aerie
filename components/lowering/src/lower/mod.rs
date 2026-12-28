@@ -41,7 +41,7 @@ use aether_contract::json::{Contract, Json};
 use aether_contract::refuse::{bad, fault, nib, not_written, Refusal};
 use aether_contract::types::{
     Access, Active, Axis, Build, Dtype, Exports, Form, FusedLane, Kind, Machine, OneStep, Role,
-    Scalar, Segment, SelectWeight, Slot, Unit, Walk, DEFAULT_ROWS,
+    Scalar, Segment, SelectWeight, Slot, ThreadBox, Unit, Walk, DEFAULT_ROWS,
 };
 
 use crate::backend::{unserved, Backend, InterchangedLoops, Writer};
@@ -76,6 +76,8 @@ pub(super) struct Pending {
     pub lanes: Option<Vec<FusedLane>>,
     /// Whether the unit may be written with a thread box.
     pub boxable: bool,
+    /// The thread box the unit is written with, decided on its sinks before its values are held.
+    pub thread_box: Option<ThreadBox>,
     /// What the answer's stage block says of the unit, when the unit is a stage of a cut or placed kernel.
     pub note: Option<stages::Note>,
     /// The team the unit runs on, when it is a team stage or a stage that copies operands into team scratch.
@@ -633,6 +635,7 @@ impl Pending {
             active: None,
             lanes: None,
             boxable: true,
+            thread_box: None,
             note: None,
             team: None,
             warp: false,
@@ -782,16 +785,7 @@ fn write_target(
     if pending.warp {
         warp::shape(&mut unit);
     }
-    // the lane copies of a box bind one sample's slice of every held plane, so each would overwrite the others' values: a unit that
-    // holds values is written for one sample at a time
-    let holds = pending
-        .note
-        .as_ref()
-        .is_some_and(|note| !note.held.is_empty());
-    if pending.boxable && !holds {
-        let box_lanes = cards.target.box_lanes();
-        unit.thread_box = boxed::thread_box(ctx, request, &pending.member.sinks, box_lanes)?;
-    }
+    unit.thread_box.clone_from(&pending.thread_box);
     survives_the_wire(&unit)?;
     let json = with_facts(&unit, request.own_facts()?)?;
     let [text, body, entry, facts] = cards.writer.render(door_ctx(ctx), walk, json.as_bytes())?;
