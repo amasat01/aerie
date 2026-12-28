@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use super::active::{self, COUNT_PLANE, MAP_PLANE};
 use super::card::BuildNumbers;
 use super::meta_fill;
-use super::placed::{hold_sinks, hold_unit, interchanged, place_sinks, place_unit};
+use super::placed::{held_layout, hold_sinks, hold_unit, interchanged, place_sinks, place_unit};
 use super::request::{DeclaredSlot, KernelRequest, Member, PlaneFacts, ROLES};
 use super::stage_block::{
     CellRecord, KeyedRecord, KeysGrid, PlaneRecord, ScatterGrid, StageBlock, StageRecord,
@@ -29,7 +29,7 @@ use aether_contract::types::{
     Active, Dtype, Form, Grid, KeyAxis, Scalar, Step, StepOp, TeamShape, TeamStage, Walk,
 };
 use raptor_ir::record::{Ctx, Fault};
-use raptor_wings::held::HeldUnit;
+use raptor_wings::held::{HeldLayout, HeldStage, HeldUnit};
 use raptor_wings::scatter;
 use raptor_wings::stages::Keyed;
 use raptor_wings::stages::{
@@ -577,7 +577,7 @@ fn hold_stage(
     ctx: *mut Ctx,
     cards: &Cards,
     (sinks, planes, taken): (&mut Vec<u32>, &mut Vec<PlaneRecord>, &mut Vec<String>),
-    (space, team): (&StageSpace, &Option<TeamSpec>),
+    (space, team, layout): (&StageSpace, &Option<TeamSpec>, HeldLayout),
 ) -> Result<Vec<(String, i64)>, Refusal> {
     if team.is_some() || !cards.scratch_planes {
         return Ok(vec![]);
@@ -587,7 +587,7 @@ fn hold_stage(
         StageSpace::Run => (HeldUnit::Once, None),
         StageSpace::Keys(keyed) => (HeldUnit::Key, Some(keyed)),
     };
-    let (held, made) = hold_sinks(ctx, unit, sinks, (taken, keys))?;
+    let (held, made) = hold_sinks(ctx, HeldStage { unit, layout }, sinks, (taken, keys))?;
     taken.extend(made.iter().map(|p| p.name.clone()));
     let sizes = slices(&made);
     planes.extend(made);
@@ -607,6 +607,7 @@ fn staged(
     let keyed: Vec<KeyedRecord> = cut.keyed.iter().map(keyed_record).collect();
     let made = cut_corrections(ctx, &cut)?;
     let wide = wide_wanted(ctx, request, cards, (&unit, &cut, &made))?;
+    let layout = held_layout(request)?;
     let mut out = vec![];
     for (index, stage) in cut.stages.iter().enumerate() {
         let name = match index {
@@ -630,7 +631,7 @@ fn staged(
             ctx,
             cards,
             (&mut sinks, &mut planes, &mut taken),
-            (&space, &team),
+            (&space, &team, layout),
         )?;
         let apart = space.is_apart();
         let declared = match &team {

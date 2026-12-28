@@ -11,7 +11,7 @@ use crate::backend::InterchangedLoops;
 use aether_contract::refuse::{bad, fault, Refusal};
 use raptor_ir::door::RX_OK;
 use raptor_ir::record::Ctx;
-use raptor_wings::held::{held_plan, HeldDtype, HeldPlane, HeldUnit};
+use raptor_wings::held::{held_plan, HeldDtype, HeldLayout, HeldPlane, HeldStage, HeldUnit};
 use raptor_wings::place::rw_wide_place;
 use raptor_wings::stages::names_under;
 use rcore::integers::IndexWidth;
@@ -64,18 +64,28 @@ pub(super) fn place_unit(
     Ok(changed)
 }
 
+/// How the writer lays out the held planes of a stage: element-major when it runs one sample per thread, which is the writer's own
+/// fact, contiguous otherwise.
+pub(super) fn held_layout(request: &KernelRequest) -> Result<HeldLayout, Refusal> {
+    Ok(if request.build_writers()?.own_sample_per_thread {
+        HeldLayout::ElementMajor
+    } else {
+        HeldLayout::Contiguous
+    })
+}
+
 /// The sinks with every value above the fold threshold that nothing writes straight held in a plane of its own, and the planes as
 /// the answer records them: a sample's plane for the samples of a unit, a plane of the run for a stage that runs once, a plane of a
 /// key for a stage over the keys of `keys`. `taken` are the names the planes must not reuse.
 pub(super) fn hold_sinks(
     ctx: *mut Ctx,
-    unit: HeldUnit,
+    stage: HeldStage,
     sinks: &[u32],
     (taken, keys): (&[String], Option<&KeyedRecord>),
 ) -> Result<(Vec<u32>, Vec<PlaneRecord>), Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; nothing else reads it while the plan rewrites the sinks.
     let (held, planes) =
-        held_plan(unsafe { &mut *ctx }, sinks, unit, taken).map_err(super::stages::wing)?;
+        held_plan(unsafe { &mut *ctx }, sinks, stage, taken).map_err(super::stages::wing)?;
     let record = |plane: HeldPlane| PlaneRecord {
         name: plane.name,
         dtype: held_word(plane.dtype).to_string(),
@@ -115,12 +125,16 @@ pub(super) fn hold_unit(
         taken.extend(names_under(unsafe { &*ctx }, &body.sinks).map_err(super::stages::wing)?);
     }
     let mut made = vec![];
-    let (sinks, planes) = hold_sinks(ctx, HeldUnit::Sample, &unit.member.sinks, (&taken, None))?;
+    let stage = HeldStage {
+        unit: HeldUnit::Sample,
+        layout: held_layout(request)?,
+    };
+    let (sinks, planes) = hold_sinks(ctx, stage, &unit.member.sinks, (&taken, None))?;
     taken.extend(planes.iter().map(|p| p.name.clone()));
     unit.member.sinks = sinks;
     made.extend(planes);
     if let Some(step) = unit.one_step.as_mut() {
-        let (sinks, planes) = hold_sinks(ctx, HeldUnit::Sample, &step.sinks, (&taken, None))?;
+        let (sinks, planes) = hold_sinks(ctx, stage, &step.sinks, (&taken, None))?;
         step.sinks = sinks;
         made.extend(planes);
     }
