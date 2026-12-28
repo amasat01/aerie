@@ -111,10 +111,10 @@ pub fn host_build_of(docs: &CardSet, box_lanes_max: i64) -> Result<BuildNumbers,
 }
 
 /// The bytes of a group's scratch and work arrays that may stay local to the unit's text, together; beyond it the entries are held
-/// in planes by the runtime. The groups of a launch run on the threads of the host pool, which are plain threads whose stack is
-/// the platform's default for a secondary thread: 512 KiB on macOS, the smallest of the hosts we run on (8 MiB on Linux). An
-/// eighth of that, 64 KiB, leaves the rest of the smallest stack to the unit's other arrays and the frames above it; more local
-/// bytes overrun a worker's stack and end the process.
+/// in planes by the runtime. The groups of a launch run on the workers of the host pool, which the runtime starts with a stack of
+/// 8 MiB, and every stack array of one host function counts against the build's `host_stack_bytes` (2 MiB, which the runtime
+/// states too and checks at load: a launch's own thread runs lanes only with that much and 1 MiB more left). 64 KiB of a group's
+/// scratch leaves the rest of that bound to the unit's other arrays.
 fn group_local_scratch_bytes(top: &mut Keys) -> Result<i64, Refusal> {
     let bytes = number(top, "group_local_scratch_bytes")?;
     if bytes > 0 {

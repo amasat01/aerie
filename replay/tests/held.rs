@@ -595,8 +595,8 @@ fn the_description_of_a_host_unit_says_how_many_values_it_keeps_in_local_arrays_
 
 #[test]
 fn the_runtime_is_handed_no_figure_of_the_local_arrays_a_host_unit_keeps() {
-    // the runtime's key for the host states no fact and refuses one by name, so the figures of the description travel in no record
-    // the runtime reads: not in the meta, not as a fact of the unit's target
+    // the runtime's key for the host knows one fact, the stack bytes, and refuses any other by name, so the figures of the
+    // description travel in no record the runtime reads: not in the meta, not as a fact of the unit's target
     let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
     let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
     let unit = &answer.units[0];
@@ -605,10 +605,10 @@ fn the_runtime_is_handed_no_figure_of_the_local_arrays_a_host_unit_keeps() {
         "the unit keeps local arrays"
     );
     assert!(
-        unit.meta
-            .targets
+        unit.meta.targets.iter().all(|target| target
+            .facts
             .iter()
-            .all(|target| target.facts.is_empty()),
+            .all(|fact| fact.name == "host_stack_bytes")),
         "{:?}",
         unit.meta.targets
     );
@@ -726,4 +726,87 @@ fn the_description_a_cut_kernel_nests_for_a_stage_states_the_local_arrays_the_un
         }
     }
     assert!(compared > 0, "a stage keeps local arrays");
+}
+
+/// The bytes of stack arrays one host function may declare, as the host card states them.
+fn card_stack_bytes() -> i64 {
+    let card = Contract::parse(include_str!("../../backends/cpu/facts/build.json"))
+        .expect("the host card")
+        .0;
+    let found = card
+        .get("form")
+        .and_then(|form| form.get("host_stack_bytes"))
+        .map(Json::to_text)
+        .expect("the card states it");
+    found.parse().expect("a whole number")
+}
+
+/// The `host_stack_bytes` each target record of each unit of the answer states, none for a record that states none.
+fn stack_facts(answer: &KernelAnswer) -> Vec<Option<i64>> {
+    answer
+        .units
+        .iter()
+        .flat_map(|unit| &unit.meta.targets)
+        .map(|target| target.number("host_stack_bytes"))
+        .collect()
+}
+
+#[test]
+fn the_card_of_the_host_states_two_mebibytes_of_stack_arrays() {
+    assert_eq!(card_stack_bytes(), 2_097_152);
+}
+
+#[test]
+fn every_host_target_of_a_unit_states_the_stack_bytes_of_the_card() {
+    let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
+    let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    assert_eq!(stack_facts(&answer), [Some(card_stack_bytes())]);
+}
+
+#[test]
+fn every_host_target_of_a_cut_kernel_states_them_its_nested_stage_units_included() {
+    let first = "Op|f64|()|None|(#2,)|(('kind', 'component'), ('literal', (0, 0)))";
+    let total = "ReduceSamples|f64|()|None|(#3,)|(('op', 'sum'), ('key', None), ('count', None), ('contract', 'auto'), ('kept', ()), ('grid', ()))";
+    let scaled = "Op|f64|(33, 33)|None|(#2, #4)|(('kind', 'mul'), ('literal', None))";
+    let nodes = [
+        A.into(),
+        product(0, 0),
+        product(1, 1),
+        first.into(),
+        total.into(),
+        scaled.into(),
+        store(5),
+    ];
+    let answer = lowered(&call("cut", &nodes, &[6], ("\"a\", \"out\"", "")));
+    let stated = stack_facts(&answer);
+    assert!(stated.len() > 1, "a kernel cut into stages");
+    assert!(
+        stated
+            .iter()
+            .all(|bytes| *bytes == Some(card_stack_bytes())),
+        "{stated:?}"
+    );
+    // a unit's description states it among the facts of its host target, and so does each stage it nests
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&["host"], &[&answer.to_json()])).unwrap();
+    let merged = KernelAnswer::from_json(&merged).expect("a merged answer");
+    for unit in merged.units.iter().filter(|u| !u.meta.targets.is_empty()) {
+        let text = unit.description.clone().expect("a description");
+        assert!(
+            text.contains("\"host_stack_bytes\":2097152"),
+            "{}: {text}",
+            unit.meta.name
+        );
+    }
+}
+
+#[test]
+fn the_device_and_the_plain_c_library_state_no_stack_bytes() {
+    let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
+    let device = lowered_on_planes(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    assert!(stack_facts(&device).iter().all(Option::is_none));
+    let Some(embedded) = embedded_answer() else {
+        return common::skipped(None, "the machine has no C compiler");
+    };
+    assert!(stack_facts(&embedded).iter().all(Option::is_none));
 }
