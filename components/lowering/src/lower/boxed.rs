@@ -4,47 +4,13 @@
 //! sum, a terminated flag) is dropped by that writer before it renders, and its answer says so.
 use super::request::KernelRequest;
 use aether_contract::refuse::{fault, Refusal};
-use aether_contract::types::{Role, SinkPolicy, ThreadBox};
+use aether_contract::types::ThreadBox;
 use raptor_ir::record::Ctx;
 use raptor_wings::boxing::choose_box;
 
-/// The sample axis of the box, as the held plan takes it.
-pub(super) fn axis_of(thread_box: Option<&ThreadBox>) -> Option<usize> {
-    thread_box
-        .and_then(|found| found.axis)
-        .and_then(|axis| usize::try_from(axis).ok())
-}
-
-/// Whether the writer's text for a unit of `member` can be a thread box: not with a compensated sum, which keeps its correction per
-/// sample, and not with a flag a walk reads as terminated, which skips samples a box would run together. The writer decides the
-/// same two facts (its `without_unholdable_box`), and refuses a unit that holds values with a box it cannot hold, so the box is
-/// decided before the held plan with them.
-pub(super) fn text_can_be_box(request: &KernelRequest, member: &super::Member) -> bool {
-    matches!(request.kind.sink, SinkPolicy::Plain)
-        && !member
-            .declared
-            .iter()
-            .any(|slot| slot.role == Role::Terminated)
-}
-
-/// Whether a box that holds values is kept: every lane of it has a slice of each held plane, so the box stands on the host at any
-/// stride, and on a target that runs one sample per thread only when the lanes of a warp touch few enough runs of samples, that is
-/// from the card's `held_box_stride_min`. A unit written as two paths holds its values for one sample at a time, and a unit whose
-/// text cannot be a box (`text_can_be_box`) is held unboxed.
-pub(super) fn stands_with_holds(
-    cards: &super::Cards,
-    thread_box: &ThreadBox,
-    boxed_text: bool,
-) -> bool {
-    boxed_text
-        && cards
-            .deciding
-            .held_box_stride_min
-            .is_none_or(|least| thread_box.stride >= least)
-}
-
-/// Decides the thread box of `unit` on its sinks as they stand, before its values are held: the held rewrite changes neither
-/// whether the sinks box nor along which axis, and the held plan is made for the box.
+/// Decides the thread box of `unit` on its sinks as they stand. A unit that holds values is never boxed (a box of lanes that each
+/// bind a slice of every held plane is slower than the unit unboxed), so the caller decides after the held plan, and only for a unit
+/// whose plan held nothing.
 pub(super) fn decide(
     ctx: *mut Ctx,
     request: &KernelRequest,

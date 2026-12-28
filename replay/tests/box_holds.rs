@@ -1,5 +1,5 @@
-//! A unit that holds values is still a thread box when its lanes can each have a slice of every held plane: on the host at any
-//! stride between the lanes, on the device only where the lanes' samples lie far enough apart (the card's `held_box_stride_min`).
+//! A unit that holds values is never a thread box, on any target and at any stride between the lanes: it is planned and written one
+//! sample per thread. A unit that holds nothing is a thread box.
 //! The kernel builds, per sample, a vector of `n` entries, an `n x n` outer product of it and the square of the square of that, so
 //! it holds values above the thread limit when `n` is 33 and nothing when `n` is 4. Its samples are two axes (a sample divided by
 //! `split`) and it reads a table at the fast axis only, so its lanes run along the slow axis at a stride of `split`.
@@ -128,29 +128,35 @@ fn shape(answer: &KernelAnswer) -> (bool, bool, Option<i64>) {
 }
 
 #[test]
-fn a_host_unit_that_holds_values_is_a_thread_box() {
-    let (held, boxed, stride) = shape(&lowered(Target::Host, (33, 256)));
-    assert_eq!((held, boxed, stride), (true, true, Some(256)));
+fn a_unit_that_holds_values_is_planned_and_written_unboxed_at_every_stride_on_both_targets() {
+    for target in [Target::Host, Target::Device] {
+        for split in [8_i64, 16, 32, 256] {
+            let (held, boxed, stride) = shape(&lowered(target, (33, split)));
+            assert_eq!(
+                (held, boxed, stride),
+                (true, false, None),
+                "{target:?} at {split}"
+            );
+        }
+    }
+}
+
+/// The text of the unit of the answer for `target`.
+fn text_of(target: Target, split: i64) -> String {
+    lowered(target, (33, split)).units[0].texts[0].text.clone()
 }
 
 #[test]
-fn a_host_unit_that_holds_values_is_a_thread_box_at_a_stride_of_one_run_of_samples() {
-    let (held, boxed, stride) = shape(&lowered(Target::Host, (33, 8)));
-    assert_eq!((held, boxed, stride), (true, true, Some(8)));
-}
-
-#[test]
-fn a_device_unit_that_holds_values_is_a_thread_box_from_the_cards_stride() {
-    let (held, boxed, stride) = shape(&lowered(Target::Device, (33, 32)));
-    assert_eq!((held, boxed, stride), (true, true, Some(32)));
-    let (held, boxed, stride) = shape(&lowered(Target::Device, (33, 256)));
-    assert_eq!((held, boxed, stride), (true, true, Some(256)));
-}
-
-#[test]
-fn a_device_unit_that_holds_values_below_the_cards_stride_is_not_a_thread_box() {
-    let (held, boxed, stride) = shape(&lowered(Target::Device, (33, 16)));
-    assert_eq!((held, boxed, stride), (true, false, None));
+fn a_device_unit_that_holds_values_keeps_its_held_planes_element_major_and_the_host_keeps_them_contiguous(
+) {
+    // element-major, a value's slice is the named view of the plane at the sample; contiguous, the item at the sample's offset
+    let device = text_of(Target::Device, 256);
+    assert!(device.contains("hawk_hd0_10_v[i]"), "{device}");
+    let host = text_of(Target::Host, 256);
+    assert!(
+        host.contains("itemAt<aether::Item<Real, 33, 33>>(lut_hd0.data() + "),
+        "{host}"
+    );
 }
 
 #[test]

@@ -75,25 +75,6 @@ pub(super) fn held_layout(request: &KernelRequest) -> Result<HeldLayout, Refusal
     })
 }
 
-/// The stage over `unit` the held plan is made for: a boxed unit holds contiguous planes (a slice per sample, each lane writing its
-/// own), an unboxed one the layout of its writer.
-pub(super) fn held_stage(
-    request: &KernelRequest,
-    unit: HeldUnit,
-    boxed: Option<usize>,
-) -> Result<HeldStage, Refusal> {
-    let layout = if boxed.is_some() {
-        HeldLayout::Contiguous
-    } else {
-        held_layout(request)?
-    };
-    Ok(HeldStage {
-        unit,
-        layout,
-        boxed,
-    })
-}
-
 /// The sinks with every value above the fold threshold that nothing writes straight held in a plane of its own, and the planes as
 /// the answer records them: a sample's plane for the samples of a unit, a plane of the run for a stage that runs once, a plane of a
 /// key for a stage over the keys of `keys`. `taken` are the names the planes must not reuse.
@@ -132,77 +113,37 @@ fn held_word(dtype: HeldDtype) -> &'static str {
     }
 }
 
-/// The unit's body held, planned for the thread box decided on its unheld sinks, and a two-path unit's single step held beside it in
-/// planes of its own; the planes made. A box that cannot give every lane its slices (11.3 of the plane layout) is dropped and the unit
-/// held as one sample at a time.
+/// The unit's body held, and a two-path unit's single step held beside it in planes of its own; the planes made. A unit that holds
+/// values is never a thread box: it is planned with the layout of its writer, whatever the sinks would box as.
 pub(super) fn hold_unit(
     ctx: *mut Ctx,
     request: &KernelRequest,
-    cards: &super::Cards,
     unit: &mut Pending,
 ) -> Result<Vec<PlaneRecord>, Refusal> {
-    let boxed = super::boxed::axis_of(unit.thread_box.as_ref());
     let mut taken = vec![];
     for body in std::iter::once(&unit.member).chain(unit.one_step.as_ref()) {
         // SAFETY: `ctx` is the live context the caller holds; it is only read here.
         taken.extend(names_under(unsafe { &*ctx }, &body.sinks).map_err(super::stages::wing)?);
     }
-    let mut planned = plan_unit(ctx, request, (unit, &taken), boxed)?;
-    if let Some(found) = unit.thread_box.as_ref().filter(|_| boxed.is_some()) {
-        let boxed_text =
-            unit.one_step.is_none() && super::boxed::text_can_be_box(request, &unit.member);
-        let stands = super::boxed::stands_with_holds(cards, found, boxed_text);
-        if !planned.made.is_empty() && !stands {
-            unit.thread_box = None;
-            planned = plan_unit(ctx, request, (unit, &taken), None)?;
-        }
-    }
-    let Planned { sinks, step, made } = planned;
+    let mut made = vec![];
+    let stage = HeldStage {
+        unit: HeldUnit::Sample,
+        layout: held_layout(request)?,
+        boxed: None,
+    };
+    let (sinks, planes) = hold_sinks(ctx, stage, &unit.member.sinks, (&taken, None))?;
+    taken.extend(planes.iter().map(|p| p.name.clone()));
     unit.member.sinks = sinks;
-    if let (Some(body), Some(sinks)) = (unit.one_step.as_mut(), step) {
-        body.sinks = sinks;
+    made.extend(planes);
+    if let Some(step) = unit.one_step.as_mut() {
+        let (sinks, planes) = hold_sinks(ctx, stage, &step.sinks, (&taken, None))?;
+        step.sinks = sinks;
+        made.extend(planes);
     }
     if !made.is_empty() {
         share_planes(ctx, unit, request.kernel_index_width()?)?;
     }
     Ok(made)
-}
-
-/// What the held plan made of a unit: the sinks of its body and of its single step, and the planes.
-struct Planned {
-    /// The body's sinks, held.
-    sinks: Vec<u32>,
-    /// The single step's sinks, held, for a unit written as two paths.
-    step: Option<Vec<u32>>,
-    /// The planes made.
-    made: Vec<PlaneRecord>,
-}
-
-/// The sinks of the unit's body and of its single step held for a box on `boxed`, and the planes made: nothing of the unit changes.
-/// `taken` are the names the planes must not reuse.
-fn plan_unit(
-    ctx: *mut Ctx,
-    request: &KernelRequest,
-    (unit, taken): (&Pending, &[String]),
-    boxed: Option<usize>,
-) -> Result<Planned, Refusal> {
-    let stage = held_stage(request, HeldUnit::Sample, boxed)?;
-    let (sinks, mut made) = hold_sinks(ctx, stage, &unit.member.sinks, (taken, None))?;
-    let mut taken = taken.to_vec();
-    taken.extend(made.iter().map(|p| p.name.clone()));
-    let mut held_step = None;
-    if let Some(step) = &unit.one_step {
-        // the single step runs for one sample at a time, as the unit's text for it is not a box
-        let stage = held_stage(request, HeldUnit::Sample, None)?;
-        let (sinks, planes) = hold_sinks(ctx, stage, &step.sinks, (&taken, None))?;
-        held_step = Some(sinks);
-        made.extend(planes);
-    }
-    Ok(Planned {
-        sinks,
-        step: held_step,
-        made,
-    })
 }
 
 /// Declares on the unit's body every argument its single step binds that the body does not, so both bodies read the planes of

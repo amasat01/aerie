@@ -71,8 +71,6 @@ pub struct DeviceCard {
     pub rolled_fold_min: i64,
     /// The widest vector whose single indexed accumulate keeps the select-chain spelling.
     pub lean_width: i64,
-    /// The least distance between the samples of a thread box's lanes at which a unit that holds values is boxed.
-    pub held_box_stride_min: i64,
     /// The aligned run of lanes a uniform access is proven equal over.
     pub uniform_run: i64,
     /// The longest run of lanes the text keeps whole.
@@ -320,21 +318,6 @@ fn box_rows(json: &Json, box_lanes_max: i64) -> Result<Vec<BoxRow>, Refusal> {
         .collect()
 }
 
-/// The limits of a fold, from the card's fold block.
-fn fold_limits(fold: &mut Keys) -> Result<FoldLimits, Refusal> {
-    Ok(FoldLimits {
-        k_max: number(fold, "k_max")?,
-        regs_base: number(fold, "regs_base")?,
-        regs_column: number(fold, "regs_column")?,
-        residency_regs: number(fold, "residency_regs")?,
-    })
-}
-
-/// The least stride of a thread box that holds values, from the card's form block: a positive count of samples.
-fn held_box_stride_min(form: &mut Keys) -> Result<i64, Refusal> {
-    positive(number(form, "held_box_stride_min")?, "held_box_stride_min")
-}
-
 /// The `tile` of a thread box row: a kind and five positive sizes.
 fn box_tile(json: &Json) -> Result<BoxTile, Refusal> {
     let mut keys = Keys::of(json, "thread_box tile")?;
@@ -532,7 +515,6 @@ impl DeviceCard {
             team_threads_large: self.team_threads_large,
             group_local_scratch_bytes: Some(self.group_local_scratch_bytes),
             box_lanes: self.box_lanes.clone(),
-            held_box_stride_min: Some(self.held_box_stride_min),
             steps_reverse: Some(self.steps_reverse.clone()),
             wide: self.wide_class(arch)?.limits.clone(),
             wide_forms: self.wide_forms.clone(),
@@ -674,7 +656,6 @@ pub fn device_build(text: &str, box_lanes_max: i64) -> Result<DeviceCard, Refusa
         lazy_leaf_width: number(&mut form, "lazy_leaf_width")?,
         rolled_fold_min: number(&mut form, "rolled_fold_min")?,
         lean_width: number(&mut form, "lean_width")?,
-        held_box_stride_min: held_box_stride_min(&mut form)?,
         uniform_run: number(&mut top, "uniform_run")?,
         run_max: number(&mut lanes, "run_max")?,
         block_run: number(&mut lanes, "block_run")?,
@@ -695,7 +676,12 @@ pub fn device_build(text: &str, box_lanes_max: i64) -> Result<DeviceCard, Refusa
         scatter_threads: number(&mut scatter, "threads")?,
         arch_features: arch_features(&features)?,
         wide_classes: wide_classes(&classes)?,
-        fold: fold_limits(&mut fold)?,
+        fold: FoldLimits {
+            k_max: number(&mut fold, "k_max")?,
+            regs_base: number(&mut fold, "regs_base")?,
+            regs_column: number(&mut fold, "regs_column")?,
+            residency_regs: number(&mut fold, "residency_regs")?,
+        },
         box_lanes: box_lanes(&lanes_of_box, "cuda_build.json", box_lanes_max)?,
         box_contraction: box_contraction(boxes.req("contraction")?)?,
         box_rows: box_rows(boxes.req("rows")?, box_lanes_max)?,
