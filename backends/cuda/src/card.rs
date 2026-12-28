@@ -29,6 +29,9 @@ impl DeviceCard {
                 rolled_fold_min: self.rolled_fold_min,
                 lean_width: Some(self.lean_width),
                 uniform_run: None,
+                held_frame_bytes: None,
+                host_stack_bytes: None,
+                group_local_scratch_bytes: None,
             },
             fold_form: FoldForm::default(),
             lanes: LaneSettings {
@@ -515,6 +518,8 @@ impl DeviceCard {
             team_threads_large: self.team_threads_large,
             group_local_scratch_bytes: Some(self.group_local_scratch_bytes),
             box_lanes: self.box_lanes.clone(),
+            held_frame_bytes: 0,
+            host_stack_bytes: 0,
             steps_reverse: Some(self.steps_reverse.clone()),
             wide: self.wide_class(arch)?.limits.clone(),
             wide_forms: self.wide_forms.clone(),

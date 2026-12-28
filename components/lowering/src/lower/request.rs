@@ -22,6 +22,7 @@ use aether_contract::types::{
 };
 use aether_contract::wing::{Emulated, EMULATED};
 use raptor_wings::blocks::LinalgForm;
+use raptor_wings::held::HeldFrame;
 use rcore::integers::{self, IndexWidth};
 use std::fmt::Debug;
 
@@ -630,6 +631,9 @@ pub struct UnitAnswer {
     /// What the library states of the form only its target writes, for the record of its target: read by the description as it is
     /// filled and none in an answer.
     pub own_form: Option<OwnForm>,
+    /// What the held plan put in the body's own local arrays, for the description alone: none of it is in the meta the runtime reads,
+    /// and none of it is in an answer.
+    pub local: HeldFrame,
     /// The defines the unit's compile for a target needs, as `(target, define)` pairs: a text that gates code behind a macro the
     /// request's settings turn on. The caller hands them to that target's build.
     pub defines: Vec<(String, String)>,
@@ -1935,6 +1939,7 @@ impl KernelAnswer {
             }
             let unit = UnitAnswer {
                 own_form: None,
+                local: HeldFrame::default(),
                 texts: list_of(k.req("texts")?, "texts", read_text)?,
                 meta: UnitMeta::get(k.opt("meta"), "meta")?,
                 defines,
@@ -2444,6 +2449,7 @@ mod tests {
             let answer = KernelAnswer {
                 units: vec![UnitAnswer {
                     own_form: None,
+                    local: HeldFrame::default(),
                     texts: vec![],
                     meta: UnitMeta::default(),
                     defines: vec![],

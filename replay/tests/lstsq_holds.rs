@@ -63,18 +63,38 @@ fn held_sizes(answer: &KernelAnswer) -> Vec<i64> {
         .collect()
 }
 
+/// The answer holds the normal matrix of `n` x `n` entries: in a plane of the answer on the device, and in an array of the body's own
+/// frame, with no plane, on the host.
+fn holds_matrix(answer: &KernelAnswer, target: Target, n: usize) {
+    let size = i64::try_from(n * n).unwrap();
+    if target == Target::Device {
+        assert!(
+            held_sizes(answer).contains(&size),
+            "{target:?} n = {n}: {:?}",
+            held_sizes(answer)
+        );
+        return;
+    }
+    assert_eq!(held_sizes(answer), [], "{target:?} n = {n}");
+    let array = "Real hawk_fr";
+    let framed = answer.units.iter().flat_map(|u| &u.texts).any(|t| {
+        t.text
+            .lines()
+            .any(|line| line.contains(array) && line.contains(&format!("[{size}]")))
+    });
+    assert!(
+        framed,
+        "{target:?} n = {n}: no frame array of {size} entries"
+    );
+}
+
 #[test]
 fn a_solve_with_a_normal_matrix_above_the_thread_limit_holds_that_matrix_where_the_text_makes_it() {
     for target in [Target::Host, Target::Device] {
         for n in [9, 16] {
             let answer =
                 lowered(target, n, false).unwrap_or_else(|why| panic!("{target:?} n = {n}: {why}"));
-            let size = i64::try_from(n * n).unwrap();
-            assert!(
-                held_sizes(&answer).contains(&size),
-                "{target:?} n = {n}: {:?}",
-                held_sizes(&answer)
-            );
+            holds_matrix(&answer, target, n);
         }
     }
 }
@@ -85,12 +105,7 @@ fn a_solve_written_with_a_single_step_holds_its_normal_matrix_in_both_paths() {
         for n in [9, 16] {
             let answer =
                 lowered(target, n, true).unwrap_or_else(|why| panic!("{target:?} n = {n}: {why}"));
-            let size = i64::try_from(n * n).unwrap();
-            assert!(
-                held_sizes(&answer).contains(&size),
-                "{target:?} n = {n}: {:?}",
-                held_sizes(&answer)
-            );
+            holds_matrix(&answer, target, n);
         }
     }
 }

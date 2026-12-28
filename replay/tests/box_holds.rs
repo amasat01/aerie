@@ -134,11 +134,17 @@ fn a_unit_that_holds_values_is_planned_and_written_unboxed_at_every_stride_on_bo
             let (held, boxed, stride) = shape(&lowered(target, (33, split)));
             assert_eq!(
                 (held, boxed, stride),
-                (true, false, None),
+                (keeps_planes(target), false, None),
                 "{target:?} at {split}"
             );
         }
     }
+}
+
+/// Whether the target keeps the held values in planes: the device does, element-major; the host keeps a value that stays inside
+/// one sample's run of the body in the body's frame, with no plane.
+fn keeps_planes(target: Target) -> bool {
+    target == Target::Device
 }
 
 /// The text of the unit of the answer for `target`.
@@ -147,16 +153,14 @@ fn text_of(target: Target, split: i64) -> String {
 }
 
 #[test]
-fn a_device_unit_that_holds_values_keeps_its_held_planes_element_major_and_the_host_keeps_them_contiguous(
+fn a_device_unit_that_holds_values_keeps_its_held_planes_element_major_and_the_host_keeps_them_in_the_frame(
 ) {
-    // element-major, a value's slice is the named view of the plane at the sample; contiguous, the item at the sample's offset
+    // element-major, a value's slice is the named view of the plane at the sample; on the host, an array of the body's own frame
     let device = text_of(Target::Device, 256);
     assert!(device.contains("hawk_hd0_10_v[i]"), "{device}");
     let host = text_of(Target::Host, 256);
-    assert!(
-        host.contains("itemAt<aether::Item<Real, 33, 33>>(lut_hd0.data() + "),
-        "{host}"
-    );
+    assert!(host.contains("alignas(64) Real hawk_fr"), "{host}");
+    assert!(!host.contains("lut_hd"), "{host}");
 }
 
 #[test]
@@ -177,7 +181,11 @@ fn a_unit_that_holds_nothing_is_a_thread_box_at_every_stride_on_both_targets() {
 fn a_unit_written_as_two_paths_that_holds_values_stays_one_sample_at_a_time() {
     for target in [Target::Host, Target::Device] {
         let (held, boxed, stride) = shape(&lowered_as(target, (33, 256), Writing::TwoPaths));
-        assert_eq!((held, boxed, stride), (true, false, None), "{target:?}");
+        assert_eq!(
+            (held, boxed, stride),
+            (keeps_planes(target), false, None),
+            "{target:?}"
+        );
     }
 }
 
@@ -191,9 +199,49 @@ fn a_unit_that_holds_values_with_a_sum_or_a_flag_its_box_text_cannot_hold_is_pla
             let (held, boxed, stride) = shape(&answer);
             assert_eq!(
                 (held, boxed, stride),
-                (true, false, None),
+                (keeps_planes(target), false, None),
                 "{target:?} {writing:?}"
             );
         }
+    }
+}
+
+#[test]
+fn a_host_unit_whose_values_do_not_fit_the_frame_keeps_the_ones_that_do_not_in_planes_and_is_still_unboxed(
+) {
+    // three matrices of 100 x 100 entries are 240 000 bytes, above the 131 072 the body's frame may take
+    let answer = lowered(Target::Host, (100, 256));
+    let (held, boxed, stride) = shape(&answer);
+    assert_eq!((held, boxed, stride), (true, false, None));
+    let text = &answer.units[0].texts[0].text;
+    assert!(text.contains("lut_hd"), "{text}");
+}
+
+#[test]
+fn a_host_unit_the_writer_gives_the_frame_the_plan_asked_for_is_written_without_a_refusal_at_every_size(
+) {
+    // the plan and the writer state the frame from the same facts: a disagreement is a refusal, not a text
+    for n in [5_usize, 33, 60, 100] {
+        let answer = lowered_in(Target::Host, (n, 256), Writing::Plain)
+            .unwrap_or_else(|why| panic!("{n}: {why}"));
+        assert_eq!(answer.units.len(), 1, "{n}");
+    }
+}
+
+#[test]
+fn a_host_request_with_a_group_other_than_one_is_written_with_the_frame_the_plan_gave() {
+    // the lowering gives no frame to a request whose lanes cover more than one sample; the writer must ask for the same
+    for group in [2_i64, 4, 8] {
+        let call = boxable_call(33, 256, Writing::Plain);
+        let mut request = typed::request_for(&call, Target::Host, false);
+        request.group = group;
+        let answer = typed::run_on(&call, &request, Some("sm_75"))
+            .unwrap_or_else(|why| panic!("group {group}: {why}"));
+        let text = &answer.units[0].texts[0].text;
+        assert!(text.contains("lut_hd"), "group {group}: {text}");
+        assert!(
+            !text.contains("alignas(64) Real hawk_fr"),
+            "group {group}: {text}"
+        );
     }
 }

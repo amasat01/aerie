@@ -18,6 +18,7 @@ use raptor_ir::record::Ctx;
 use raptor_wings::contraction::recognize;
 use raptor_wings::cost::{dispatch_costs, BranchCost};
 use raptor_wings::gemm::{gemm_plan, Extent, GemmPlan};
+use raptor_wings::held::HeldFrame;
 use raptor_wings::segment::{class_name, offsets_name, stale_name, strategies, Strategy};
 use raptor_wings::stages::stored_cells;
 
@@ -1266,6 +1267,7 @@ pub(super) fn stages(
                 0,
                 UnitAnswer {
                     own_form: None,
+                    local: HeldFrame::default(),
                     texts: vec![],
                     meta: source.clone(),
                     defines: vec![],
@@ -1427,6 +1429,7 @@ mod tests {
         };
         let unit = |name: &str, slots: Vec<m::Slot>| UnitAnswer {
             own_form: None,
+            local: HeldFrame::default(),
             texts: vec![],
             meta: m::UnitMeta {
                 name: name.into(),

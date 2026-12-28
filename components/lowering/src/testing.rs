@@ -335,6 +335,8 @@ fn shared_numbers() -> BuildNumbers {
         // a target that writes a group states the limit of its own; the shared numbers state none
         group_local_scratch_bytes: None,
         box_lanes: vec![("float64".into(), 16), ("float32".into(), 8)],
+        held_frame_bytes: 0,
+        host_stack_bytes: 0,
         steps_reverse: None,
         wide: wide.to_vec(),
         wide_forms: ["auto", "thread", "team"].map(String::from).to_vec(),
@@ -343,12 +345,16 @@ fn shared_numbers() -> BuildNumbers {
 
 /// The build numbers of the state both kinds share, with the form of the kind.
 fn shared_build(numbers: &BuildNumbers, launched: bool) -> Build {
+    let [frame, stack, scratch] = numbers.frame_numbers();
     Build {
         form: FormSettings {
             lazy_leaf_width: numbers.lazy_leaf_width,
             rolled_fold_min: numbers.rolled_fold_min,
             lean_width: Some(numbers.lean_width),
             uniform_run: (!launched).then_some(numbers.uniform_run),
+            held_frame_bytes: frame,
+            host_stack_bytes: stack,
+            group_local_scratch_bytes: scratch,
         },
         fold_form: FoldForm::default(),
         lanes: LaneSettings {

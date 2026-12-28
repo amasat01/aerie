@@ -10,14 +10,14 @@ use raptor_wings::boxing::choose_box;
 
 /// Decides the thread box of `unit` on its sinks as they stand. A unit that holds values is never boxed (a box of lanes that each
 /// bind a slice of every held plane is slower than the unit unboxed), so the caller decides after the held plan, and only for a unit
-/// whose plan held nothing.
+/// whose plan held no plane and holds no value in the body's frame.
 pub(super) fn decide(
     ctx: *mut Ctx,
     request: &KernelRequest,
     cards: &super::Cards,
     unit: &mut super::Pending,
 ) -> Result<(), Refusal> {
-    if unit.boxable {
+    if unit.boxable && unit.local.values == 0 {
         unit.thread_box = thread_box(ctx, request, &unit.member.sinks, cards.target.box_lanes())?;
     }
     Ok(())
@@ -43,4 +43,18 @@ pub(super) fn thread_box(
         t: found.lanes,
         stride: found.stride,
     }))
+}
+
+/// The thread box of a stage over the samples whose sinks are `sinks`, when `may` (the stage may be boxed and its plan held no
+/// plane and no value in the body's frame).
+pub(super) fn decide_stage(
+    ctx: *mut Ctx,
+    (request, cards): (&KernelRequest, &super::Cards),
+    sinks: &[u32],
+    may: bool,
+) -> Result<Option<ThreadBox>, Refusal> {
+    if !may {
+        return Ok(None);
+    }
+    thread_box(ctx, request, sinks, cards.target.box_lanes())
 }

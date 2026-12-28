@@ -11,7 +11,7 @@ mod common;
 mod merge_input;
 mod typed;
 use aerie_lowering::lower::request::KernelAnswer;
-use aerie_lowering::lower::unit_meta::{PlaneUnit, SlotRole, WireDtype};
+use aerie_lowering::lower::unit_meta::{PlaneUnit, SlotRole, Wire, WireDtype};
 use aerie_replay::Target;
 use aether_contract::json::{Contract, Json};
 use std::fmt::Write;
@@ -87,6 +87,13 @@ fn lowered(call: &typed::Call) -> KernelAnswer {
     typed::run(call, &request).expect("the kernel lowers")
 }
 
+/// The lowering of the call for the device, which keeps every held value in a plane of the answer: the host keeps a value that
+/// stays inside one sample's run of the body in the body's own frame, with no plane.
+fn lowered_on_planes(call: &typed::Call) -> KernelAnswer {
+    let request = typed::request_for(call, Target::Device, false);
+    typed::run_on(call, &request, Some("sm_75")).expect("the kernel lowers")
+}
+
 /// What the answer records of the plane `hd0`: its unit and size, and whether some unit of the answer reads it through exactly one
 /// slot of that name, a lookup (the unit that lists the stages of a cut kernel holds the plane, the stage that reads it the slot).
 fn held(answer: &KernelAnswer) -> Vec<(PlaneUnit, i64, bool)> {
@@ -122,7 +129,7 @@ fn held(answer: &KernelAnswer) -> Vec<(PlaneUnit, i64, bool)> {
 #[test]
 fn a_whole_unit_records_the_plane_of_a_product_it_reads_twice_and_its_lookup_slot() {
     let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
-    let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    let answer = lowered_on_planes(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
     assert_eq!(held(&answer), [(PlaneUnit::Sample, 1089, true)]);
 }
 
@@ -140,7 +147,7 @@ fn a_cut_unit_records_the_plane_in_its_stage_and_its_lookup_slot() {
         scaled.into(),
         store(5),
     ];
-    let answer = lowered(&call("cut", &nodes, &[6], ("\"a\", \"out\"", "")));
+    let answer = lowered_on_planes(&call("cut", &nodes, &[6], ("\"a\", \"out\"", "")));
     assert!(answer.units.len() > 1, "a kernel cut into stages");
     assert_eq!(held(&answer), [(PlaneUnit::Sample, 1089, true)]);
 }
@@ -148,7 +155,7 @@ fn a_cut_unit_records_the_plane_in_its_stage_and_its_lookup_slot() {
 #[test]
 fn a_two_path_unit_records_the_plane_once_for_both_paths() {
     let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
-    let answer = lowered(&call("pair", &nodes, &[3], ("\"a\", \"out\"", "step")));
+    let answer = lowered_on_planes(&call("pair", &nodes, &[3], ("\"a\", \"out\"", "step")));
     let found = held(&answer);
     assert_eq!(
         found.first(),
@@ -240,7 +247,7 @@ fn dispatched_unequally(class: &str) -> typed::Call {
 #[test]
 fn the_branches_of_a_group_that_hold_matrices_of_different_sizes_each_declare_their_own_slice() {
     for class in ["AutoDispatch", "SegmentedDispatch"] {
-        let answer = lowered(&dispatched_unequally(class));
+        let answer = lowered_on_planes(&dispatched_unequally(class));
         for unit in &answer.units {
             for plane in &unit.meta.body.team_planes {
                 let slots: Vec<_> = unit
@@ -275,7 +282,7 @@ fn the_branches_of_a_group_that_hold_matrices_of_different_sizes_each_declare_th
 #[test]
 fn the_branch_units_of_a_dispatch_group_record_their_planes_and_lookup_slots() {
     for class in ["AutoDispatch", "SegmentedDispatch"] {
-        let answer = lowered(&dispatched(class));
+        let answer = lowered_on_planes(&dispatched(class));
         let found = held(&answer);
         assert!(!found.is_empty(), "{class}: no held plane");
         assert!(found.iter().all(|f| f.2), "{class}: {found:?}");
@@ -365,7 +372,7 @@ fn the_pieces_of_a_chain_record_the_planes_they_hold() {
             &[3, 10],
         ),
     );
-    let answer = lowered(&chain);
+    let answer = lowered_on_planes(&chain);
     assert!(
         answer.units.len() > 2,
         "the chain is cut: {}",
@@ -425,16 +432,16 @@ fn the_plain_c_library_holds_nothing_as_it_has_no_runtime_to_make_the_planes() {
 }
 
 #[test]
-fn a_build_of_the_host_and_the_c_library_keeps_the_plan_of_each() {
+fn a_build_of_the_device_and_the_c_library_keeps_the_plan_of_each() {
     let Some(embedded) = embedded_answer() else {
         return common::skipped(None, "the machine has no C compiler");
     };
-    let host = lowered(&whole_call());
-    assert_eq!(held(&host), [(PlaneUnit::Sample, 1089, true)]);
-    let answers = [host.to_json(), embedded.to_json()];
+    let device = lowered_on_planes(&whole_call());
+    assert_eq!(held(&device), [(PlaneUnit::Sample, 1089, true)]);
+    let answers = [device.to_json(), embedded.to_json()];
     let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
     let merged =
-        aerie_lowering::lower::merge(&merge_input::input(&["host", "embedded-c"], &answers))
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "embedded-c"], &answers))
             .unwrap_or_else(|why| panic!("the two targets do not merge: {}", why.reason));
     let merged = KernelAnswer::from_json(&merged).expect("a merged answer");
     let description = merged.units[0].description.clone().expect("a description");
@@ -445,18 +452,21 @@ fn a_build_of_the_host_and_the_c_library_keeps_the_plan_of_each() {
             .and_then(|t| t.get("plan"))
             .map(Json::to_text)
     };
-    let host_plan = plan("host").expect("the host states its plan");
-    assert!(host_plan.contains("held_slots"), "{host_plan}");
     assert!(
-        plan("embedded-c").is_none_or(|p| !p.contains("held_slots")),
-        "the C library states no held slot"
+        text.to_text().contains("\"held_slots\":[\"hd0\""),
+        "the device states its held slots"
+    );
+    assert!(
+        plan("embedded-c").is_none_or(|p| !p.contains("\"held_slots\":[")),
+        "the C library states no held slot: {:?}",
+        plan("embedded-c")
     );
 }
 
 #[test]
 fn a_whole_unit_that_only_holds_records_its_planes_and_slots_and_no_stage() {
     let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
-    let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    let answer = lowered_on_planes(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
     assert_eq!(answer.units.len(), 1, "a whole unit is not split");
     let meta = &answer.units[0].meta;
     assert!(meta.stages.is_empty(), "a unit that only holds is no stage");
@@ -484,4 +494,236 @@ fn a_whole_unit_that_is_placed_keeps_its_one_stage_block() {
     );
     let meta = &answer.units[0].meta;
     assert_eq!(meta.stages.len(), 1);
+}
+
+/// What the answer records of a host unit whose values live in the body's frame: the planes it holds, the slots named `hd...` its
+/// units bind and the held slices its stages state.
+fn frame_records(answer: &KernelAnswer) -> (usize, usize, usize) {
+    let planes = answer
+        .units
+        .iter()
+        .map(|u| u.meta.body.team_planes.len())
+        .sum();
+    let slots = answer
+        .units
+        .iter()
+        .flat_map(|u| &u.meta.body.slots)
+        .filter(|s| s.name.starts_with("hd"))
+        .count();
+    let text = answer.to_json();
+    (planes, slots, text.matches("held_slots").count())
+}
+
+#[test]
+fn a_host_unit_whose_values_stay_in_one_samples_run_records_no_plane_slot_or_held_slice() {
+    let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
+    let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    assert_eq!(answer.units.len(), 1, "a whole unit is not split");
+    assert_eq!(frame_records(&answer), (0, 0, 0));
+    let text = &answer.units[0].texts[0].text;
+    assert!(text.contains("alignas(64) Real hawk_fr"), "{text}");
+    assert!(!text.contains("lut_hd"), "{text}");
+}
+
+#[test]
+fn a_cut_host_unit_whose_values_stay_in_one_samples_run_records_no_plane_slot_or_held_slice() {
+    let first = "Op|f64|()|None|(#2,)|(('kind', 'component'), ('literal', (0, 0)))";
+    let total = "ReduceSamples|f64|()|None|(#3,)|(('op', 'sum'), ('key', None), ('count', None), ('contract', 'auto'), ('kept', ()), ('grid', ()))";
+    let scaled = "Op|f64|(33, 33)|None|(#2, #4)|(('kind', 'mul'), ('literal', None))";
+    let nodes = [
+        A.into(),
+        product(0, 0),
+        product(1, 1),
+        first.into(),
+        total.into(),
+        scaled.into(),
+        store(5),
+    ];
+    let answer = lowered(&call("cut", &nodes, &[6], ("\"a\", \"out\"", "")));
+    assert!(answer.units.len() > 1, "a kernel cut into stages");
+    assert_eq!(frame_records(&answer), (0, 0, 0));
+}
+
+#[test]
+fn a_host_unit_written_as_two_paths_keeps_its_values_in_the_frame_of_both() {
+    let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
+    let answer = lowered(&call("pair", &nodes, &[3], ("\"a\", \"out\"", "step")));
+    assert_eq!(frame_records(&answer), (0, 0, 0));
+}
+
+/// The description of the one unit of the answer built alone for the target `key`.
+fn described_alone(answer: &KernelAnswer, key: &str) -> Json {
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&[key], &[&answer.to_json()])).unwrap();
+    let merged = KernelAnswer::from_json(&merged).expect("a merged answer");
+    assert_eq!(merged.units.len(), 1);
+    let text = merged.units[0].description.clone().expect("a description");
+    Contract::parse(&text).unwrap().0
+}
+
+/// The values the text keeps in arrays of the body's own frame and their bytes, counted from the declarations of the array.
+fn frame_arrays_of(text: &str) -> (usize, usize) {
+    let mut found = (0, 0);
+    for line in text
+        .lines()
+        .filter(|l| l.contains("alignas(64) Real hawk_fr"))
+    {
+        let size: usize = line
+            .split_once('[')
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .and_then(|(n, _)| n.parse().ok())
+            .expect("an array with its size");
+        found = (found.0 + 1, found.1 + size * 8);
+    }
+    found
+}
+
+#[test]
+fn the_description_of_a_host_unit_says_how_many_values_it_keeps_in_local_arrays_and_their_bytes() {
+    let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
+    let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    let (values, bytes) = frame_arrays_of(&answer.units[0].texts[0].text);
+    assert!(values > 0, "the unit keeps values in the frame");
+    let description = described_alone(&answer, "host");
+    let stated = description.get("local_arrays").map(Json::to_text);
+    assert_eq!(
+        stated,
+        Some(format!("{{\"values\":{values},\"bytes\":{bytes}}}"))
+    );
+    assert!(description.get("held_slots").is_none());
+}
+
+#[test]
+fn the_runtime_is_handed_no_figure_of_the_local_arrays_a_host_unit_keeps() {
+    // the runtime's key for the host states no fact and refuses one by name, so the figures of the description travel in no record
+    // the runtime reads: not in the meta, not as a fact of the unit's target
+    let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
+    let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    let unit = &answer.units[0];
+    assert!(
+        frame_arrays_of(&unit.texts[0].text).0 > 0,
+        "the unit keeps local arrays"
+    );
+    assert!(
+        unit.meta
+            .targets
+            .iter()
+            .all(|target| target.facts.is_empty()),
+        "{:?}",
+        unit.meta.targets
+    );
+    assert!(!unit.meta.put().to_text().contains("local_array"));
+    assert!(!answer.to_json().contains("\"local\""));
+    assert!(described_alone(&answer, "host")
+        .get("local_arrays")
+        .is_some());
+}
+
+#[test]
+fn the_description_of_the_same_unit_on_the_device_has_its_planes_and_no_local_arrays() {
+    let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
+    let answer = lowered_on_planes(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
+    let description = described_alone(&answer, "cuda");
+    assert!(description.get("local_arrays").is_none());
+    assert!(description.get("held_slots").is_some());
+}
+
+#[test]
+fn a_build_of_the_host_and_the_c_library_states_the_local_arrays_of_the_host_unit_only() {
+    let Some(embedded) = embedded_answer() else {
+        return common::skipped(None, "the machine has no C compiler");
+    };
+    let host = lowered(&whole_call());
+    let (values, bytes) = frame_arrays_of(&host.units[0].texts[0].text);
+    let answers = [host.to_json(), embedded.to_json()];
+    let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&["host", "embedded-c"], &answers))
+            .unwrap_or_else(|why| panic!("the two targets do not merge: {}", why.reason));
+    let merged = KernelAnswer::from_json(&merged).expect("a merged answer");
+    let description = merged.units[0].description.clone().expect("a description");
+    let text = Contract::parse(&description).unwrap().0;
+    let plan = |target: &str| {
+        text.get("targets")
+            .and_then(|t| t.get(target))
+            .and_then(|t| t.get("plan"))
+            .and_then(|p| p.get("local_arrays"))
+            .map(Json::to_text)
+    };
+    assert_eq!(
+        plan("host"),
+        Some(format!("{{\"values\":{values},\"bytes\":{bytes}}}"))
+    );
+    assert!(
+        plan("embedded-c").is_none_or(|p| p == "null"),
+        "{:?}",
+        plan("embedded-c")
+    );
+}
+
+#[test]
+fn the_description_a_cut_kernel_nests_for_a_stage_states_the_local_arrays_the_unit_states() {
+    let first = "Op|f64|()|None|(#2,)|(('kind', 'component'), ('literal', (0, 0)))";
+    let total = "ReduceSamples|f64|()|None|(#3,)|(('op', 'sum'), ('key', None), ('count', None), ('contract', 'auto'), ('kept', ()), ('grid', ()))";
+    let scaled = "Op|f64|(33, 33)|None|(#2, #4)|(('kind', 'mul'), ('literal', None))";
+    let nodes = [
+        A.into(),
+        product(0, 0),
+        product(1, 1),
+        first.into(),
+        total.into(),
+        scaled.into(),
+        store(5),
+    ];
+    let answer = lowered(&call("cut", &nodes, &[6], ("\"a\", \"out\"", "")));
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&["host"], &[&answer.to_json()])).unwrap();
+    let merged = KernelAnswer::from_json(&merged).expect("a merged answer");
+    let descriptions: Vec<Json> = merged
+        .units
+        .iter()
+        .map(|u| {
+            Contract::parse(u.description.as_ref().expect("a description"))
+                .unwrap()
+                .0
+        })
+        .collect();
+    // the merge states a member of the plan in the plan of the target when two builds could differ in it
+    let stated = |description: &Json| {
+        description
+            .get("local_arrays")
+            .or_else(|| {
+                description
+                    .get("targets")
+                    .and_then(|t| t.get("host"))
+                    .and_then(|t| t.get("plan"))
+                    .and_then(|p| p.get("local_arrays"))
+            })
+            .map(Json::to_text)
+    };
+    let mut compared = 0;
+    for description in &descriptions {
+        // a merged description states the stages in the plan of the target
+        let listed = description.get("stages").or_else(|| {
+            description
+                .get("targets")
+                .and_then(|t| t.get("host"))
+                .and_then(|t| t.get("plan"))
+                .and_then(|p| p.get("stages"))
+        });
+        let Some(Json::Arr(stages)) = listed else {
+            continue;
+        };
+        for stage in stages {
+            let nested = stage.get("description").expect("a nested description");
+            let name = nested.get("kernel").map(Json::to_text).expect("its kernel");
+            let own = descriptions
+                .iter()
+                .find(|d| d.get("kernel").map(Json::to_text).as_ref() == Some(&name))
+                .and_then(stated);
+            assert_eq!(nested.get("local_arrays").map(Json::to_text), own, "{name}");
+            compared += usize::from(own.is_some());
+        }
+    }
+    assert!(compared > 0, "a stage keeps local arrays");
 }

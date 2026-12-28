@@ -7,6 +7,7 @@ use aerie_record::plan::Plan;
 use aether_contract::json::{Contract, Json};
 use aether_contract::refuse::{bad, Refusal};
 use codec::json::J;
+use raptor_wings::held::HeldFrame;
 
 /// The one answer over the answers of a build's libraries. The input is `{"plan": <the plan>, "answers": [<answer>, ...]}`: the
 /// plan as `record::plan` states it, and the answers as the libraries returned them, in any order. Each library states the record
@@ -695,7 +696,7 @@ fn differs(a: &UnitMeta, b: &UnitMeta) -> Option<&'static str> {
 /// The members of a description that only the target's own library states: the stage list and the units a split makes, the digests
 /// of the derived units its entries load, and the cells, team planes and wide inputs of its text.
 /// Also the counts of the finishing step that only a library's own text gives (a host text counts none).
-const PLAN_MEMBERS: [&str; 11] = [
+const PLAN_MEMBERS: [&str; 12] = [
     "contractions",
     "derived",
     "stages",
@@ -703,6 +704,7 @@ const PLAN_MEMBERS: [&str; 11] = [
     "cells",
     "team_planes",
     "held_slots",
+    "local_arrays",
     "wide_inputs",
     "step_ops",
     "fp64_ops_ir",
@@ -950,6 +952,7 @@ fn join_unit(
     let description = join_descriptions(first.description, second.description, &name)?;
     Ok(UnitAnswer {
         own_form: None,
+        local: HeldFrame::default(),
         texts,
         meta: merged,
         defines,

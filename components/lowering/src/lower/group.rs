@@ -20,6 +20,28 @@ pub(super) fn group_of(ctx: &Ctx, sinks: &[u32]) -> Option<u32> {
         .find(|&sink| ctx.table.is_a(ctx.nodes[sink as usize].class, "Group"))
 }
 
+/// How a body's lanes are grouped, as far as the frame of its body is concerned: the writer reads the same facts of the same node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Grouping {
+    /// No group: one iteration of the body is one sample's.
+    None,
+    /// A group of a count or of axes of lanes.
+    Phased,
+    /// A group over the lanes of a key: one serial iteration per key.
+    Key,
+}
+
+/// The grouping of the sinks: that of the group among them, if they have one.
+pub(super) fn grouping_of(ctx: &Ctx, sinks: &[u32]) -> Result<Grouping, Refusal> {
+    let Some(group) = group_of(ctx, sinks) else {
+        return Ok(Grouping::None);
+    };
+    Ok(match fact(ctx, group, "membership")? {
+        Val::Str(kind) if kind == "key" => Grouping::Key,
+        _ => Grouping::Phased,
+    })
+}
+
 /// A fact of the group node, or the fault that the IR does not state it.
 fn fact(ctx: &Ctx, group: u32, name: &str) -> Result<Val, Refusal> {
     ctx.field(group, name)

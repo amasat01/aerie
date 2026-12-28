@@ -3,6 +3,7 @@
 //! when it runs, with which numbers of the deciding card, and how a two-path kernel's single step shares the planes of the fused
 //! body.
 use super::card::BuildNumbers;
+use super::group::Grouping;
 use super::real_bytes;
 use super::request::{KernelRequest, Member, WideForm};
 use super::stage_block::{KeyedRecord, PlaneRecord};
@@ -11,7 +12,9 @@ use crate::backend::InterchangedLoops;
 use aether_contract::refuse::{bad, fault, Refusal};
 use raptor_ir::door::RX_OK;
 use raptor_ir::record::Ctx;
-use raptor_wings::held::{held_plan, HeldDtype, HeldLayout, HeldPlane, HeldStage, HeldUnit};
+use raptor_wings::held::{
+    held_plan, HeldDtype, HeldFrame, HeldLayout, HeldPlane, HeldStage, HeldUnit,
+};
 use raptor_wings::lstsq::rw_lstsq_lowered;
 use raptor_wings::place::rw_wide_place;
 use raptor_wings::stages::names_under;
@@ -75,6 +78,46 @@ pub(super) fn held_layout(request: &KernelRequest) -> Result<HeldLayout, Refusal
     })
 }
 
+/// The bytes of the body's frame the held plan may fill for a stage over `unit`, from the record alone, as the writer states them for
+/// the same unit. A frame array stands for a slice where one iteration of the text holds every write and read of it: the sample's,
+/// in a body with no group (a group of lanes runs one loop over its lanes per phase, so a value made in one phase is read in
+/// another), and the key's, in the key's own iteration, which also holds the scratch the group declares there. A unit over the run,
+/// a fused unit and every stage of a writer that runs one sample per thread have no frame.
+pub(super) fn frame_bytes(
+    request: &KernelRequest,
+    card: &BuildNumbers,
+    (unit, grouping, fused): (HeldUnit, Grouping, bool),
+) -> Result<i64, Refusal> {
+    if fused || unit == HeldUnit::Once || held_layout(request)? == HeldLayout::ElementMajor {
+        return Ok(0);
+    }
+    Ok(match grouping {
+        Grouping::None if request.group != aether_contract::types::DEFAULT_GROUP => 0,
+        Grouping::None => card.held_frame_bytes,
+        Grouping::Phased => 0,
+        Grouping::Key => {
+            (card.held_frame_bytes - card.group_local_scratch_bytes.unwrap_or(0)).max(0)
+        }
+    })
+}
+
+/// The stage over `unit` the held plan is made for, with the frame its record gives: `fused` tells whether the unit is a fused
+/// group, and the grouping is the sinks'.
+pub(super) fn held_stage(
+    ctx: *mut Ctx,
+    request: &KernelRequest,
+    card: &BuildNumbers,
+    (unit, sinks, fused): (HeldUnit, &[u32], bool),
+) -> Result<HeldStage, Refusal> {
+    // SAFETY: `ctx` is the live context the caller holds; it is only read here.
+    let grouping = super::group::grouping_of(unsafe { &*ctx }, sinks)?;
+    Ok(HeldStage {
+        unit,
+        layout: held_layout(request)?,
+        frame_bytes: frame_bytes(request, card, (unit, grouping, fused))?,
+    })
+}
+
 /// The sinks with every value above the fold threshold that nothing writes straight held in a plane of its own, and the planes as
 /// the answer records them: a sample's plane for the samples of a unit, a plane of the run for a stage that runs once, a plane of a
 /// key for a stage over the keys of `keys`. `taken` are the names the planes must not reuse.
@@ -83,9 +126,9 @@ pub(super) fn hold_sinks(
     stage: HeldStage,
     sinks: &[u32],
     (taken, keys): (&[String], Option<&KeyedRecord>),
-) -> Result<(Vec<u32>, Vec<PlaneRecord>), Refusal> {
+) -> Result<(Vec<u32>, Vec<PlaneRecord>, HeldFrame), Refusal> {
     // SAFETY: `ctx` is the live context the caller holds; nothing else reads it while the plan rewrites the sinks.
-    let (held, planes) =
+    let (held, planes, frame) =
         held_plan(unsafe { &mut *ctx }, sinks, stage, taken).map_err(super::stages::wing)?;
     let record = |plane: HeldPlane| PlaneRecord {
         name: plane.name,
@@ -98,7 +141,7 @@ pub(super) fn hold_sinks(
         wide: false,
         fill: None,
     };
-    Ok((held, planes.into_iter().map(record).collect()))
+    Ok((held, planes.into_iter().map(record).collect(), frame))
 }
 
 /// The word a plane record states a held plane's element type with.
@@ -118,7 +161,8 @@ fn held_word(dtype: HeldDtype) -> &'static str {
 pub(super) fn hold_unit(
     ctx: *mut Ctx,
     request: &KernelRequest,
-    unit: &mut Pending,
+    card: &BuildNumbers,
+    (unit, fused): (&mut Pending, bool),
 ) -> Result<Vec<PlaneRecord>, Refusal> {
     let mut taken = vec![];
     for body in std::iter::once(&unit.member).chain(unit.one_step.as_ref()) {
@@ -126,17 +170,22 @@ pub(super) fn hold_unit(
         taken.extend(names_under(unsafe { &*ctx }, &body.sinks).map_err(super::stages::wing)?);
     }
     let mut made = vec![];
-    let stage = HeldStage {
-        unit: HeldUnit::Sample,
-        layout: held_layout(request)?,
-    };
-    let (sinks, planes) = hold_sinks(ctx, stage, &unit.member.sinks, (&taken, None))?;
+    let stage = held_stage(
+        ctx,
+        request,
+        card,
+        (HeldUnit::Sample, &unit.member.sinks, fused),
+    )?;
+    let (sinks, planes, frame) = hold_sinks(ctx, stage, &unit.member.sinks, (&taken, None))?;
     taken.extend(planes.iter().map(|p| p.name.clone()));
     unit.member.sinks = sinks;
+    unit.local = frame;
     made.extend(planes);
     if let Some(step) = unit.one_step.as_mut() {
-        let (sinks, planes) = hold_sinks(ctx, stage, &step.sinks, (&taken, None))?;
+        let (sinks, planes, frame) = hold_sinks(ctx, stage, &step.sinks, (&taken, None))?;
         step.sinks = sinks;
+        unit.local.values += frame.values;
+        unit.local.bytes += frame.bytes;
         made.extend(planes);
     }
     if !made.is_empty() {
@@ -259,4 +308,118 @@ pub(super) fn lower_unit(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::card::TargetCards;
+    use crate::testing::{device_writer_facts, host_writer_facts, FixtureCards};
+
+    /// A request for a target served by a library of the writer kind `kind` ("host" or "device"), whose lanes cover `group` samples.
+    fn request(kind: &str, group: i64) -> KernelRequest {
+        let mut request = KernelRequest::from_json(&format!(
+            r#"{{"name": "k", "precision": "Float64", "target": "library", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}}}"#
+        ))
+        .unwrap();
+        request.group = group;
+        request.facts = if kind == "host" {
+            host_writer_facts()
+        } else {
+            device_writer_facts()
+        };
+        request
+    }
+
+    /// The host card with a frame of `frame` bytes and group scratch of `scratch`.
+    fn card(frame: i64, scratch: i64) -> BuildNumbers {
+        let mut card = FixtureCards::host().deciding().clone();
+        card.held_frame_bytes = frame;
+        card.group_local_scratch_bytes = Some(scratch);
+        card
+    }
+
+    #[test]
+    fn a_host_stage_over_the_samples_of_a_unit_with_no_group_takes_the_whole_frame() {
+        let host = request("host", 1);
+        let bytes =
+            |unit, grouping| frame_bytes(&host, &card(131_072, 65_536), (unit, grouping, false));
+        assert_eq!(bytes(HeldUnit::Sample, Grouping::None).unwrap(), 131_072);
+        let fused = frame_bytes(
+            &host,
+            &card(131_072, 65_536),
+            (HeldUnit::Sample, Grouping::None, true),
+        );
+        assert_eq!(fused.unwrap(), 0);
+    }
+
+    #[test]
+    fn a_host_stage_that_shares_its_values_between_the_phases_of_a_group_takes_no_frame() {
+        let card = card(131_072, 65_536);
+        assert_eq!(
+            frame_bytes(
+                &request("host", 1),
+                &card,
+                (HeldUnit::Sample, Grouping::Phased, false)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            frame_bytes(
+                &request("host", 4),
+                &card,
+                (HeldUnit::Sample, Grouping::None, false)
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_host_stage_over_keys_takes_the_frame_less_the_scratch_its_group_declares() {
+        let host = request("host", 1);
+        let bytes = |scratch| {
+            frame_bytes(
+                &host,
+                &card(131_072, scratch),
+                (HeldUnit::Key, Grouping::Key, false),
+            )
+            .unwrap()
+        };
+        assert_eq!(bytes(65_536), 65_536);
+        assert_eq!(bytes(0), 131_072);
+        assert_eq!(bytes(200_000), 0);
+    }
+
+    #[test]
+    fn the_run_a_device_writer_and_a_target_without_a_frame_take_none() {
+        let card = card(131_072, 65_536);
+        for grouping in [Grouping::None, Grouping::Phased, Grouping::Key] {
+            assert_eq!(
+                frame_bytes(
+                    &request("host", 1),
+                    &card,
+                    (HeldUnit::Once, grouping, false)
+                )
+                .unwrap(),
+                0
+            );
+            for unit in [HeldUnit::Sample, HeldUnit::Key, HeldUnit::Once] {
+                assert_eq!(
+                    frame_bytes(&request("device", 1), &card, (unit, grouping, false)).unwrap(),
+                    0,
+                    "{unit:?}"
+                );
+            }
+        }
+        let none = FixtureCards::host().deciding().clone();
+        assert_eq!(none.held_frame_bytes, 0);
+        for unit in [HeldUnit::Sample, HeldUnit::Key] {
+            assert_eq!(
+                frame_bytes(&request("host", 1), &none, (unit, Grouping::None, false)).unwrap(),
+                0
+            );
+        }
+    }
 }

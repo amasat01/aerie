@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 /// The members the lowering renders as the binder reads them today, under their names and meanings; their values are the
 /// lowering's to fill and the binder's to read, and the record carries them as given.
-pub const KEPT: [&str; 65] = [
+pub const KEPT: [&str; 66] = [
     "exec_access",
     "exec_op",
     "precision",
@@ -74,6 +74,7 @@ pub const KEPT: [&str; 65] = [
     "derived",
     "door_made",
     "held_slots",
+    "local_arrays",
 ];
 
 /// What a build made of a unit for one target: written by the publish of the build, absent before it.

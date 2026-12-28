@@ -51,6 +51,7 @@ use raptor_door::safe::RxCtxPtr;
 use raptor_ir::canon::{Tt, WalkRes};
 use raptor_ir::record::{Ctx, Fault};
 use raptor_ir::value::{text_val, Val};
+use raptor_wings::held::HeldFrame;
 use raptor_wings::team::TeamSpec;
 use raptor_wings::working_set::working_set_bytes;
 use rcore::integers::IndexWidth;
@@ -78,6 +79,9 @@ pub(super) struct Pending {
     pub boxable: bool,
     /// The thread box the unit is written with, decided on its sinks before its values are held.
     pub thread_box: Option<ThreadBox>,
+    /// What the held plan put in the body's frame, summed over the unit's bodies: a unit that holds a value in any form is not a
+    /// thread box.
+    pub local: HeldFrame,
     /// What the answer's stage block says of the unit, when the unit is a stage of a cut or placed kernel.
     pub note: Option<stages::Note>,
     /// The team the unit runs on, when it is a team stage or a stage that copies operands into team scratch.
@@ -342,6 +346,7 @@ pub fn lower<B: Backend>(
     // the form's launch is in the description now; the answer's own text states it there only
     for unit in &mut units {
         unit.own_form = None;
+        unit.local = HeldFrame::default();
     }
     let metas: Vec<&unit_meta::UnitMeta> = units.iter().map(|u| &u.meta).collect();
     let meta_source = meta_c::source(&metas)?;
@@ -636,6 +641,7 @@ impl Pending {
             lanes: None,
             boxable: true,
             thread_box: None,
+            local: HeldFrame::default(),
             note: None,
             team: None,
             warp: false,
@@ -704,6 +710,7 @@ fn write(
     })?;
     Ok(UnitAnswer {
         own_form,
+        local: pending.local,
         texts,
         meta,
         defines: defines

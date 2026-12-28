@@ -13,6 +13,7 @@ use super::unit_meta::{
 use aerie_record::description::{Description, TargetEntry};
 use aether_contract::json::Json;
 use codec::json::{parse, J};
+use raptor_wings::held::HeldFrame;
 use raptor_wings::segment::{class_name, stale_name};
 use std::borrow::Cow;
 
@@ -21,10 +22,24 @@ use std::borrow::Cow;
 struct Family<'a> {
     /// The meta of every unit of the answer.
     metas: Vec<&'a UnitMeta>,
+    /// What the held plan put in the local arrays of each unit's body, in the order of `metas`: for the description alone, so the
+    /// description of a unit and the one a cut kernel nests for its stage state the same.
+    locals: Vec<HeldFrame>,
     /// `{"unit", ...}` of each unit that is a dense contraction, with the record the library states of it.
     contractions: Vec<J>,
     /// The name of the unit a runtime loads for the kernel and the derived kernels it states; none when it has none.
     derived: Option<(String, Vec<J>)>,
+}
+
+impl Family<'_> {
+    /// What the held plan put in the local arrays of the unit named `name`, none when the answer has no such unit.
+    fn local_of(&self, name: &str) -> HeldFrame {
+        self.metas
+            .iter()
+            .zip(&self.locals)
+            .find(|(meta, _)| meta.name == name)
+            .map_or_else(HeldFrame::default, |(_, local)| *local)
+    }
 }
 
 /// Fills the description of every unit of `units` from its meta and the request. The backend that loads the unit and the costs
@@ -37,6 +52,7 @@ pub fn fill(request: &KernelRequest, units: &mut [UnitAnswer]) {
             .filter(|_| !derived.is_empty())
             .map(|at| (units[at].meta.name.clone(), derived)),
         metas: units.iter().map(|u| &u.meta).collect(),
+        locals: units.iter().map(|u| u.local).collect(),
         contractions: units
             .iter()
             .filter_map(|u| {
@@ -205,6 +221,7 @@ fn describe(
     kept.extend(classify_index_planes(meta));
     kept.extend(door_made(slots, request));
     kept.extend(held_member(&held));
+    kept.extend(local_arrays_member(family.local_of(&meta.name)));
     if let Some(tag) = &request.derivative {
         kept.push(("derivative".into(), value_of(&tag.write())));
     }
@@ -686,6 +703,24 @@ fn held_member(held: &[String]) -> Option<(Cow<'static, str>, J)> {
     (!held.is_empty()).then(|| {
         let names = held.iter().map(|name| text(name));
         ("held_slots".into(), J::Arr(names.collect()))
+    })
+}
+
+/// The member that states the values a host unit keeps in the generated function's own local arrays and their bytes, when it keeps
+/// some: the figures are the held plan's, summed over the unit's bodies. The writer may keep further copies of an array (a tile of
+/// samples, a second path), so the bytes are what the plan placed, not the function's whole stack. The runtime is handed nothing of
+/// them: they are no part of the unit's meta, and a device unit and a unit of the plain-C library never have them.
+fn local_arrays_member(local: HeldFrame) -> Option<(Cow<'static, str>, J)> {
+    (local.values > 0).then(|| {
+        let figures = [
+            ("values", i64::try_from(local.values).unwrap_or(i64::MAX)),
+            ("bytes", local.bytes),
+        ];
+        let members: Vec<(Cow<'static, str>, J)> = figures
+            .into_iter()
+            .map(|(name, value)| (name.into(), number(value)))
+            .collect();
+        ("local_arrays".into(), J::Obj(members.into()))
     })
 }
 
