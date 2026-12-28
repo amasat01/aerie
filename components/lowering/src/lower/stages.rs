@@ -617,6 +617,35 @@ fn lowered_stage(ctx: *mut Ctx, cards: &Cards, stage: &Stage) -> Result<Vec<u32>
     Ok(lower_least_squares(ctx, &stage.sinks, max_dim)?.unwrap_or_else(|| stage.sinks.clone()))
 }
 
+/// The slots the stage `stage` of the cut kernel `unit` declares: a team stage with steps its own reads, with the unit's declared
+/// slots ahead of them in the first stage, and any other stage the slots its sinks read.
+fn stage_slots(
+    ctx: *mut Ctx,
+    request: &KernelRequest,
+    (unit, stage): (&Pending, &Stage),
+    (first, made): (bool, &[DeclaredSlot]),
+) -> Result<Vec<DeclaredSlot>, Refusal> {
+    match &stage.team {
+        Some(spec) if !spec.steps.is_empty() => {
+            let mut held: Vec<DeclaredSlot> = unit
+                .member
+                .declared
+                .iter()
+                .filter(|_| first)
+                .cloned()
+                .collect();
+            held.extend(read_slots(ctx, &spec.reads)?);
+            Ok(with_corrections(ctx, held, (&stage.sinks, made)))
+        }
+        _ => stage_declared(
+            ctx,
+            &unit.member,
+            (&stage.sinks, made),
+            request.kernel_index_width()?,
+        ),
+    }
+}
+
 /// The pending units of a cut kernel, its wide values placed in scratch planes shared across the stages.
 fn staged(
     ctx: *mut Ctx,
@@ -661,27 +690,9 @@ fn staged(
             ctx,
             (request, cards),
             &sinks,
-            boxable && held.is_empty() && local.values == 0,
+            boxable && held.is_empty() && local.values == 0 && local.guarded == 0,
         )?;
-        let declared = match &team {
-            Some(spec) if !spec.steps.is_empty() => {
-                let mut held: Vec<DeclaredSlot> = unit
-                    .member
-                    .declared
-                    .iter()
-                    .filter(|_| first)
-                    .cloned()
-                    .collect();
-                held.extend(read_slots(ctx, &spec.reads)?);
-                with_corrections(ctx, held, (&stage.sinks, &made))
-            }
-            _ => stage_declared(
-                ctx,
-                &unit.member,
-                (&stage.sinks, &made),
-                request.kernel_index_width()?,
-            )?,
-        };
+        let declared = stage_slots(ctx, request, (&unit, stage), (first, &made))?;
         out.push(Pending {
             member: Member {
                 name: name.clone(),

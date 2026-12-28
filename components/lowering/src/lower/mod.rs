@@ -573,6 +573,25 @@ fn kernel_units(
     docs: &CardSet,
     exports_block: bool,
 ) -> Result<Vec<UnitAnswer>, Refusal> {
+    let mut pending = planned(ctx, request, cards, docs)?;
+    for unit in &mut pending {
+        unit.exports_block = exports_block;
+    }
+    let mut units = written(ctx, request, cards, pending)?;
+    if let Some(sweep) = segment::sweep_request(ctx, request)? {
+        units.extend(kernel_units(ctx, &sweep, cards, docs, exports_block)?);
+    }
+    Ok(units)
+}
+
+/// The units of the kernel as the steps leave them, with what the plan decided for each (its held values and its box), before any
+/// writer is asked for a text.
+fn planned(
+    ctx: *mut Ctx,
+    request: &KernelRequest,
+    cards: &Cards,
+    docs: &CardSet,
+) -> Result<Vec<Pending>, Refusal> {
     let mut pending = match &request.body {
         Body::Plain(member) => vec![Pending::of(member, request.one_step.as_ref())],
         Body::Chain(members) => {
@@ -597,14 +616,7 @@ fn kernel_units(
         pending = step(ctx, request, cards, pending)?;
     }
     distinct_names(&pending)?;
-    for unit in &mut pending {
-        unit.exports_block = exports_block;
-    }
-    let mut units = written(ctx, request, cards, pending)?;
-    if let Some(sweep) = segment::sweep_request(ctx, request)? {
-        units.extend(kernel_units(ctx, &sweep, cards, docs, exports_block)?);
-    }
-    Ok(units)
+    Ok(pending)
 }
 
 /// The units of `pending` written, and the stage blocks of the cut they make.

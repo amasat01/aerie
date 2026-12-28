@@ -13,7 +13,7 @@ use aether_contract::refuse::{bad, fault, Refusal};
 use raptor_ir::door::RX_OK;
 use raptor_ir::record::Ctx;
 use raptor_wings::held::{
-    held_plan, HeldDtype, HeldFrame, HeldLayout, HeldPlane, HeldStage, HeldUnit,
+    held_plan, HeldDtype, HeldFrame, HeldLayout, HeldPlane, HeldStage, HeldStores, HeldUnit,
 };
 use raptor_wings::lstsq::rw_lstsq_lowered;
 use raptor_wings::place::rw_wide_place;
@@ -101,6 +101,25 @@ pub(super) fn frame_bytes(
     })
 }
 
+/// How the writer spells the whole stores of a stage over `unit`, from the request alone: the plain per-sample form (`target[i]`)
+/// for a stage of a plain body (no fused lanes), over the samples or the keys (not a stage over the run), with no group (a group
+/// writes pointer outputs) and sinks summed with no compensation (a compensated policy writes through its own plane). A team stage
+/// and a warp stage hold nothing and never reach the plan.
+fn stores_of(
+    request: &KernelRequest,
+    (unit, grouping, fused): (HeldUnit, Grouping, bool),
+) -> HeldStores {
+    let plain = !fused
+        && unit != HeldUnit::Once
+        && grouping == Grouping::None
+        && matches!(request.kind.sink, aether_contract::types::SinkPolicy::Plain);
+    if plain {
+        HeldStores::Plain
+    } else {
+        HeldStores::Sliced
+    }
+}
+
 /// The stage over `unit` the held plan is made for, with the frame its record gives: `fused` tells whether the unit is a fused
 /// group, and the grouping is the sinks'.
 pub(super) fn held_stage(
@@ -115,6 +134,7 @@ pub(super) fn held_stage(
         unit,
         layout: held_layout(request)?,
         frame_bytes: frame_bytes(request, card, (unit, grouping, fused))?,
+        stores: stores_of(request, (unit, grouping, fused)),
     })
 }
 
@@ -186,6 +206,7 @@ pub(super) fn hold_unit(
         step.sinks = sinks;
         unit.local.values += frame.values;
         unit.local.bytes += frame.bytes;
+        unit.local.guarded += frame.guarded;
         made.extend(planes);
     }
     if !made.is_empty() {
@@ -318,9 +339,9 @@ mod tests {
 
     /// A request for a target served by a library of the writer kind `kind` ("host" or "device"), whose lanes cover `group` samples.
     fn request(kind: &str, group: i64) -> KernelRequest {
-        let mut request = KernelRequest::from_json(&format!(
-            r#"{{"name": "k", "precision": "Float64", "target": "library", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [0], "declared": [], "exempt": []}}}}}}"#
-        ))
+        let mut request = KernelRequest::from_json(
+            r#"{"name": "k", "precision": "Float64", "target": "library", "kind": {"guard": "Default", "active_set": false, "sink": "Plain"}, "body": {"Plain": {"name": "k", "sinks": [0], "declared": [], "exempt": []}}}"#,
+        )
         .unwrap();
         request.group = group;
         request.facts = if kind == "host" {
@@ -337,6 +358,45 @@ mod tests {
         card.held_frame_bytes = frame;
         card.group_local_scratch_bytes = Some(scratch);
         card
+    }
+
+    /// The stage's stores are the slice of a plane when it is a plain unit that runs per sample with no group, no fused lanes and no
+    /// compensated sink: the same table the writer states its stores by.
+    #[test]
+    fn the_stores_of_a_stage_are_plain_only_in_a_plain_per_sample_unit_with_no_group_and_no_compensated_sink(
+    ) {
+        let host = request("host", 1);
+        let stores = |unit, grouping, fused| stores_of(&host, (unit, grouping, fused));
+        assert_eq!(
+            stores(HeldUnit::Sample, Grouping::None, false),
+            HeldStores::Plain
+        );
+        assert_eq!(
+            stores(HeldUnit::Once, Grouping::None, false),
+            HeldStores::Sliced
+        );
+        assert_eq!(
+            stores(HeldUnit::Sample, Grouping::None, true),
+            HeldStores::Sliced
+        );
+        assert_eq!(
+            stores(HeldUnit::Sample, Grouping::Phased, false),
+            HeldStores::Sliced
+        );
+        assert_eq!(
+            stores(HeldUnit::Sample, Grouping::Key, false),
+            HeldStores::Sliced
+        );
+        let mut compensated = request("host", 1);
+        compensated.kind.sink = aether_contract::types::SinkPolicy::Compensated {
+            plane: "c".into(),
+            output_slot: None,
+            output_names: vec![],
+        };
+        assert_eq!(
+            stores_of(&compensated, (HeldUnit::Sample, Grouping::None, false)),
+            HeldStores::Sliced
+        );
     }
 
     #[test]
