@@ -127,6 +127,9 @@ pub struct UnitRecord {
     pub digest: String,
     /// The unit's description, with the build members of each target it was built for.
     pub description: Description,
+    /// The file of the place that holds the unit's image, for a unit one of whose targets makes an image; `None` for a unit
+    /// without one (its entry in `published.json` then has no `image_file` member).
+    pub image: Option<String>,
 }
 
 /// The record of a published build (`published.json`).
@@ -145,8 +148,8 @@ pub struct BuildRecord {
 }
 
 impl BuildRecord {
-    /// The record as JSON text: `{"key", "library", "loads", "units": [{"name", "digest", "description"}], "files": {name:
-    /// sha256}}`.
+    /// The record as JSON text: `{"key", "library", "loads", "units": [{"name", "digest", "description", "image_file"}], "files":
+    /// {name: sha256}}`, where `image_file` is present only for a unit that has an image.
     #[must_use]
     pub fn to_json(&self) -> String {
         let text = |t: &str| J::Str(t.to_string().into());
@@ -154,14 +157,15 @@ impl BuildRecord {
             .units
             .iter()
             .map(|u| {
-                J::Obj(
-                    vec![
-                        ("name".into(), text(&u.name)),
-                        ("digest".into(), text(&u.digest)),
-                        ("description".into(), u.description.to_value()),
-                    ]
-                    .into(),
-                )
+                let mut members = vec![
+                    ("name".into(), text(&u.name)),
+                    ("digest".into(), text(&u.digest)),
+                    ("description".into(), u.description.to_value()),
+                ];
+                if let Some(image) = &u.image {
+                    members.push(("image_file".into(), text(image)));
+                }
+                J::Obj(members.into())
             })
             .collect();
         let files = self
@@ -208,13 +212,19 @@ impl BuildRecord {
                 let description = Description::from_value(
                     u.get("description").ok_or_else(|| bad("description"))?,
                 )?;
+                let image = match u.get("image_file") {
+                    None | Some(J::Null) => None,
+                    Some(J::Str(file)) => Some(file.to_string()),
+                    Some(_) => return Err(bad("image_file")),
+                };
                 Ok(UnitRecord {
                     name: text_at(u, "name")?,
                     digest: text_at(u, "digest")?,
                     description,
+                    image,
                 })
             })
-            .collect::<Result<_, Refusal>>()?;
+            .collect::<Result<Vec<UnitRecord>, Refusal>>()?;
         let Some(J::Obj(files)) = value.get("files") else {
             return Err(bad("files"));
         };
@@ -226,7 +236,18 @@ impl BuildRecord {
                     digest.str().ok_or_else(|| bad("files"))?.to_string(),
                 ))
             })
-            .collect::<Result<_, Refusal>>()?;
+            .collect::<Result<Vec<(String, String)>, Refusal>>()?;
+        for unit in &units {
+            if let Some(image) = &unit.image {
+                if !files.iter().any(|(name, _)| name == image) {
+                    return Err(Refusal::bad_request(format!(
+                        "the build record's image_file {} of unit {} is not among its files",
+                        quote(image),
+                        quote(&unit.name)
+                    )));
+                }
+            }
+        }
         Ok(BuildRecord {
             key: text_at(&value, "key")?,
             library: text_at(&value, "library")?,
@@ -834,17 +855,13 @@ impl Draft {
         }
         let mut files = vec![(library.clone(), Origin::Copy(linked))];
         for (call, build) in calls.iter().zip(builds.iter()) {
-            let unit = built_unit(&mut units, call, build)?;
+            let (unit, image) = built_unit(&mut units, call, build)?;
             let link = format!("{unit}{suffix}");
             let source = build
                 .get("source")
                 .and_then(J::str)
                 .ok_or_else(|| bad("build's source"))?;
-            let path = build
-                .get("files")
-                .and_then(|f| f.get(source))
-                .and_then(J::str)
-                .ok_or_else(|| bad("build's source file"))?;
+            let path = built_file(build, source).ok_or_else(|| bad("build's source file"))?;
             if !plain(source) {
                 return Err(Refusal::bad_request(format!(
                     "the source name {} is not a plain file name",
@@ -854,11 +871,11 @@ impl Draft {
             if link != library {
                 add(&mut files, link, Origin::Library)?;
             }
-            add(
-                &mut files,
-                source.to_string(),
-                Origin::Copy(PathBuf::from(path)),
-            )?;
+            add(&mut files, source.to_string(), Origin::Copy(path))?;
+            if let Some(image) = image {
+                let path = built_file(build, &image).ok_or_else(|| bad("build's image file"))?;
+                add(&mut files, image, Origin::Copy(path))?;
+            }
         }
         for unit in &mut units {
             unit.digest = codec::sha256::hex(unit.description.to_json().as_bytes());
@@ -948,6 +965,7 @@ fn answered_units(answer: &J) -> Result<Vec<UnitRecord>, Refusal> {
                 name: name.to_string(),
                 digest: String::new(),
                 description,
+                image: None,
             })
         })
         .collect::<Result<Vec<_>, Refusal>>()
@@ -975,8 +993,23 @@ fn one_loader(units: &[UnitRecord]) -> Result<String, Refusal> {
     Ok(first.description.loads.clone())
 }
 
-/// Adds what the build answer `build` of the build call `call` made to the description of its unit, and names the unit.
-fn built_unit(units: &mut [UnitRecord], call: &J, build: &J) -> Result<String, Refusal> {
+/// The path the build answer `build` states for its file `name`.
+fn built_file(build: &J, name: &str) -> Option<PathBuf> {
+    build
+        .get("files")
+        .and_then(|f| f.get(name))
+        .and_then(J::str)
+        .map(PathBuf::from)
+}
+
+/// Adds what the build answer `build` of the build call `call` made to the description of its unit, and names the unit and, when
+/// the built target states an `image` fact (the target makes an image of the unit), the file of the build's artifact, which
+/// becomes the unit's image.
+fn built_unit(
+    units: &mut [UnitRecord],
+    call: &J,
+    build: &J,
+) -> Result<(String, Option<String>), Refusal> {
     let bad = |what: &str| {
         Refusal::bad_request(format!(
             "the publish inputs' {what} is absent or of another kind"
@@ -1014,6 +1047,7 @@ fn built_unit(units: &mut [UnitRecord], call: &J, build: &J) -> Result<String, R
             quote(target)
         )));
     };
+    let makes_image = entry.facts.get("image").is_some();
     let member = |m: &str| build.get(m).cloned().unwrap_or(J::Null);
     entry.built = Some(Built {
         format: build
@@ -1031,7 +1065,24 @@ fn built_unit(units: &mut [UnitRecord], call: &J, build: &J) -> Result<String, R
             .cloned()
             .unwrap_or(J::Null),
     });
-    Ok(name.to_string())
+    if !makes_image {
+        return Ok((name.to_string(), None));
+    }
+    let image = build
+        .get("artifact")
+        .and_then(J::str)
+        .filter(|file| plain(file))
+        .ok_or_else(|| bad("build's artifact (a plain file name)"))?;
+    if unit.image.as_deref().is_some_and(|had| had != image) {
+        return Err(Refusal::bad_request(format!(
+            "the unit {} has two images, {} and {}",
+            quote(name),
+            quote(unit.image.as_deref().unwrap_or_default()),
+            quote(image)
+        )));
+    }
+    unit.image = Some(image.to_string());
+    Ok((name.to_string(), Some(image.to_string())))
 }
 
 /// Adds the file `name` once: a second file of one name is refused unless it is the same link or the same copy.

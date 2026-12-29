@@ -181,6 +181,7 @@ fn a_published_record_cut_at_every_byte_is_refused_by_name_never_a_panic() {
             name: "k".into(),
             digest: codec::sha256::hex(unit.to_json().as_bytes()),
             description: unit,
+            image: None,
         }],
         files: vec![],
     }
@@ -262,6 +263,7 @@ fn a_published_file_that_changed_answers_the_digest_sentence_of_the_store() {
             name: "k".into(),
             digest: codec::sha256::hex(unit.to_json().as_bytes()),
             description: unit,
+            image: None,
         }],
         files: vec![("lib.so".into(), codec::sha256::hex(b"another library"))],
     };

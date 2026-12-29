@@ -1504,3 +1504,123 @@ fn two_publishes_of_one_key_with_different_seconds_keep_the_first_place_and_answ
     let host = built_of(&again, "alpha", "host");
     assert_eq!(host.get("seconds").map(emit).as_deref(), Some("0.5"));
 }
+
+/// The inputs of `inputs` where the first `count` targets stated in them (the first unit's, in the order of its targets) state
+/// the fact `image`, as the target of a library that makes an image of a unit does.
+fn inputs_with_images(work: &Path, count: usize) -> String {
+    inputs(work).replacen(
+        r#""facts":{"compiler":"cc 1","image_size":4096}"#,
+        r#""facts":{"compiler":"cc 1","image":"k_image","image_size":4096}"#,
+        count,
+    )
+}
+
+/// A published build whose unit `k` has an image: the root, the folder and the answer.
+fn one_build_with_image(tag: &str) -> (common::Scratch, PathBuf, String) {
+    let root = common::fresh(tag);
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let folder = Layout::new(&root).build(&"c3".repeat(32));
+    let answer = publish(&inputs_with_images(&work, 1), &root).unwrap();
+    (root, folder, answer)
+}
+
+/// The members of the unit `name` in the record text `answer`.
+fn unit_of(answer: &str, name: &str) -> J {
+    let record = parse(answer).unwrap();
+    // the answer wraps the record's text only through the place; the record is read from the place
+    let text = std::fs::read_to_string(
+        Path::new(record.get("place").and_then(J::str).unwrap()).join("published.json"),
+    )
+    .unwrap();
+    parse(&text)
+        .unwrap()
+        .get("units")
+        .unwrap()
+        .arr()
+        .iter()
+        .find(|u| u.get("name").and_then(J::str) == Some(name))
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn a_unit_whose_target_makes_an_image_publishes_the_image_and_names_it() {
+    let (_root, folder, answer) = one_build_with_image("image");
+    assert_eq!(
+        names(&folder),
+        [
+            "bundle.so",
+            "k.c",
+            "k.img",
+            "k.img.src",
+            "k.so",
+            "published.json"
+        ]
+    );
+    let unit = unit_of(&answer, "k");
+    assert_eq!(unit.get("image_file").and_then(J::str), Some("k.img"));
+    assert!(
+        unit_of(&answer, "k_1").get("image_file").is_none(),
+        "a unit with no image states none"
+    );
+    let record = BuildRecord::from_json(&answer).unwrap();
+    assert!(record
+        .files
+        .contains(&("k.img".to_string(), codec::sha256::hex(b"image"))));
+    assert_eq!(std::fs::read(folder.join("k.img")).unwrap(), b"image");
+    assert_eq!(published(&folder, &Ask::Any).unwrap(), answer);
+}
+
+#[test]
+fn a_changed_image_is_refused_by_name() {
+    let (_root, folder, _) = one_build_with_image("image_cut");
+    std::fs::write(folder.join("k.img"), b"other").unwrap();
+    assert_eq!(
+        refusal(&folder),
+        format!(
+            "{}: k.img does not match its digest; build again",
+            folder.display()
+        )
+    );
+}
+
+#[test]
+fn a_build_with_no_target_that_makes_an_image_states_no_image_file() {
+    let (_root, folder, answer) = one_build("no_image");
+    assert!(!answer.contains("image_file"));
+    let text = std::fs::read_to_string(folder.join("published.json")).unwrap();
+    assert!(!text.contains("image_file"));
+    assert!(!names(&folder).contains(&"k.img".to_string()));
+}
+
+#[test]
+fn a_unit_with_two_targets_that_make_images_is_refused_by_name_and_nothing_is_written() {
+    let root = common::fresh("two_images");
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let why = publish(&inputs_with_images(&work, 2), &root).expect_err("refused");
+    assert_eq!(
+        why.message,
+        "the unit 'k' has two images, 'k.o' and 'k.img'"
+    );
+    assert!(!Layout::new(&root).build(&"c3".repeat(32)).exists());
+}
+
+#[test]
+fn a_record_naming_an_image_file_it_does_not_hold_or_of_another_kind_is_refused() {
+    let (_root, folder, _) = one_build_with_image("image_record");
+    let text = std::fs::read_to_string(folder.join("published.json")).unwrap();
+    let missing = text.replace(r#""image_file":"k.img""#, r#""image_file":"gone.img""#);
+    assert_eq!(
+        BuildRecord::from_json(&missing).unwrap_err().message,
+        "the build record's image_file 'gone.img' of unit 'k' is not among its files"
+    );
+    let number = text.replace(r#""image_file":"k.img""#, r#""image_file":1"#);
+    assert_eq!(
+        BuildRecord::from_json(&number).unwrap_err().message,
+        "the build record's image_file is absent or of another kind"
+    );
+    let null = text.replace(r#""image_file":"k.img""#, r#""image_file":null"#);
+    assert!(BuildRecord::from_json(&null).is_ok());
+}
