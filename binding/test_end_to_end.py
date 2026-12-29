@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 
 import numpy as np
 
@@ -132,6 +133,111 @@ def run_through_runtime(o, lib, library, unit):
     else:
         raise AssertionError("split_evenly beside part_base and part_count was accepted")
     door.ctx_free()
+
+
+# The stack a thread is asked to have for the refused launch. A system grants a few kilobytes more
+# (143,360 bytes on macOS), so the unit's need is kept 64 KiB past the size asked.
+SMALL_THREAD = 128 * 1024
+# The steps of the chain: an unoptimised build holds their values of 4,100 doubles in its frame,
+# which makes the measured frame large (168,192 bytes with clang 23 on macOS).
+CHAIN_STEPS = 6
+
+
+def chain_dump():
+    """The dump of y = the last entry of the steps over j, each step x + x or x * x in turn."""
+    leaf = LEAF % "j"
+    lines = ["raptor.ir.dump/3", f"n|Leaf|f64|(4100,)|None|()|{leaf[:-1]}, ('axes', ()))"]
+    for k in range(CHAIN_STEPS):
+        kind = "mul" if k % 2 else "add"
+        lines.append(f"n|Op|f64|(4100,)|None|(#{k}, #{k})|(('kind', '{kind}'), ('literal', None))")
+    lines += [
+        f"n|Op|f64|()|None|(#{CHAIN_STEPS},)|(('kind', 'component'), ('literal', (4099,)))",
+        f"n|Assign|f64|()|None|(#{CHAIN_STEPS + 1},)|"
+        "(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'), ('axes', ()))",
+        f"root|#{CHAIN_STEPS + 2}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def chain_value(x):
+    """The value the chain gives for the last entry `x` of j: exact, as `x` is a power of two."""
+    for k in range(CHAIN_STEPS):
+        x = x * x if k % 2 else x + x
+    return x
+
+
+def run_large_frame_on_a_small_thread(o, c, lib, folder, done):
+    """Launch a unit with a large measured frame from a thread too small for it, then from main.
+
+    The unoptimised build of the chain keeps its steps in its frame; the build answer measures it,
+    the link states it, and the runtime keeps 64 KiB beside it: from a thread asked for 128 KiB the
+    launch is refused with the runtime's words naming the unit, what it needs and what is left,
+    and nothing ran; from the main thread it runs to the exact values.
+    """
+    count = 4
+    root = tempfile.mkdtemp(prefix="aerie_frame_")
+    ask = {"target": "host", "options": {}, "opt_level": "O0", "root": root}
+    machine = json.loads(c.backend_machine(lib, json.dumps(ask)))
+    request = {
+        **REQUEST,
+        "name": "chain",
+        "machine": machine,
+        "exports_block": False,
+        "planes": ["j", "y"],
+        "body": {
+            "Plain": {"name": "chain", "sinks": [CHAIN_STEPS + 2], "declared": [], "exempt": []}
+        },
+    }
+    answer = json.loads(c.backend_lower(lib, chain_dump(), "", json.dumps(request)))
+    (unit,) = answer["units"]
+    text = next(t for t in unit["texts"] if t["key"] == "host")["text"]
+    name = unit["meta"]["name"]
+    asked = {"name": name, "key": "host", "text": text, "machine": json.dumps(machine)}
+    built = json.loads(c.backend_build(lib, json.dumps(asked), root))
+    needed = built["figures"]["frame_bytes"] + 65536
+    assert needed >= SMALL_THREAD + 65536, (built["figures"], SMALL_THREAD)
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    library = json.loads(
+        c.backend_link(lib, json.dumps([built]), json.dumps([answer]), f"libframe.{ext}", root)
+    )["library"]
+    door = o.Door(lib)
+    loaded = door.unit_load(library, name, bytes.fromhex(unit["meta"]["digest"]))
+    last = np.array([0.5, 1.0, 0.25, 2.0])
+    # a plane of a slot with a shape holds the shape's axes first and the samples last
+    j = np.zeros((4100, count))
+    j[-1, :] = last
+    y = np.full(count, -1.0)
+    plan = door.plan_new(loaded, o.EG_STRUCTURE_HOST_SERIAL, o.EG_REDUCE_COMPENSATED, count)
+    door.bind(plan, [0, 1], [door.plane_wrap(y), door.plane_wrap(j)])
+    caught = []
+
+    def launch():
+        try:
+            door.launch(plan)
+        except o.Fault as e:
+            caught.append(str(e))
+
+    previous = threading.stack_size(SMALL_THREAD)
+    try:
+        thread = threading.Thread(target=launch)
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(previous)
+    (words,) = caught
+    head = f"{name}: its host functions need {needed} bytes of stack and this thread has "
+    assert words.startswith(head), (words, head)
+    left = int(words[len(head) :].split(" ", 1)[0])
+    assert left < needed, (left, needed)
+    assert list(y) == [-1.0] * count, list(y)
+    door.launch(plan)
+    assert list(y) == [chain_value(x) for x in last], list(y)
+    done.append(
+        f"end to end: a unit whose unoptimised frame measures {needed - 65536} bytes is refused "
+        f"from a {SMALL_THREAD // 1024} KiB thread ({needed} needed, {left} left) and nothing ran; "
+        "from the main thread it runs to the exact values"
+    )
 
 
 def run_scratch_kernel(o, c, lib, machine, folder, done):
@@ -601,7 +707,9 @@ def run(done, not_run, o, raises, folders, make_nodes):
     for unit in units:
         host = next(t for t in unit["texts"] if t["key"] == "host")
         name = unit["meta"]["name"]
-        asked = json.dumps({"name": name, "text": host["text"], "machine": json.dumps(machine)})
+        asked = json.dumps(
+            {"name": name, "key": "host", "text": host["text"], "machine": json.dumps(machine)}
+        )
         built = json.loads(c.backend_build(lib, asked, root))
         assert os.path.isfile(built["files"][built["artifact"]]), built
         assert os.path.isfile(built["files"][built["source"]]), built
@@ -610,6 +718,7 @@ def run(done, not_run, o, raises, folders, make_nodes):
         keys.add(built["key"])
         again = json.loads(c.backend_build(lib, asked, root))
         assert again["hit"] is True and again["key"] == built["key"], "a second build ran a tool"
+        assert again["figures"] == built["figures"] and built["figures"]["frame_bytes"] >= 0, built
         parts.append(built)
         metas.append(unit["meta"])
     done.append("end to end: build compiled each unit once and answered a hit the second time")
@@ -634,6 +743,7 @@ def run(done, not_run, o, raises, folders, make_nodes):
     run_through_runtime(o, lib, library, units[0])
     run_over_caller_map(o, c, lib, machine, make_nodes, os.path.dirname(path), done)
     run_scratch_kernel(o, c, lib, machine, os.path.dirname(path), done)
+    run_large_frame_on_a_small_thread(o, c, lib, os.path.dirname(path), done)
     done.append("end to end: the linked unit runs through the cpu library's runtime: y = a + b")
     check_published_corpus_kernel(c, lib, os.path.dirname(path), machine, work, root, done)
     stats = json.loads(c.backend_state(lib, root))

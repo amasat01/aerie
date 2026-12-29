@@ -734,12 +734,45 @@ fn a_kernel_of_index_width_64_lowers_to_uint64_winner_and_finish_planes_in_units
     }
 }
 
-/// The meta of the unit library the binding's own tests load (`binding/fixture/auto_set_meta.c`) is what the lowering writes for the
-/// AUTO group of the fixture, so a rule the runtime checks at load (the facts a host target states) never leaves it behind.
+/// The meta of the unit library the binding's own tests load (`binding/fixture/auto_set_meta.c`) is the meta the set of a library
+/// of the AUTO group of the fixture carries, the frames the link states included, so a rule the runtime checks at load (the facts
+/// a host target states) never leaves it behind.
 /// `AERIE_RECORD_PINS=1` writes the file again.
 #[test]
 fn the_meta_the_binding_loads_is_the_one_the_lowering_writes_for_its_dispatch_group() {
-    let found = answer("mix_auto_set_host").meta_source;
+    let lowered = answer("mix_auto_set_host");
+    // the link states each host unit's frame from its build answer; the fixture's entries are empty functions, whose frame is 0
+    let built: Vec<String> = lowered
+        .units
+        .iter()
+        .map(|unit| {
+            format!(
+                r#"{{"unit": {:?}, "target": "host", "figures": {{"frame_bytes": 0}}}}"#,
+                unit.meta.name
+            )
+        })
+        .collect();
+    let answers = format!("[{}]", lowered.to_json());
+    let folded =
+        aerie_lowering::tool::with_host_frames(&format!("[{}]", built.join(",")), &answers)
+            .unwrap();
+    let folded = codec::json::parse(&folded).unwrap();
+    let units = folded.arr()[0].get("units").unwrap().arr();
+    let metas: Vec<String> = units
+        .iter()
+        .map(|u| toolkit::wire::render(u.get("meta").unwrap()))
+        .collect();
+    let input = format!(
+        r#"{{"units": [{}], "answers": [{}]}}"#,
+        metas.join(","),
+        units.len()
+    );
+    let set = aerie_lowering::lower::set_text(&input).unwrap();
+    // the set opens with the layout exports its compile derives, which the binding's test states itself; the meta follows them
+    let meta_at = set
+        .find("/* The meta of a unit library")
+        .expect("the set's meta");
+    let found = set[meta_at..].to_string();
     let path = format!(
         "{}/../binding/fixture/auto_set_meta.c",
         env!("CARGO_MANIFEST_DIR")

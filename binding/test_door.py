@@ -690,7 +690,9 @@ def check_auto_set(door, done, raises):
     figures = {
         unit: number
         for unit, number in re.findall(
-            r'u(\d+)_t0_f0 = [^\n]*M\(name, "host_scratch_bytes"\)[^\n]*M\(number, (\d+)\)', source
+            r'u(\d+)_t0_f\d+ = [^\n]*M\(name, "host_scratch_bytes"\)'
+            r"[^\n]*M\(number, (\d+)\)",
+            source,
         )
     }
     stubs = "#include <stdint.h>\n"

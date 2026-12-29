@@ -300,6 +300,95 @@ pub fn build<B: Backend>(
     backend.build_unit(&req, &machine, root)
 }
 
+/// The fact of a host target record that states the largest frame of the unit's compiled host functions, which the runtime
+/// compares with the stack of the thread that runs it.
+const HOST_FRAME_BYTES: &str = "host_frame_bytes";
+/// The fact every host target record states (the scratch each host thread holds for the unit): the records that need a frame.
+const HOST_SCRATCH_BYTES: &str = "host_scratch_bytes";
+
+/// The frame each build answer of `parts` measured: `(unit, target, bytes)` of every answer whose `figures` state `frame_bytes`.
+fn measured_frames(parts: &Json) -> Vec<(&str, &str, i64)> {
+    let mut frames = vec![];
+    for part in parts.arr() {
+        let bytes = part
+            .get("figures")
+            .and_then(|f| f.get("frame_bytes"))
+            .and_then(Json::int);
+        if let (Some(unit), Some(target), Some(bytes)) =
+            (text(part, "unit"), text(part, "target"), bytes)
+        {
+            frames.push((unit, target, bytes));
+        }
+    }
+    frames
+}
+
+/// The member `key` of the object `j`, to change it.
+fn member_mut<'a>(j: &'a mut Json, key: &str) -> Option<&'a mut Json> {
+    match j {
+        Json::Obj(members) => members.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+/// The merged `answers` of a set (a JSON list) with `host_frame_bytes` written on every host target record of every unit: the
+/// `frame_bytes` the build answer of `parts` that compiled that unit for that target measured. A host target record is one that
+/// states `host_scratch_bytes`; the facts stay sorted by name. The set's text is written from what this answers, so the fact is
+/// inside the library and a stored library read back states it.
+///
+/// # Errors
+/// Refuses answers or parts that are not JSON, and a host target record for which no build answer states a frame.
+pub fn with_host_frames(parts: &str, answers: &str) -> Result<String, toolkit::Refusal> {
+    let parts = parse("the parts", parts)?;
+    let frames = measured_frames(&parts);
+    let mut answers = parse("the answers", answers)?;
+    let Json::Arr(list) = &mut answers else {
+        return Err(refuse("link: the answers are not a list"));
+    };
+    for answer in list {
+        let Some(Json::Arr(units)) = member_mut(answer, "units") else {
+            continue;
+        };
+        for unit in units {
+            let Some(meta) = member_mut(unit, "meta") else {
+                continue;
+            };
+            let name = text(meta, "name").unwrap_or_default().to_string();
+            let Some(Json::Arr(records)) = member_mut(meta, "targets") else {
+                continue;
+            };
+            for record in records {
+                let key = text(record, "key").unwrap_or_default().to_string();
+                let Some(Json::Arr(facts)) = member_mut(record, "facts") else {
+                    continue;
+                };
+                if !facts
+                    .iter()
+                    .any(|f| text(f, "name") == Some(HOST_SCRATCH_BYTES))
+                {
+                    continue;
+                }
+                let Some(&(_, _, bytes)) = frames.iter().find(|(u, t, _)| *u == name && *t == key)
+                else {
+                    return Err(refuse(format!(
+                        "link: the unit {name:?} has a host target {key:?} and no build answer states the frame of its host functions; build the unit for that target and link its answer"
+                    )));
+                };
+                let at = facts
+                    .partition_point(|f| text(f, "name").unwrap_or_default() < HOST_FRAME_BYTES);
+                facts.insert(
+                    at,
+                    Json::Obj(vec![
+                        ("name".into(), Json::Str(HOST_FRAME_BYTES.into())),
+                        ("value".into(), Json::Num(bytes.to_string())),
+                    ]),
+                );
+            }
+        }
+    }
+    Ok(answers.to_text())
+}
+
 /// Links the library `name` of a set: `parts` are the build answers as given, `set_text` the text of the set. The link is the
 /// backend's ([`Backend::link`]).
 ///

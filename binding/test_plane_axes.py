@@ -56,7 +56,12 @@ class Host:
         unit = answer["units"][0]
         text = next(t for t in unit["texts"] if t["key"] == "host")["text"]
         asked = json.dumps(
-            {"name": unit["meta"]["name"], "text": text, "machine": json.dumps(self.machine)}
+            {
+                "name": unit["meta"]["name"],
+                "key": "host",
+                "text": text,
+                "machine": json.dumps(self.machine),
+            }
         )
         built = json.loads(self.ctx.backend_build(self.lib, asked, self.root))
         ext = "dylib" if sys.platform == "darwin" else "so"

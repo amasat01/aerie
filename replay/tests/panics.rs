@@ -111,10 +111,24 @@ fn a_panic_in_any_entry_that_serves_a_backend_answers_the_panic_status_naming_th
         .into_iter()
         .find(|call| call.name == "square_over_c_host")
         .expect("a kernel of the fixture");
-    let answers = CString::new(format!("[{}]", typed::lowered(&kernel, false).to_json())).unwrap();
+    let lowered = typed::lowered(&kernel, false);
+    let answers = CString::new(format!("[{}]", lowered.to_json())).unwrap();
+    // a well-formed link ask: a build answer that states the frame of each host unit, so the link reaches the backend's own step
+    let built: Vec<String> = lowered
+        .units
+        .iter()
+        .filter(|unit| !unit.texts.is_empty())
+        .map(|unit| {
+            format!(
+                r#"{{"unit": {:?}, "target": "host", "figures": {{"frame_bytes": 0}}}}"#,
+                unit.meta.name
+            )
+        })
+        .collect();
+    let parts = CString::new(format!("[{}]", built.join(","))).unwrap();
     let t = table::<Panicking>();
     ARMED.store(true, Ordering::SeqCst);
-    // SAFETY: the context is made by the table and freed below; every text is NUL-terminated and every length is 0.
+    // SAFETY: the context is made by the table and freed below; every text is NUL-terminated; every length is 0 but the link ask's.
     let (ctx, answered) = unsafe {
         let ctx = (t.ctx_new)();
         let nothing = c"".as_ptr();
@@ -134,8 +148,8 @@ fn a_panic_in_any_entry_that_serves_a_backend_answers_the_panic_status_naming_th
                 "link",
                 ask(&t, |r| {
                     (t.link)(
-                        nothing,
-                        0,
+                        parts.as_ptr(),
+                        parts.as_bytes().len(),
                         answers.as_ptr(),
                         answers.as_bytes().len(),
                         c"n".as_ptr(),

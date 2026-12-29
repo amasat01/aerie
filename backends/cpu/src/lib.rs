@@ -53,6 +53,7 @@ pub fn register(toolkit: Toolkit) -> Toolkit {
         .with_identity(identity::machine_identity)
         .with_probe(host::SECTION, host::probe)
         .with_grammar("gcc_family", compiler_family::gcc_family_grammar)
+        .with_grammar("stack_usage", toolkit::stack_usage::grammar)
 }
 
 /// The backend of this library.

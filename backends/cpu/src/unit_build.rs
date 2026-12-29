@@ -13,13 +13,19 @@ use toolkit::{wire, Toolkit};
 /// The identity a machine states for its compiler when it finds none.
 pub(crate) const NO_COMPILER: &str = "none || no compiler found || none";
 
-/// Builds one host unit: `{"name", "text", "machine", "defines"?}` in; the toolkit's answer out with what a caller publishes and links
-/// from it: `artifact` (the object's file name), `source` (the source's), `format`, `seconds`, `files` (name to path) and
+/// The flag that makes the compiler write the frame of every function of a unit beside its object (`<name>.su`); the two compilers
+/// a host build runs spell it alike, so the text stays one.
+const STACK_USAGE_FLAG: &str = "-fstack-usage";
+
+/// Builds one host unit: `{"name", "key"?, "text", "machine", "defines"?}` in; the toolkit's answer out with what a caller publishes
+/// and links from it: `unit` and `target` (the ask's `name` and `key`), `figures` (`frame_bytes`, the largest frame of the unit's
+/// functions, which the link states on the unit's host target record), `artifact` (the object's file name), `source` (the source's), `format`, `seconds`, `files` (name to path) and
 /// `link_recipe`, the opaque instructions the link needs (the compile of the set, its link, the machine and the defines the unit was
 /// compiled with), which the caller hands back untouched in `parts`.
 ///
 /// # Errors
-/// Refuses a request without a machine, a machine for another target, and what the tool side refuses.
+/// Refuses a request without a machine, a machine for another target, a unit with a function whose frame the compiler cannot bound
+/// (a variable-length array or `alloca`), naming the function, and what the tool side refuses.
 pub(crate) fn build_unit(
     req: &Json,
     machine: &Json,
@@ -45,7 +51,23 @@ pub(crate) fn build_unit(
             "text",
             wire::s(text(req, "text").ok_or_else(|| refuse("build: the request has no text"))?),
         ),
-        ("template", wire::strs(&strings(recipe.get("compile_unit")))),
+        (
+            "template",
+            wire::strs(
+                &[
+                    strings(recipe.get("compile_unit")),
+                    vec![STACK_USAGE_FLAG.to_string()],
+                ]
+                .concat(),
+            ),
+        ),
+        (
+            "by_product",
+            wire::obj(vec![
+                ("suffix", wire::s(".su")),
+                ("grammar", wire::s("stack_usage")),
+            ]),
+        ),
         (
             "lists",
             wire::obj(vec![("{defines}", wire::strs(&defines))]),
@@ -57,6 +79,12 @@ pub(crate) fn build_unit(
         "the toolkit's answer",
         &backend.toolkit()?.build(&wire::render(&unit), root)?,
     )?;
+    let figures = answer.get("figures").cloned().unwrap_or(J::Null);
+    if let Some(function) = figures.get("dynamic").and_then(|d| d.arr().first()?.str()) {
+        return Err(refuse(format!(
+            "{name}: {function} has a frame the compiler cannot bound (a variable-length array or alloca); a host unit keeps every frame bounded"
+        )));
+    }
     let object = format!("{name}.o");
     let source = format!("{name}.cpp");
     let path = |member: &str| answer.get("files").and_then(|f| f.get(member)).cloned();
@@ -78,6 +106,8 @@ pub(crate) fn build_unit(
         ),
     ]);
     Ok(wire::render(&wire::obj(vec![
+        ("unit", wire::s(name)),
+        ("target", text(req, "key").map_or(J::Null, wire::s)),
         ("artifact", wire::s(&object)),
         ("source", wire::s(&source)),
         ("format", wire::s(backend.format())),
@@ -91,7 +121,7 @@ pub(crate) fn build_unit(
                 (source.as_str(), path("source").unwrap_or(J::Null)),
             ]),
         ),
-        ("figures", answer.get("figures").cloned().unwrap_or(J::Null)),
+        ("figures", figures),
         ("report", answer.get("report").cloned().unwrap_or(J::Null)),
         (
             "link_recipe",

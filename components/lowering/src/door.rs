@@ -512,7 +512,7 @@ unsafe extern "C" fn link<B: Backend>(
                 bytes(answer, answer_len, "answer")?,
             );
             let (name, root) = (text(name, "name")?, text(root, "root")?);
-            let set = set_text_of(answer)?;
+            let set = set_text_of(&tool::with_host_frames(parts, answer)?)?;
             Ok(vec![tool::link(
                 &B::default(),
                 parts,

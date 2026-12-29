@@ -1,6 +1,7 @@
 //! The host text of the ordered-sum shape, the one whose working rows once sat on the thread's stack, is compiled for this machine
 //! and every function of its object keeps a frame with a bound, and a small one: the rows live in the scratch the runtime hands in, so the
-//! entry and the whole chain of frames stay inside what the smallest platform thread leaves a body.
+//! entry and the whole chain of frames stay inside what the smallest platform thread leaves a body. Built by the host library, each
+//! unit's build answer measures its largest frame and the set of the library states it on the unit's host target record.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -9,7 +10,11 @@
 
 mod common;
 mod typed;
+use aerie_lowering::tool;
+use codec::json::{self, J};
+use std::path::Path;
 use std::process::Command;
+use toolkit::stack_usage::{self, BOUNDED_KINDS};
 
 /// The most the entry's own frame takes.
 const ENTRY_FRAME_MAX: u64 = 128 * 1024;
@@ -20,34 +25,6 @@ const CHAIN_MAX: u64 = 384 * 1024;
 /// What a compiler may leave out of a frame it reports as `static`: gcc counts neither the realignment of the stack (up to 48 B)
 /// nor the red zone below it (128 B). A bound is compared with the figure plus this much for each function of the object.
 const UNREPORTED_PER_FUNCTION: u64 = 200;
-
-/// The kinds of frame whose figure bounds what the function takes: `static`, and gcc's `dynamic,bounded` for a function that realigns
-/// its stack. A plain `dynamic` frame has no bound.
-const BOUNDED_KINDS: [&str; 2] = ["static", "dynamic,bounded"];
-
-/// The function a line of a `-fstack-usage` report names. clang writes `file:line:column:name`; gcc writes
-/// `file:line:column:return-type name(signature)`. The name is the last word before the first `(`, or the whole field without one.
-fn function_of(field: &str) -> String {
-    let head = field.split_once('(').map_or(field, |(before, _)| before);
-    match head.rsplit_once(char::is_whitespace) {
-        Some((_, name)) => name.to_string(),
-        None => head.splitn(4, ':').last().unwrap_or(head).to_string(),
-    }
-}
-
-/// The lines of a `-fstack-usage` report as the function's symbol, its bytes and its kind: the last two tab-separated fields are
-/// the bytes and the kind, whatever the compiler writes before them.
-fn frames(report: &str) -> Vec<(String, u64, String)> {
-    report
-        .lines()
-        .map(|line| {
-            let mut fields = line.rsplitn(3, '\t');
-            let kind = fields.next().expect("its kind").to_string();
-            let bytes = fields.next().expect("its bytes").parse().expect("a number");
-            (function_of(fields.next().expect("a function")), bytes, kind)
-        })
-        .collect()
-}
 
 /// The entry's symbol and the stack-usage lines of one compiled unit.
 type UnitFrames = (String, Vec<(String, u64, String)>);
@@ -100,7 +77,11 @@ fn frames_of(name: &str, level: &str) -> Option<Vec<UnitFrames>> {
             String::from_utf8_lossy(&built.stderr)
         );
         let report = std::fs::read_to_string(dir.join("k.su")).expect("a stack-usage report");
-        found.push((written.entry.clone(), frames(&report)));
+        let lines = stack_usage::frames(&report).into_iter().map(|frame| {
+            let frame = frame.expect("a line of a stack-usage report");
+            (frame.function, frame.bytes, frame.kind)
+        });
+        found.push((written.entry.clone(), lines.collect()));
     }
     Some(found)
 }
@@ -142,19 +123,169 @@ fn the_ordered_sum_host_unit_builds_with_static_frames_inside_the_bounds_of_a_sm
     }
 }
 
-/// One line each of the two compilers' reports of the same function: gcc writes the return type and the whole signature before the
-/// tab and may call a function that realigns its stack `dynamic,bounded`, clang writes the bare name.
-const GCC_LINE: &str = "k.cpp:119:6:void ordered_sum_host(void* const*, std::int64_t, std::int64_t, std::int64_t, void*)\t50848\tdynamic,bounded";
-const CLANG_LINE: &str = "/tmp/frames/k.cpp:119:6:ordered_sum_host\t50848\tstatic";
-
-#[test]
-fn a_stack_usage_line_of_either_compiler_gives_the_functions_name_its_bytes_and_its_kind() {
-    assert_eq!(
-        frames(GCC_LINE),
-        [("ordered_sum_host".into(), 50848, "dynamic,bounded".into())]
+/// The host library's machine answer for this machine at the optimisation level `level`, none when it has no compiler.
+fn host_machine(root: &Path, level: &str) -> Option<String> {
+    let ask = format!(
+        r#"{{"target": "host", "options": {{}}, "opt_level": "{level}", "root": "{}"}}"#,
+        root.display()
     );
-    assert_eq!(
-        frames(CLANG_LINE),
-        [("ordered_sum_host".into(), 50848, "static".into())]
+    let answer = tool::machine(&aerie_cpu_lib::Cpu, &ask).unwrap();
+    match json::parse(&answer).unwrap().get("tools_absent") {
+        Some(J::Str(_)) => None,
+        _ => Some(answer),
+    }
+}
+
+/// The largest frame of the stack-usage report the compile of `built` (a build answer) writes when it is run again by hand in
+/// `dir`: the second column of every line, read without the library's grammar.
+fn largest_frame_compiled_again(built: &J, dir: &Path) -> u64 {
+    let source = built
+        .get("files")
+        .and_then(|f| f.get(built.get("source")?.str()?))
+        .and_then(J::str)
+        .unwrap();
+    let mut argv: Vec<String> = built
+        .get("report")
+        .and_then(|r| r.get("argv"))
+        .unwrap()
+        .arr()
+        .iter()
+        .map(|a| a.str().unwrap().to_string())
+        .collect();
+    for (flag, path) in [
+        ("-c", source.to_string()),
+        ("-o", dir.join("again.o").display().to_string()),
+        ("-MF", dir.join("again.d").display().to_string()),
+    ] {
+        let at = argv.iter().position(|a| a == flag).unwrap();
+        argv[at + 1] = path;
+    }
+    // the reference asks for the report itself, so it does not depend on the library's command stating the flag
+    if !argv.iter().any(|a| a == "-fstack-usage") {
+        argv.push("-fstack-usage".to_string());
+    }
+    let ran = Command::new(&argv[0]).args(&argv[1..]).output().unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let report = std::fs::read_to_string(dir.join("again.su")).unwrap();
+    report
+        .lines()
+        .map(|line| line.split('\t').nth(1).unwrap().parse::<u64>().unwrap())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The set text of the merged `answers` (a JSON list), as the link writes it.
+fn set_text_of(answers: &str) -> String {
+    let answers = json::parse(answers).unwrap();
+    let (mut metas, mut counts) = (vec![], vec![]);
+    for answer in answers.arr() {
+        let units = answer.get("units").unwrap().arr();
+        counts.push(units.len().to_string());
+        metas.extend(
+            units
+                .iter()
+                .map(|u| toolkit::wire::render(u.get("meta").unwrap())),
+        );
+    }
+    let input = format!(
+        r#"{{"units": [{}], "answers": [{}]}}"#,
+        metas.join(","),
+        counts.join(",")
+    );
+    aerie_lowering::lower::set_text(&input).unwrap()
+}
+
+/// The set of a library of the ordered-sum call states on each host unit's target record the largest frame of that unit's own
+/// stack-usage report (the compile run again by hand is the reference), the same after the build is served from the store; a
+/// link without the unit's build answer is refused by name; the unoptimised build states the larger frame.
+#[test]
+fn each_host_unit_of_a_set_states_the_largest_frame_its_own_compile_reports() {
+    let call = typed::calls()
+        .into_iter()
+        .find(|c| c.name == "ordered_sum_host")
+        .unwrap();
+    let answer = typed::lowered(&call, false);
+    let answers = format!("[{}]", answer.to_json());
+    assert!(
+        !set_text_of(&answers).contains("host_frame_bytes"),
+        "the lowering states no frame of its own"
+    );
+    let mut largest = vec![];
+    for level in ["O0", "O3"] {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("set_frames_{level}"));
+        let Some(machine) = host_machine(&root, level) else {
+            common::skipped(None, "this machine has no host compiler");
+            return;
+        };
+        let mut parts = vec![];
+        for unit in answer.units.iter().filter(|u| !u.texts.is_empty()) {
+            let ask = format!(
+                r#"{{"name": {:?}, "key": "host", "text": {:?}, "machine": {machine:?}}}"#,
+                unit.meta.name, unit.texts[0].text
+            );
+            let built =
+                json::parse(&tool::build(&aerie_cpu_lib::Cpu, &ask, &root).unwrap()).unwrap();
+            let stated = built
+                .get("figures")
+                .and_then(|f| f.get("frame_bytes"))
+                .map(J::int);
+            let dir = root.join(format!("again_{}", unit.meta.name));
+            std::fs::create_dir_all(&dir).unwrap();
+            let reference = largest_frame_compiled_again(&built, &dir);
+            assert_eq!(
+                stated,
+                Some(i64::try_from(reference).unwrap()),
+                "{level} {}",
+                unit.meta.name
+            );
+            let again =
+                json::parse(&tool::build(&aerie_cpu_lib::Cpu, &ask, &root).unwrap()).unwrap();
+            assert_eq!(
+                (again.get("hit"), again.get("figures")),
+                (Some(&J::Bool(true)), built.get("figures"))
+            );
+            let fact =
+                format!(r#"M(name, "host_frame_bytes"), M(text, NULL), M(number, {reference})"#);
+            largest.push((level, unit.meta.name.clone(), reference, fact));
+            parts.push(toolkit::wire::render(&built));
+        }
+        let folded = tool::with_host_frames(&format!("[{}]", parts.join(",")), &answers).unwrap();
+        let set = set_text_of(&folded);
+        for (_, name, _, fact) in largest.iter().filter(|(at, ..)| *at == level) {
+            assert!(
+                set.contains(fact),
+                "{level} {name}: the set does not state {fact}"
+            );
+        }
+        let why = tool::with_host_frames("[]", &answers)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            why.contains("has a host target \"host\" and no build answer states the frame"),
+            "{why}"
+        );
+    }
+    for (level, name, bytes, _) in &largest {
+        println!("{name} {level}: largest frame {bytes} B");
+    }
+    let unoptimised: u64 = largest
+        .iter()
+        .filter(|(l, ..)| *l == "O0")
+        .map(|(_, _, b, _)| *b)
+        .max()
+        .unwrap();
+    let optimised: u64 = largest
+        .iter()
+        .filter(|(l, ..)| *l == "O3")
+        .map(|(_, _, b, _)| *b)
+        .max()
+        .unwrap();
+    assert!(
+        unoptimised > optimised,
+        "-O0 {unoptimised} B against -O3 {optimised} B"
     );
 }

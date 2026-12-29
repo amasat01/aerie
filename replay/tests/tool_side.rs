@@ -37,6 +37,25 @@ fn build_unit(machine: &str, text: &str, defines: &[&str], root: &std::path::Pat
     tool::build(&aerie_cpu_lib::Cpu, &request, root).unwrap()
 }
 
+/// A host unit with a function whose frame the compiler cannot bound (an `alloca` of a size known only when it runs) is refused by
+/// the build, naming the unit and the function.
+#[test]
+fn a_host_unit_with_an_unbounded_frame_is_refused_naming_its_function() {
+    let root = store("unbounded");
+    let Some(machine) = host_machine(&root) else {
+        return;
+    };
+    let text = "extern \"C\" int grows(int n) { volatile char* at = static_cast<volatile char*>(__builtin_alloca(n)); at[0] = 1; return at[0]; }\n";
+    let request = format!(r#"{{"name": "u", "text": {text:?}, "machine": {machine:?}}}"#);
+    let why = tool::build(&aerie_cpu_lib::Cpu, &request, &root)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        why.contains("u: grows has a frame the compiler cannot bound"),
+        "{why}"
+    );
+}
+
 /// A build ask as the merge writes it, with the members the build does not read, builds: the build takes the machine as the text
 /// of its answer, and `key`, `meta`, `opt_level` and `block` change neither the unit nor its key.
 #[test]

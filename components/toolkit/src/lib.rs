@@ -23,6 +23,7 @@ pub mod reserved;
 pub mod run;
 pub mod runtime;
 pub mod shellwords;
+pub mod stack_usage;
 pub mod store;
 pub mod toolkit;
 pub mod wire;

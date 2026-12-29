@@ -9,6 +9,11 @@
 //! the extra flags, the request's own `key_terms`, the identity of every tool the template names, the digest of every tree it
 //! includes and the environment the tools run under (the variables the table's `passed_variables` states, and
 //! nothing else of the process's): the same request on the same machine is the same slot.
+//!
+//! A job's figures are what its grammars read: `figures` names the grammar of the tool's output and of the object's bytes, and a
+//! `by_product` (`{"suffix": ".su", "grammar": "stack_usage"}`) names a file the tool writes beside its output (`<name><suffix>`)
+//! and the grammar of its text. The by-product is read before the run's folder goes and is never kept or published; its figures
+//! join the entry's, so a build served from the store answers them as the build that wrote them did.
 use crate::discover::Machine;
 use crate::refusal::{Done, Kind, Refusal};
 use crate::store::{Built, Entry, Store};
@@ -59,6 +64,8 @@ pub(crate) struct Job {
     key_terms: Vec<String>,
     /// The grammar of the figures to read from the tool's output.
     figures: Option<String>,
+    /// The file the tool writes beside its output whose text a grammar reads into the figures: its suffix and the grammar.
+    by_product: Option<(String, String)>,
     /// Places the request fills with text.
     places: Vec<(String, String)>,
     /// Tool places renamed: place name and the tool that fills it.
@@ -99,6 +106,28 @@ fn suffix(what: &str, value: &str) -> Done<()> {
     }
 }
 
+/// The `by_product` a request states: `{"suffix", "grammar"}`, the suffix a dot and one path component; none when it states none.
+fn by_product_of(req: &J) -> Done<Option<(String, String)>> {
+    let Some(stated) = req.get("by_product") else {
+        return Ok(None);
+    };
+    let shape = || {
+        Refusal::bad(
+            "request: by_product is not {\"suffix\": \".<suffix>\", \"grammar\": \"<grammar>\"}",
+        )
+    };
+    let J::Obj(members) = stated else {
+        return Err(shape());
+    };
+    let text_of = |member: &str| stated.get(member).and_then(J::str).ok_or_else(shape);
+    let (by_suffix, grammar) = (text_of("suffix")?, text_of("grammar")?);
+    if members.len() != 2 || by_suffix.is_empty() {
+        return Err(shape());
+    }
+    suffix("by_product suffix", by_suffix)?;
+    Ok(Some((by_suffix.to_string(), grammar.to_string())))
+}
+
 impl Job {
     /// The job a request states. `source_suffix` defaults to `.cpp` and `output_suffix` to `.o`.
     pub(crate) fn from_request(req: &J) -> Done<Job> {
@@ -122,6 +151,13 @@ impl Job {
         one_component("name", name, false)?;
         suffix("source_suffix", source_suffix)?;
         suffix("output_suffix", output_suffix)?;
+        let by_product = by_product_of(req)?;
+        let runtime = runtime_job::RuntimeJob::from_request(req)?;
+        if by_product.is_some() && runtime.is_some() {
+            return Err(Refusal::bad(
+                "request: a by_product is a file a tool writes, and the runtime compile the request offers writes none",
+            ));
+        }
         Ok(Job {
             name: name.to_string(),
             text: wire::text(req, "text", "request")?.to_string(),
@@ -132,11 +168,12 @@ impl Job {
             extra: wire::texts(req, "extra", "request")?,
             key_terms: wire::texts(req, "key_terms", "request")?,
             figures: req.get("figures").and_then(J::str).map(str::to_string),
+            by_product,
             places: pairs("places")?,
             renames: pairs("as")?,
             keep_source: matches!(req.get("keep_source"), Some(J::Bool(true))),
             jobs: req.get("jobs").map(|j| u64::try_from(j.int()).unwrap_or(0)),
-            runtime: runtime_job::RuntimeJob::from_request(req)?,
+            runtime,
         })
     }
 
@@ -376,6 +413,9 @@ impl Toolkit {
             job.output_suffix.clone(),
         ];
         parts.push(job.figures.clone().unwrap_or_default());
+        if let Some((by_suffix, grammar)) = &job.by_product {
+            parts.push(format!("by_product {by_suffix} {grammar}"));
+        }
         parts.push(format!("keep_source {}", job.keep_source));
         parts.extend(job.template.iter().cloned());
         for (place, items) in &job.lists {
@@ -495,7 +535,7 @@ impl Toolkit {
             ("elf", J::Bool(head.starts_with(b"\x7fELF"))),
             (
                 "figures",
-                self.figures(job.figures.as_deref(), &done.stderr, &head)?,
+                self.job_figures(job, &done.stderr, &head, scratch)?,
             ),
             ("deps", read_deps(job, root, scratch)?),
             (
@@ -509,6 +549,36 @@ impl Toolkit {
             files.push(format!("{}{}", job.name, job.source_suffix));
         }
         Ok(Built { files, meta })
+    }
+
+    /// The figures of a compile of `job` run in `scratch`: those its `figures` grammar reads from the tool's `stderr` and the object's
+    /// `head`, joined by those its by-product's grammar reads from the file the tool wrote beside the output.
+    ///
+    /// # Errors
+    /// Refuses a grammar no backend registered, a by-product the tool did not write, and a figure both grammars state.
+    fn job_figures(&self, job: &Job, stderr: &str, head: &[u8], scratch: &Path) -> Done<J> {
+        let read = self.figures(job.figures.as_deref(), stderr, head)?;
+        let Some((by_suffix, grammar)) = &job.by_product else {
+            return Ok(read);
+        };
+        let file = format!("{}{by_suffix}", job.name);
+        let text = fs::read_to_string(scratch.join(&file)).map_err(|_| {
+            Refusal::new(
+                Kind::ToolFailed,
+                format!("compile of {:?} wrote no by-product {file}", job.name),
+            )
+        })?;
+        let mut members = read.obj().to_vec();
+        for (figure, value) in self.figures(Some(grammar), &text, &[])?.obj() {
+            if members.iter().any(|(held, _)| held == figure) {
+                return Err(Refusal::bad(format!(
+                    "the figure {figure:?} of {:?} is read both from the tool's output and from {file}",
+                    job.name
+                )));
+            }
+            members.push((figure.clone(), value.clone()));
+        }
+        Ok(J::Obj(members.into()))
     }
 
     /// The way out the tool table states for the tool found at `program` (empty when the table states none).
