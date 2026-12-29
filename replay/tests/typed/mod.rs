@@ -150,6 +150,10 @@ fn facts_stating(target: Target, arch: Option<&str>) -> String {
                 ("l1d_bytes".to_string(), Json::Num("32768".into())),
                 ("l2_bytes".to_string(), Json::Num("1048576".into())),
                 ("cache_source".to_string(), Json::Str("stated".into())),
+                // the instruction set is stated, not probed: the sizes a host text checks its rows against follow the vector set,
+                // so a replay of the recorded texts is the same on every machine that runs it
+                ("isa".to_string(), Json::Str("arm64".into())),
+                ("vector_isa".to_string(), Json::Str("neon".into())),
             ],
         ),
         Target::Device => (

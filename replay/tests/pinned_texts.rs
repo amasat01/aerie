@@ -113,3 +113,25 @@ fn the_text_of_every_unit_the_device_writes_as_a_warp_per_lane_is_the_pinned_tex
     assert!(!found.is_empty(), "no unit of the fixture is a warp unit");
     pins::pinned(WARP_PINS, &pins::lines(found));
 }
+
+#[test]
+fn a_host_text_is_written_for_the_machine_the_replay_states_not_the_one_that_runs_it() {
+    // the writer checks each row of a tile against the bytes of the stated vector set: 128 for the replay's neon, 64 for an avx2 host
+    let call = typed::calls()
+        .into_iter()
+        .find(|c| c.name == "walker_host")
+        .expect("the fixture has walker_host");
+    let answer = typed::lowered(&call, false);
+    let text = &answer.units[0].texts[0].text;
+    let bound = |name: &str| {
+        text.lines()
+            .find(|l| l.contains(&format!("host scratch: {name} is larger")))
+            .unwrap_or_else(|| panic!("no size check of {name}"))
+            .to_string()
+    };
+    assert!(
+        bound("hawk_rc0").contains("<= 128,"),
+        "{}",
+        bound("hawk_rc0")
+    );
+}
