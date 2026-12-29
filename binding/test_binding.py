@@ -262,7 +262,7 @@ op_kinds += sum(
     (c.const_names(n) for n in "ELEMENTWISE_TERNARY PREDICATE INT_BINARY INT_UNARY".split()), ()
 )
 op_kinds += c.const_names("CAST")
-assert len(op_kinds) == 121 and c.const_names("OP_KINDS") == op_kinds
+assert len(op_kinds) == 123 and c.const_names("OP_KINDS") == op_kinds
 done.append("const_names: LINALG_OPS, CAST and OP_KINDS")
 raises(ValueError, lambda: c.const_names("NO_SUCH_CONSTANT"), "const_names of a name nobody owns")
 done.append("const_names: a list, a string, a refusal")
