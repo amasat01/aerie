@@ -1,5 +1,5 @@
 //! The host text of the ordered-sum shape, the one whose working rows once sat on the thread's stack, is compiled for this machine
-//! and every function of its object keeps its frame static and small: the rows live in the scratch the runtime hands in, so the
+//! and every function of its object keeps a frame with a bound, and a small one: the rows live in the scratch the runtime hands in, so the
 //! entry and the whole chain of frames stay inside what the smallest platform thread leaves a body.
 #![allow(
     clippy::unwrap_used,
@@ -17,21 +17,34 @@ const ENTRY_FRAME_MAX: u64 = 128 * 1024;
 /// the runtime.
 const CHAIN_MAX: u64 = 384 * 1024;
 
-/// One line of a `-fstack-usage` report: the function's symbol, its bytes and its kind (`static`, `dynamic` or `bounded`).
+/// What a compiler may leave out of a frame it reports as `static`: gcc counts neither the realignment of the stack (up to 48 B)
+/// nor the red zone below it (128 B). A bound is compared with the figure plus this much for each function of the object.
+const UNREPORTED_PER_FUNCTION: u64 = 200;
+
+/// The kinds of frame whose figure bounds what the function takes: `static`, and gcc's `dynamic,bounded` for a function that realigns
+/// its stack. A plain `dynamic` frame has no bound.
+const BOUNDED_KINDS: [&str; 2] = ["static", "dynamic,bounded"];
+
+/// The function a line of a `-fstack-usage` report names. clang writes `file:line:column:name`; gcc writes
+/// `file:line:column:return-type name(signature)`. The name is the last word before the first `(`, or the whole field without one.
+fn function_of(field: &str) -> String {
+    let head = field.split_once('(').map_or(field, |(before, _)| before);
+    match head.rsplit_once(char::is_whitespace) {
+        Some((_, name)) => name.to_string(),
+        None => head.splitn(4, ':').last().unwrap_or(head).to_string(),
+    }
+}
+
+/// The lines of a `-fstack-usage` report as the function's symbol, its bytes and its kind: the last two tab-separated fields are
+/// the bytes and the kind, whatever the compiler writes before them.
 fn frames(report: &str) -> Vec<(String, u64, String)> {
     report
         .lines()
         .map(|line| {
-            let mut columns = line.split('\t');
-            let place = columns.next().expect("a function");
-            let bytes = columns
-                .next()
-                .expect("its bytes")
-                .parse()
-                .expect("a number");
-            let kind = columns.next().expect("its kind").to_string();
-            let name = place.rsplit(':').next().expect("a name").to_string();
-            (name, bytes, kind)
+            let mut fields = line.rsplitn(3, '\t');
+            let kind = fields.next().expect("its kind").to_string();
+            let bytes = fields.next().expect("its bytes").parse().expect("a number");
+            (function_of(fields.next().expect("a function")), bytes, kind)
         })
         .collect()
 }
@@ -101,7 +114,9 @@ fn the_ordered_sum_host_unit_builds_with_static_frames_inside_the_bounds_of_a_sm
         assert!(!units.is_empty(), "the call has host texts");
         for (symbol, found) in units {
             assert!(
-                found.iter().all(|(_, _, kind)| kind == "static"),
+                found
+                    .iter()
+                    .all(|(_, _, kind)| BOUNDED_KINDS.contains(&kind.as_str())),
                 "{level} {symbol}: {found:?}"
             );
             let entry = found
@@ -109,16 +124,37 @@ fn the_ordered_sum_host_unit_builds_with_static_frames_inside_the_bounds_of_a_sm
                 .find(|(name, _, _)| *name == format!("{symbol}_host"))
                 .unwrap_or_else(|| panic!("{level}: no entry {symbol} in {found:?}"));
             let chain: u64 = found.iter().map(|(_, bytes, _)| bytes).sum();
+            let unreported = UNREPORTED_PER_FUNCTION * found.len() as u64;
             println!("{symbol} {level}: entry {} B, chain {chain} B", entry.1);
             // an unoptimised body keeps every temporary apart; the bounds are those of the optimised build a library ships with
             if level == "-O3" {
                 assert!(
-                    entry.1 <= ENTRY_FRAME_MAX,
+                    entry.1 + UNREPORTED_PER_FUNCTION <= ENTRY_FRAME_MAX,
                     "{level} {symbol}: entry {} B",
                     entry.1
                 );
-                assert!(chain <= CHAIN_MAX, "{level} {symbol}: chain {chain} B");
+                assert!(
+                    chain + unreported <= CHAIN_MAX,
+                    "{level} {symbol}: chain {chain} B and {unreported} B a compiler may not report"
+                );
             }
         }
     }
+}
+
+/// One line each of the two compilers' reports of the same function: gcc writes the return type and the whole signature before the
+/// tab and may call a function that realigns its stack `dynamic,bounded`, clang writes the bare name.
+const GCC_LINE: &str = "k.cpp:119:6:void ordered_sum_host(void* const*, std::int64_t, std::int64_t, std::int64_t, void*)\t50848\tdynamic,bounded";
+const CLANG_LINE: &str = "/tmp/frames/k.cpp:119:6:ordered_sum_host\t50848\tstatic";
+
+#[test]
+fn a_stack_usage_line_of_either_compiler_gives_the_functions_name_its_bytes_and_its_kind() {
+    assert_eq!(
+        frames(GCC_LINE),
+        [("ordered_sum_host".into(), 50848, "dynamic,bounded".into())]
+    );
+    assert_eq!(
+        frames(CLANG_LINE),
+        [("ordered_sum_host".into(), 50848, "static".into())]
+    );
 }
