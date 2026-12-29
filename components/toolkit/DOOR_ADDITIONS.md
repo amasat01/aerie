@@ -156,7 +156,7 @@ Each backend's own `facts/tools.json` is the worked example of a table: its comp
 
 ```
 "device": {
-  "driver": {"libraries": [names tried in order], "calls": {"init", "version", "current_device", "device_by_ordinal", "attribute"},
+  "driver": {"libraries": [names tried in order], "calls": {"init", "version", "device_by_ordinal", "attribute"},
              "version_decode": [major divisor, minor divisor], "attributes": {"major": <n>, "minor": <n>}, "arch_format": "sm_{major}{minor}"},
   "arch":   {"pin_env": "VAR", "fallback": "compute_61", "portable_min": 60, "toolkit": {"tool": "compiler", "probe": "archs"}}},
 "reserved_names": {"tool": "compiler", "args": [argv after the tool: places {source}, {include:<tree>}], "system_headers": [names]},
@@ -164,12 +164,12 @@ Each backend's own `facts/tools.json` is the worked example of a table: its comp
   "calls": {"version", "arch_count", "arch_list", "create", "compile", "log_size", "log", "destroy",
             "images": {<kind>: {"size": fn, "get": fn, "text": bool}}}}
 ```
-- Driver call signatures are fixed by the mechanism: `init(unsigned)`, `version(int*)`, `current_device(int*)`,
-  `device_by_ordinal(int*, int)`, `attribute(int*, int attribute, int device)`, all returning `int` (0 = success). The arch is the
-  pin of the ask, else the pin in `pin_env`, else the running GPU; with none, the first toolkit arch at least `portable_min` as a
-  virtual `compute_<n>` (or `fallback` when the toolkit's archs are unknown). An arch above the toolkit's highest is that highest,
-  virtual; below its lowest is refused naming who asked. The toolkit's archs come from the runtime library when it is in use, else
-  from the probe named in `device.arch.toolkit`.
+- Driver call signatures are fixed by the mechanism: `init(unsigned)`, `version(int*)`, `device_by_ordinal(int*, int)`,
+  `attribute(int*, int attribute, int device)`, all returning `int` (0 = success). The arch is the pin of the ask, else the
+  pin in `pin_env`, else the running GPU (device 0, read by ordinal: no context is made or asked for); with none, the first
+  toolkit arch at least `portable_min` as a virtual `compute_<n>` (or `fallback` when the toolkit's archs are unknown). An
+  arch above the toolkit's highest is that highest, virtual; below its lowest is refused naming who asked. The toolkit's archs
+  come from the runtime library when it is in use, else from the probe named in `device.arch.toolkit`.
 - Runtime call signatures: `create(program*, source, name, header count, header texts, header names)`, `compile(program, option
   count, options)`, `log_size(program, size_t*)`, `log(program, char*)`, image `size(program, size_t*)` and `get(program, char*)`,
   `destroy(program*)`, `version(int*, int*)`, `arch_count(int*)`, `arch_list(int*)`; headers are the files of the trees the request

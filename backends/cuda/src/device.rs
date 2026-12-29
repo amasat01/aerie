@@ -169,24 +169,22 @@ fn decode_release(spec: &J, encoded: i64) -> Done<String> {
     Ok(format!("{}.{}", encoded / major, (encoded % major) / minor))
 }
 
-/// The arch of the current device (else device 0) by the table's attributes and `arch_format`.
+/// The arch of device 0 by the table's attributes and `arch_format`. It is read by ordinal: the probe runs where no context is
+/// current, and asking the driver for the current one is an error there.
 fn gpu_arch(spec: &J, lib: &Library, calls: &J) -> Done<Option<String>> {
     // SAFETY: the table states these names as the functions with the signatures of the aliases above.
-    let (current, ordinal, attribute) = unsafe {
+    let (ordinal, attribute) = unsafe {
         (
-            lib.function::<OutInt>(call_name(calls, "current_device")?),
             lib.function::<ByOrdinal>(call_name(calls, "device_by_ordinal")?),
             lib.function::<Attribute>(call_name(calls, "attribute")?),
         )
     };
-    let (Some(current), Some(ordinal), Some(attribute)) = (current, ordinal, attribute) else {
+    let (Some(ordinal), Some(attribute)) = (ordinal, attribute) else {
         return Ok(None);
     };
     let mut device: c_int = 0;
-    // SAFETY: `device` is a valid out-pointer for both calls.
-    let found =
-        unsafe { current(&raw mut device) } == 0 || unsafe { ordinal(&raw mut device, 0) } == 0;
-    if !found {
+    // SAFETY: `device` is a valid out-pointer for the call.
+    if unsafe { ordinal(&raw mut device, 0) } != 0 {
         return Ok(None);
     }
     let attributes = wire::need(spec, "attributes", "device.driver")?;

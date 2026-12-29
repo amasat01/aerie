@@ -64,7 +64,6 @@
       "calls": {
         "init": "cuInit",
         "version": "cuDriverGetVersion",
-        "current_device": "cuCtxGetDevice",
         "device_by_ordinal": "cuDeviceGet",
         "attribute": "cuDeviceGetAttribute"
       },
