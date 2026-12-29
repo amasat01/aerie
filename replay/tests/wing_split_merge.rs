@@ -166,9 +166,16 @@ fn every_call_merges_the_same_across_separately_built_libraries_as_in_one_progra
         calls.len()
     );
     let order = ["cuda", "host"];
-    for call in &calls {
+    for machine in typed::MACHINES {
+        typed::on(machine, || merged_alike(cpu, cuda, &calls, &order));
+    }
+}
+
+/// Every call of `calls` merged across the two loaded libraries equals the merge in one program, for the machine stated now.
+fn merged_alike(cpu: &ObTable, cuda: &ObTable, calls: &[typed::Call], order: &[&str; 2]) {
+    for call in calls {
         let apart = both(call, |r| lowered(cuda, call, r), |r| lowered(cpu, call, r));
-        let input = merge_input::input(&order, &[&apart[0], &apart[1]]);
+        let input = merge_input::input(order, &[&apart[0], &apart[1]]);
         // SAFETY: the input is valid for its length and the reply is the one `ask` prepares.
         let merged = aerie_replay::ask(cpu, |reply| unsafe {
             (cpu.merge)(input.as_ptr().cast(), input.len(), reply)
@@ -184,11 +191,11 @@ fn every_call_merges_the_same_across_separately_built_libraries_as_in_one_progra
                 .to_json()
         };
         let together = both(call, run, run);
-        let reference = aerie_lowering::lower::merge(&merge_input::input(
-            &order,
-            &[&together[0], &together[1]],
-        ))
-        .unwrap_or_else(|why| panic!("{}: merge in one program: {}", call.name, why.reason));
+        let reference =
+            aerie_lowering::lower::merge(&merge_input::input(order, &[&together[0], &together[1]]))
+                .unwrap_or_else(|why| {
+                    panic!("{}: merge in one program: {}", call.name, why.reason)
+                });
         assert_eq!(
             merged.text, reference,
             "{}: the merge across the two loaded libraries differs",

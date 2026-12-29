@@ -123,17 +123,64 @@ fn calls_of(name: &str) -> Vec<Call> {
         .collect()
 }
 
+/// The host machine a fixture states: the instruction set and the widest vector set its texts are written for.
+#[derive(Clone, Copy)]
+pub struct Machine {
+    /// The instruction set, as the host's stated machine names it.
+    pub isa: &'static str,
+    /// The vector instruction set.
+    pub vector_isa: &'static str,
+}
+
+/// The machine every file states unless it runs a body [`on`] another.
+pub const NEON: Machine = Machine {
+    isa: "arm64",
+    vector_isa: "neon",
+};
+
+/// The machines a file that must not depend on the machine it runs on states in turn: the default and two x86 vector sets.
+pub const MACHINES: [Machine; 3] = [
+    NEON,
+    Machine {
+        isa: "x86_64",
+        vector_isa: "avx2",
+    },
+    Machine {
+        isa: "x86_64",
+        vector_isa: "avx512",
+    },
+];
+
+thread_local! {
+    /// The machine this thread's requests and facts state.
+    static STATED: std::cell::Cell<Machine> = const { std::cell::Cell::new(NEON) };
+}
+
+/// Runs `body` with every request and facts answer of this thread stating `machine`.
+pub fn on<T>(machine: Machine, body: impl FnOnce() -> T) -> T {
+    let before = STATED.replace(machine);
+    let out = body();
+    STATED.set(before);
+    out
+}
+
 /// The facts the library of `target` answers for the test's machine.
 fn facts_of(target: Target) -> String {
     facts_stating(target, None)
 }
 
-/// The caches of the test's host as its machine answer states them.
-fn host_caches() -> Vec<(String, Json)> {
+/// The caches and the instruction set of the test's host as its machine answer states them.
+fn host_record() -> Vec<(String, Json)> {
     vec![
         ("l1d_cache_bytes".to_string(), Json::Num("32768".into())),
         ("l2_cache_bytes".to_string(), Json::Num("1048576".into())),
         ("cache_source".to_string(), Json::Str("stated".into())),
+        // the instruction set the loaded libraries are told, the one the facts of the same machine state
+        ("arch".to_string(), Json::Str(STATED.get().isa.into())),
+        (
+            "vector_isa".to_string(),
+            Json::Str(STATED.get().vector_isa.into()),
+        ),
     ]
 }
 
@@ -152,8 +199,11 @@ fn facts_stating(target: Target, arch: Option<&str>) -> String {
                 ("cache_source".to_string(), Json::Str("stated".into())),
                 // the instruction set is stated, not probed: the sizes a host text checks its rows against follow the vector set,
                 // so a replay of the recorded texts is the same on every machine that runs it
-                ("isa".to_string(), Json::Str("arm64".into())),
-                ("vector_isa".to_string(), Json::Str("neon".into())),
+                ("isa".to_string(), Json::Str(STATED.get().isa.into())),
+                (
+                    "vector_isa".to_string(),
+                    Json::Str(STATED.get().vector_isa.into()),
+                ),
             ],
         ),
         Target::Device => (
@@ -209,7 +259,7 @@ fn members_of(call: &Call, target: Target) -> Vec<(String, Json)> {
     // the host's caches are stated in the machine answer, as a machine that states its own caches states them, so the host text's
     // tile rule is the same on every machine
     let stated = match target {
-        Target::Host => vec![("host".to_string(), Json::Obj(host_caches()))],
+        Target::Host => vec![("host".to_string(), Json::Obj(host_record()))],
         Target::Device => vec![],
     };
     members.push((
