@@ -76,7 +76,7 @@ fn holds_matrix(answer: &KernelAnswer, target: Target, n: usize) {
         return;
     }
     assert_eq!(held_sizes(answer), [], "{target:?} n = {n}");
-    let array = "Real* const hawk_fr";
+    let array = "alignas(64) Real hawk_fr";
     let framed = answer.units.iter().flat_map(|u| &u.texts).any(|t| {
         t.text
             .lines()

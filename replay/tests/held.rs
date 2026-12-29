@@ -521,7 +521,7 @@ fn a_host_unit_whose_values_stay_in_one_samples_run_records_no_plane_slot_or_hel
     assert_eq!(answer.units.len(), 1, "a whole unit is not split");
     assert_eq!(frame_records(&answer), (0, 0, 0));
     let text = &answer.units[0].texts[0].text;
-    assert!(text.contains("Real* const hawk_fr"), "{text}");
+    assert!(text.contains("alignas(64) Real hawk_fr"), "{text}");
     assert!(!text.contains("lut_hd"), "{text}");
 }
 
@@ -564,9 +564,12 @@ fn described_alone(answer: &KernelAnswer, key: &str) -> Json {
 /// The values the text keeps in arrays of the body's own frame and their bytes, counted from the declarations of the array.
 fn frame_arrays_of(text: &str) -> (usize, usize) {
     let mut found = (0, 0);
-    for line in text.lines().filter(|l| l.contains("Real* const hawk_fr")) {
+    for line in text
+        .lines()
+        .filter(|l| l.contains("alignas(64) Real hawk_fr"))
+    {
         let size: usize = line
-            .rsplit_once("Real[")
+            .split_once('[')
             .and_then(|(_, rest)| rest.split_once(']'))
             .and_then(|(n, _)| n.parse().ok())
             .expect("an array with its size");
@@ -758,7 +761,7 @@ fn every_host_target_of_a_unit_states_the_figure_its_text_exports() {
     let nodes = [A.into(), product(0, 0), product(1, 1), store(2)];
     let answer = lowered(&call("whole", &nodes, &[3], ("\"a\", \"out\"", "")));
     let exported = exported_scratch(&answer);
-    assert!(exported[0].is_some_and(|bytes| bytes > 0), "{exported:?}");
+    assert!(exported[0].is_some(), "{exported:?}");
     assert_eq!(scratch_facts(&answer), exported);
     assert_eq!(
         answer.units[0].texts[0].facts.host_scratch_bytes,

@@ -6,7 +6,7 @@
 #else
 #define M(member, ...) .member = __VA_ARGS__
 #endif
-static const struct eg_unit_fact u0_t0_f0 = {M(struct_size, sizeof(struct eg_unit_fact)), M(kind, EG_FACT_NUMBER), M(name, "host_scratch_bytes"), M(text, NULL), M(number, 512)};
+static const struct eg_unit_fact u0_t0_f0 = {M(struct_size, sizeof(struct eg_unit_fact)), M(kind, EG_FACT_NUMBER), M(name, "host_scratch_bytes"), M(text, NULL), M(number, 0)};
 static const struct eg_unit_fact* const u0_t0_facts[] = {&u0_t0_f0};
 static const struct eg_unit_target u0_t0 = {M(struct_size, sizeof(struct eg_unit_target)), M(n_folds, 0), M(n_realisations, 0), M(n_facts, 1), M(key, "host"), M(entry, "mix_auto_host"), M(box, NULL), M(steps_reverse, NULL), M(folds, NULL), M(realisations, NULL), M(facts, u0_t0_facts)};
 static const struct eg_unit_target* const u0_targets[] = {&u0_t0};
@@ -33,7 +33,7 @@ static const char* const u0_sample_labels[] = {NULL};
 static const int64_t u0_sample_extents[] = {-1};
 static const struct eg_unit_launch u0_launch = {M(struct_size, sizeof(struct eg_unit_launch)), M(n_sample_axes, 1), M(block, 0), M(active_map_slot, -1), M(active_count_slot, -1), M(index_map_slot, -1), M(index_count_slot, -1), M(n_plane_axes, 0), M(group, 1), M(sample_labels, u0_sample_labels), M(sample_extents, u0_sample_extents), M(plane_axes, NULL)};
 static const struct eg_unit_meta u0_meta = {M(struct_size, sizeof(struct eg_unit_meta)), M(flags, 0u), M(name, "mix_auto"), M(digest, {0x2b, 0x7b, 0x46, 0x99, 0x15, 0x91, 0x1c, 0x1d, 0x0f, 0x90, 0x66, 0xf8, 0x49, 0xf0, 0x2c, 0x6d, 0xfe, 0xf7, 0xa0, 0xc6, 0x9c, 0x65, 0x7f, 0x33, 0x0c, 0xac, 0xeb, 0x1e, 0xeb, 0xe1, 0x5d, 0xa3}), M(pattern, EG_PATTERN_PURE), M(precision, EG_PRECISION_FLOAT64), M(n_stages, 0), M(reserved1, 0), M(stages, NULL), M(body, &u0_body), M(launch, &u0_launch), M(finish, NULL), M(derived, NULL), M(gemm, NULL), M(fault_slot, -1), M(reserved2, 0), M(group, NULL), M(address_bytes, 4), M(n_targets, 1), M(targets, u0_targets)};
-static const struct eg_unit_fact u1_t0_f0 = {M(struct_size, sizeof(struct eg_unit_fact)), M(kind, EG_FACT_NUMBER), M(name, "host_scratch_bytes"), M(text, NULL), M(number, 512)};
+static const struct eg_unit_fact u1_t0_f0 = {M(struct_size, sizeof(struct eg_unit_fact)), M(kind, EG_FACT_NUMBER), M(name, "host_scratch_bytes"), M(text, NULL), M(number, 0)};
 static const struct eg_unit_fact* const u1_t0_facts[] = {&u1_t0_f0};
 static const struct eg_unit_target u1_t0 = {M(struct_size, sizeof(struct eg_unit_target)), M(n_folds, 0), M(n_realisations, 0), M(n_facts, 1), M(key, "host"), M(entry, "mix_auto__k0_host"), M(box, NULL), M(steps_reverse, NULL), M(folds, NULL), M(realisations, NULL), M(facts, u1_t0_facts)};
 static const struct eg_unit_target* const u1_targets[] = {&u1_t0};
@@ -55,7 +55,7 @@ static const char* const u1_sample_labels[] = {NULL};
 static const int64_t u1_sample_extents[] = {-1};
 static const struct eg_unit_launch u1_launch = {M(struct_size, sizeof(struct eg_unit_launch)), M(n_sample_axes, 1), M(block, 0), M(active_map_slot, -1), M(active_count_slot, -1), M(index_map_slot, -1), M(index_count_slot, -1), M(n_plane_axes, 0), M(group, 1), M(sample_labels, u1_sample_labels), M(sample_extents, u1_sample_extents), M(plane_axes, NULL)};
 static const struct eg_unit_meta u1_meta = {M(struct_size, sizeof(struct eg_unit_meta)), M(flags, 0u), M(name, "mix_auto__k0"), M(digest, {0x18, 0xe4, 0xa5, 0xfe, 0x40, 0x72, 0x73, 0xb1, 0xf8, 0x4e, 0xd6, 0xd8, 0x0b, 0x9d, 0xfb, 0x4a, 0x89, 0x1c, 0xbf, 0x54, 0x30, 0xe7, 0x67, 0xaf, 0x01, 0x94, 0xb3, 0xe6, 0x07, 0xf7, 0x0d, 0x9d}), M(pattern, EG_PATTERN_PURE), M(precision, EG_PRECISION_FLOAT64), M(n_stages, 0), M(reserved1, 0), M(stages, NULL), M(body, &u1_body), M(launch, &u1_launch), M(finish, NULL), M(derived, NULL), M(gemm, NULL), M(fault_slot, -1), M(reserved2, 0), M(group, NULL), M(address_bytes, 4), M(n_targets, 1), M(targets, u1_targets)};
-static const struct eg_unit_fact u2_t0_f0 = {M(struct_size, sizeof(struct eg_unit_fact)), M(kind, EG_FACT_NUMBER), M(name, "host_scratch_bytes"), M(text, NULL), M(number, 512)};
+static const struct eg_unit_fact u2_t0_f0 = {M(struct_size, sizeof(struct eg_unit_fact)), M(kind, EG_FACT_NUMBER), M(name, "host_scratch_bytes"), M(text, NULL), M(number, 0)};
 static const struct eg_unit_fact* const u2_t0_facts[] = {&u2_t0_f0};
 static const struct eg_unit_target u2_t0 = {M(struct_size, sizeof(struct eg_unit_target)), M(n_folds, 0), M(n_realisations, 0), M(n_facts, 1), M(key, "host"), M(entry, "mix_auto__k1_host"), M(box, NULL), M(steps_reverse, NULL), M(folds, NULL), M(realisations, NULL), M(facts, u2_t0_facts)};
 static const struct eg_unit_target* const u2_targets[] = {&u2_t0};
@@ -77,7 +77,7 @@ static const char* const u2_sample_labels[] = {NULL};
 static const int64_t u2_sample_extents[] = {-1};
 static const struct eg_unit_launch u2_launch = {M(struct_size, sizeof(struct eg_unit_launch)), M(n_sample_axes, 1), M(block, 0), M(active_map_slot, -1), M(active_count_slot, -1), M(index_map_slot, -1), M(index_count_slot, -1), M(n_plane_axes, 0), M(group, 1), M(sample_labels, u2_sample_labels), M(sample_extents, u2_sample_extents), M(plane_axes, NULL)};
 static const struct eg_unit_meta u2_meta = {M(struct_size, sizeof(struct eg_unit_meta)), M(flags, 0u), M(name, "mix_auto__k1"), M(digest, {0xb8, 0x46, 0xf6, 0xad, 0x99, 0xa6, 0x9d, 0x88, 0x6c, 0x89, 0x50, 0xa4, 0xc1, 0x92, 0xf9, 0x65, 0x97, 0xd9, 0xb6, 0xf7, 0xe2, 0x0b, 0x8a, 0xb3, 0x4c, 0xa9, 0xd2, 0x33, 0xcb, 0x90, 0x95, 0x4b}), M(pattern, EG_PATTERN_PURE), M(precision, EG_PRECISION_FLOAT64), M(n_stages, 0), M(reserved1, 0), M(stages, NULL), M(body, &u2_body), M(launch, &u2_launch), M(finish, NULL), M(derived, NULL), M(gemm, NULL), M(fault_slot, -1), M(reserved2, 0), M(group, NULL), M(address_bytes, 4), M(n_targets, 1), M(targets, u2_targets)};
-static const struct eg_unit_fact u3_t0_f0 = {M(struct_size, sizeof(struct eg_unit_fact)), M(kind, EG_FACT_NUMBER), M(name, "host_scratch_bytes"), M(text, NULL), M(number, 512)};
+static const struct eg_unit_fact u3_t0_f0 = {M(struct_size, sizeof(struct eg_unit_fact)), M(kind, EG_FACT_NUMBER), M(name, "host_scratch_bytes"), M(text, NULL), M(number, 0)};
 static const struct eg_unit_fact* const u3_t0_facts[] = {&u3_t0_f0};
 static const struct eg_unit_target u3_t0 = {M(struct_size, sizeof(struct eg_unit_target)), M(n_folds, 0), M(n_realisations, 0), M(n_facts, 1), M(key, "host"), M(entry, "mix_auto__k2_host"), M(box, NULL), M(steps_reverse, NULL), M(folds, NULL), M(realisations, NULL), M(facts, u3_t0_facts)};
 static const struct eg_unit_target* const u3_targets[] = {&u3_t0};

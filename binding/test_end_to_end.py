@@ -138,10 +138,13 @@ def run_scratch_kernel(o, c, lib, machine, folder, done):
     """Build a host kernel whose wide values live in the scratch the runtime hands each thread, load
     it and run it serially and on a team, and compare with the exact value.
 
-    `y = (outer(u, u) @ outer(u, u))[0, 0]` with `u` the 33 entries of the sample's `a`: every entry
-    of the product is 33 * a^4, a sum of equal terms of a small dyadic number, so any order of the
-    sum gives these bits. The unit states the figure its text exports and the runtime compares the
-    two at load, so the load row is the check that the relay is whole.
+    With `u` the 33 entries of the sample's `a`, `o = outer(u, u)`, `p1 = o @ o`, `p2 = p1 @ p1` and
+    `p3 = p2 @ p2`, the kernel is `y = p3[0, 0]`. Each product reads its operand twice, so the
+    function keeps four matrices of 33 x 33 doubles, more than the 32 KiB a function keeps in its
+    own frame. Every entry of a product is 33 times the square of its operand's entry, a sum of
+    equal terms of a small dyadic number (`a` is 0, 0.5 or 1), so any order of the sum gives these
+    bits. The unit states the figure its text exports and the runtime compares the two at load, so
+    the load row is the check that the relay is whole.
     """
     count = 8
     root = tempfile.mkdtemp(prefix="aerie_scratch_")
@@ -156,10 +159,12 @@ def run_scratch_kernel(o, c, lib, machine, folder, done):
             f"n|{column}",
             "n|Op|f64|(33, 33)|None|(#1, #1)|(('kind', 'outer'), ('literal', None))",
             "n|Op|f64|(33, 33)|None|(#2, #2)|(('kind', 'mm'), ('literal', None))",
-            "n|Op|f64|()|None|(#3,)|(('kind', 'component'), ('literal', (0, 0)))",
-            "n|Assign|f64|()|None|(#4,)|"
+            "n|Op|f64|(33, 33)|None|(#3, #3)|(('kind', 'mm'), ('literal', None))",
+            "n|Op|f64|(33, 33)|None|(#4, #4)|(('kind', 'mm'), ('literal', None))",
+            "n|Op|f64|()|None|(#5,)|(('kind', 'component'), ('literal', (0, 0)))",
+            "n|Assign|f64|()|None|(#6,)|"
             "(('kind', 'assign'), ('role', 'mutable'), ('name', 'y'), ('axes', ()))",
-            "root|#5",
+            "root|#7",
             "",
         ]
     )
@@ -169,13 +174,13 @@ def run_scratch_kernel(o, c, lib, machine, folder, done):
         "machine": machine,
         "exports_block": False,
         "planes": ["a", "y"],
-        "body": {"Plain": {"name": "scratch_rows", "sinks": [5], "declared": [], "exempt": []}},
+        "body": {"Plain": {"name": "scratch_rows", "sinks": [7], "declared": [], "exempt": []}},
     }
     answer = json.loads(c.backend_lower(lib, dump, "", json.dumps(request)))
     (unit,) = answer["units"]
     facts = {f["name"]: f.get("value") for f in unit["meta"]["targets"][0]["facts"]}
     stated = facts.get("host_scratch_bytes")
-    assert stated is not None and stated > 0, facts
+    assert stated is not None and stated > 32768, facts
     assert set(facts) == {"host_scratch_bytes"}, facts
     roster = c.backend_roster(json.dumps([folder]))
     plan = json.loads(c.backend_plan(roster, json.dumps(["host"])))
@@ -187,14 +192,22 @@ def run_scratch_kernel(o, c, lib, machine, folder, done):
     library = json.loads(
         c.backend_link(lib, json.dumps(builds), json.dumps([merged]), f"libscratch.{ext}", root)
     )["library"]
+    entry = unit["meta"]["targets"][0]["entry"]
+    exported_bytes = ctypes.c_uint64.in_dll(ctypes.CDLL(library), f"{entry}_scratch_bytes").value
+    assert exported_bytes == stated, (exported_bytes, stated)
     door = o.Door(lib)
     loaded = door.unit_load(library, unit["meta"]["name"], bytes.fromhex(unit["meta"]["digest"]))
     names = [slot["name"] for slot in unit["meta"]["body"]["slots"]]
-    wanted = [33 * (0.5 * i) ** 4 for i in range(count)]
+    inputs = [0.5 * (i % 3) for i in range(count)]
+
+    def product(entry):
+        return 33 * entry * entry
+
+    wanted = [product(product(product(a * a))) for a in inputs]
     for structure in (o.EG_STRUCTURE_HOST_SERIAL, o.EG_STRUCTURE_HOST_TEAM):
         planes = [door.plane_new([count], 2, 64, flags=o.EG_PLANE_ZERO) for _ in names]
         views = {n: door.plane_dlpack(p, (1, 0)) for n, p in zip(names, planes)}
-        samples(views["a"], count)[:] = [0.5 * i for i in range(count)]
+        samples(views["a"], count)[:] = inputs
         run = door.plan_new(loaded, structure, o.EG_REDUCE_COMPENSATED, count)
         door.bind(run, list(range(len(names))), planes)
         door.launch(run)
