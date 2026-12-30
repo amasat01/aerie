@@ -49,6 +49,32 @@ fn planted(from: &str, to: &str) -> String {
     text.replacen(from, to, 1)
 }
 
+/// The header with the declaration lines `first` and `second` of the struct `name` swapped. The
+/// members are found by their declarations alone, so the text between them is free to change.
+fn swapped(name: &str, first: &str, second: &str) -> String {
+    let text = header();
+    let end = text
+        .find(&format!("}} {name};"))
+        .unwrap_or_else(|| panic!("the header closes {name}"));
+    let start = text[..end]
+        .rfind("typedef struct {")
+        .unwrap_or_else(|| panic!("the header opens {name}"));
+    let body = &text[start..end];
+    for member in [first, second] {
+        assert_eq!(
+            body.matches(member).count(),
+            1,
+            "{name} declares it once: {member}"
+        );
+    }
+    let hold = "\u{0}";
+    let body = body
+        .replacen(first, hold, 1)
+        .replacen(second, first, 1)
+        .replacen(hold, second, 1);
+    format!("{}{body}{}", &text[..start], &text[end..])
+}
+
 /// The door number the checked-in header defines.
 fn door_number() -> String {
     let header = header();
@@ -125,16 +151,22 @@ fn a_table_member_given_another_argument_turns_check_8_red() {
 
 #[test]
 fn two_view_members_reordered_turn_check_8_red() {
-    let view = "    const char* code;\n    const char* text;\n    size_t len;\n    size_t part_lens[4];\n    int32_t status;";
-    let reordered = "    const char* text;\n    const char* code;\n    size_t len;\n    size_t part_lens[4];\n    int32_t status;";
-    red_on_layout("reordered_view", &planted(view, reordered));
+    let reordered = swapped(
+        "ob_view",
+        "    const char* code;\n",
+        "    const char* text;\n",
+    );
+    red_on_layout("reordered_view", &reordered);
 }
 
 #[test]
 fn two_reply_members_reordered_turn_check_8_red() {
-    let reply = "    size_t part_lens[4];\n    void* keep;";
-    let reordered = "    void* keep;\n    size_t part_lens[4];";
-    red_on_layout("reordered_reply", &planted(reply, reordered));
+    let reordered = swapped(
+        "ob_reply",
+        "    size_t part_lens[4];\n",
+        "    void* keep;\n",
+    );
+    red_on_layout("reordered_reply", &reordered);
 }
 
 #[test]
