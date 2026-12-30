@@ -18,8 +18,8 @@ pub(crate) const NO_COMPILER: &str = "none || no compiler found || none";
 const STACK_USAGE_FLAG: &str = "-fstack-usage";
 
 /// Builds one host unit: `{"name", "key"?, "text", "machine", "defines"?}` in; the toolkit's answer out with what a caller publishes
-/// and links from it: `unit` and `target` (the ask's `name` and `key`), `figures` (`frame_bytes`, the largest frame of the unit's
-/// functions, which the link states on the unit's host target record), `artifact` (the object's file name), `source` (the source's), `format`, `seconds`, `files` (name to path) and
+/// and links from it: `unit` and `target` (the ask's `name` and `key`), `figures` (`stack_bytes`, the sum of the frames of the
+/// unit's functions, which the link states on the unit's host target record), `artifact` (the object's file name), `source` (the source's), `format`, `seconds`, `files` (name to path) and
 /// `link_recipe`, the opaque instructions the link needs (the compile of the set, its link, the machine and the defines the unit was
 /// compiled with), which the caller hands back untouched in `parts`.
 ///

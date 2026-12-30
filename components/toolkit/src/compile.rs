@@ -569,7 +569,13 @@ impl Toolkit {
             )
         })?;
         let mut members = read.obj().to_vec();
-        for (figure, value) in self.figures(Some(grammar), &text, &[])?.obj() {
+        let figures = self.figures(Some(grammar), &text, &[]).map_err(|why| {
+            Refusal::new(
+                why.kind,
+                format!("compile of {:?}: {file}: {}", job.name, why.message),
+            )
+        })?;
+        for (figure, value) in figures.obj() {
             if members.iter().any(|(held, _)| held == figure) {
                 return Err(Refusal::bad(format!(
                     "the figure {figure:?} of {:?} is read both from the tool's output and from {file}",

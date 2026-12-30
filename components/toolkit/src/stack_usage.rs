@@ -1,5 +1,6 @@
-//! The reading of a compiler's stack-usage report (the `.su` file `-fstack-usage` writes) into the frame figures of the
-//! object it describes: the largest frame a compiler could bound, and the functions whose frame it could not.
+//! The reading of a compiler's stack-usage report (the `.su` file `-fstack-usage` writes) into the stack figures of the
+//! object it describes: the sum of the frames of all its functions, and the functions whose frame the compiler could not bound.
+//! The sum bounds the stack any call path through the object takes when no function of it calls itself.
 use crate::wire;
 use codec::json::J;
 
@@ -53,25 +54,34 @@ pub fn frames(report: &str) -> Vec<Result<Frame, String>> {
         .collect()
 }
 
-/// The grammar `stack_usage` over the text of a report (the image is not read): `{"frame_bytes": <the largest figure of every
-/// static and dynamic,bounded line, 0 for none>, "dynamic": [<the function of every line whose frame has no bound>]}`. A line of
-/// another shape bounds nothing and is listed in `dynamic` as written.
-#[must_use]
-pub fn grammar(text: &str, _image: &[u8]) -> J {
-    let (mut largest, mut unbounded) = (0, vec![]);
-    for frame in frames(text) {
-        match frame {
-            Ok(frame) if BOUNDED_KINDS.contains(&frame.kind.as_str()) => {
-                largest = largest.max(frame.bytes);
-            }
-            Ok(frame) => unbounded.push(frame.function),
-            Err(line) => unbounded.push(line),
+/// The grammar `stack_usage` over the text of a report (the image is not read): `{"stack_bytes": <the sum of the figure of every
+/// line>, "dynamic": [<the function of every line whose frame has no bound>]}`.
+///
+/// # Errors
+/// Refuses, rather than read as a smaller stack, a report it cannot trust: a line whose frame is not a number of bytes, named as
+/// written, and a report that names no function. Every report it reads is of a compile of a unit with an entry, so a report
+/// without a line is one the compile did not write in full.
+pub fn grammar(text: &str, _image: &[u8]) -> Result<J, String> {
+    let (mut sum, mut unbounded) = (0u64, vec![]);
+    let read = frames(text);
+    if read.is_empty() {
+        return Err(
+            "the report names no function, and a compiled unit holds its entry at least".into(),
+        );
+    }
+    for frame in read {
+        let frame = frame.map_err(|line| format!("the line {line:?} states no frame in bytes"))?;
+        sum = sum
+            .checked_add(frame.bytes)
+            .ok_or_else(|| format!("the frames of the report pass {} bytes", u64::MAX))?;
+        if !BOUNDED_KINDS.contains(&frame.kind.as_str()) {
+            unbounded.push(frame.function);
         }
     }
-    wire::obj(vec![
-        ("frame_bytes", wire::n(largest)),
+    Ok(wire::obj(vec![
+        ("stack_bytes", wire::n(sum)),
         ("dynamic", wire::strs(&unbounded)),
-    ])
+    ]))
 }
 
 #[cfg(test)]
@@ -100,15 +110,25 @@ mod tests {
     }
 
     #[test]
-    fn the_figure_is_the_largest_bounded_frame_and_an_unbounded_or_unread_line_is_listed() {
-        let report = format!("{SIGNATURE_LINE}\nk.cpp:3:1:small\t64\tstatic\nk.cpp:9:1:grows\t48\tdynamic\n\nnot a frame\n");
-        assert_eq!(
-            wire::render(&grammar(&report, &[])),
-            r#"{"frame_bytes":50848,"dynamic":["grows","not a frame"]}"#
+    fn the_figure_is_the_sum_of_every_frame_and_an_unbounded_line_is_listed() {
+        let report = format!(
+            "{SIGNATURE_LINE}\nk.cpp:3:1:small\t64\tstatic\nk.cpp:9:1:grows\t48\tdynamic\n\n"
         );
         assert_eq!(
-            wire::render(&grammar("", &[])),
-            r#"{"frame_bytes":0,"dynamic":[]}"#
+            grammar(&report, &[]).map(|j| wire::render(&j)),
+            Ok(r#"{"stack_bytes":50960,"dynamic":["grows"]}"#.to_string())
         );
+    }
+
+    #[test]
+    fn a_line_of_another_shape_or_an_empty_report_is_refused_and_never_read_as_no_stack() {
+        let report = format!("{SIGNATURE_LINE}\nnot a frame\n");
+        assert_eq!(
+            grammar(&report, &[]),
+            Err(r#"the line "not a frame" states no frame in bytes"#.to_string())
+        );
+        assert!(grammar(" \n", &[])
+            .unwrap_err()
+            .starts_with("the report names no function"));
     }
 }

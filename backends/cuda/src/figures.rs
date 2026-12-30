@@ -8,16 +8,6 @@ use toolkit::wire;
 /// The figures a kernel's lines state, in the order they are reported.
 const FIELDS: [&str; 4] = ["regs", "stack_B", "spill_store_B", "spill_load_B"];
 
-/// The grammar `ptxas_info` as the toolkit registers it: read from the tool's report; the image is not read.
-pub(crate) fn ptxas_info_grammar(report: &str, _image: &[u8]) -> J {
-    ptxas_info(report)
-}
-
-/// The grammar `image_resources` as the toolkit registers it: read from the image; the tool's text is not read.
-pub(crate) fn image_resources_grammar(_text: &str, image: &[u8]) -> J {
-    image_resources(image)
-}
-
 /// The record type of a `.nv.info` entry that states a kernel's register count.
 const ATTR_REGCOUNT: u8 = 0x2F;
 /// The record type of a `.nv.info` entry that states a kernel's frame size.
@@ -85,7 +75,7 @@ fn sections(image: &[u8]) -> Option<Vec<Section>> {
 /// of its `.nv.info` section, each keyed by the symbol index of the kernel. The spill figures are not in the image (null). An
 /// image that is not ELF, or malformed, states nothing.
 #[must_use]
-fn image_resources(image: &[u8]) -> J {
+pub(crate) fn image_resources(image: &[u8]) -> J {
     resources(image).map_or_else(|| wire::obj(vec![]), |found| J::Obj(found.into()))
 }
 
@@ -148,7 +138,7 @@ fn before(line: &str, unit: &str) -> Option<u64> {
 
 /// `{kernel: {regs, stack_B, spill_store_B, spill_load_B}}` from the `ptxas info` lines of a report; a kernel compiled for several
 /// architectures keeps the largest of each figure.
-fn ptxas_info(report: &str) -> J {
+pub(crate) fn ptxas_info(report: &str) -> J {
     let mut kernels: Vec<(String, [u64; 4])> = vec![];
     let mut current: Option<usize> = None;
     for line in report.lines() {

@@ -52,7 +52,10 @@ pub fn register(toolkit: Toolkit) -> Toolkit {
         .with_library(IDENTITY)
         .with_identity(identity::machine_identity)
         .with_probe(host::SECTION, host::probe)
-        .with_grammar("gcc_family", compiler_family::gcc_family_grammar)
+        // read from the tool's output; no image is read, and every output is read
+        .with_grammar("gcc_family", |macros, _| {
+            Ok(compiler_family::gcc_family(macros))
+        })
         .with_grammar("stack_usage", toolkit::stack_usage::grammar)
 }
 

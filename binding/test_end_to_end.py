@@ -136,10 +136,13 @@ def run_through_runtime(o, lib, library, unit):
 
 
 # The stack a thread is asked to have for the refused launch. A system grants a few kilobytes more
-# (143,360 bytes on macOS), so the unit's need is kept 64 KiB past the size asked.
+# (143,360 bytes on macOS) and may hand a thread a reused stack up to four times the size asked,
+# so the row asks the unit's measured need to pass four times this by the runtime's own reserve.
 SMALL_THREAD = 128 * 1024
-# The steps of the chain: an unoptimised build holds their values of 4,100 doubles in its frame,
-# which makes the measured frame large (168,192 bytes with clang 23 on macOS).
+# The stack the runtime keeps beside the unit's own on the calling thread.
+RESERVE = 65536
+# The steps of the chain: an unoptimised build keeps their values of 4,100 doubles in frames,
+# which makes the measured stack large.
 CHAIN_STEPS = 6
 
 
@@ -167,16 +170,16 @@ def chain_value(x):
     return x
 
 
-def run_large_frame_on_a_small_thread(o, c, lib, folder, done):
-    """Launch a unit with a large measured frame from a thread too small for it, then from main.
+def run_large_stack_on_a_small_thread(o, c, lib, folder, done):
+    """Launch a unit with a large measured stack from a thread too small for it, then from main.
 
-    The unoptimised build of the chain keeps its steps in its frame; the build answer measures it,
-    the link states it, and the runtime keeps 64 KiB beside it: from a thread asked for 128 KiB the
-    launch is refused with the runtime's words naming the unit, what it needs and what is left,
-    and nothing ran; from the main thread it runs to the exact values.
+    The unoptimised build of the chain keeps its steps in frames; the build answer measures the
+    sum of its frames, the link states it, and the runtime keeps its reserve beside it: from a
+    thread asked for 128 KiB the launch is refused with the runtime's words naming the unit, what
+    it needs and what is left, and nothing ran; from the main thread it runs to the exact values.
     """
     count = 4
-    root = tempfile.mkdtemp(prefix="aerie_frame_")
+    root = tempfile.mkdtemp(prefix="aerie_stack_")
     ask = {"target": "host", "options": {}, "opt_level": "O0", "root": root}
     machine = json.loads(c.backend_machine(lib, json.dumps(ask)))
     request = {
@@ -195,11 +198,15 @@ def run_large_frame_on_a_small_thread(o, c, lib, folder, done):
     name = unit["meta"]["name"]
     asked = {"name": name, "key": "host", "text": text, "machine": json.dumps(machine)}
     built = json.loads(c.backend_build(lib, json.dumps(asked), root))
-    needed = built["figures"]["frame_bytes"] + 65536
-    assert needed >= SMALL_THREAD + 65536, (built["figures"], SMALL_THREAD)
+    measured = built["figures"]["stack_bytes"]
+    needed = measured + RESERVE
+    # the margin is computed from the measurement: the need passes the largest stack a thread
+    # asked for SMALL_THREAD may be handed, with the reserve to spare
+    margin = needed - 4 * SMALL_THREAD
+    assert margin >= RESERVE, (built["figures"], needed, margin)
     ext = "dylib" if sys.platform == "darwin" else "so"
     library = json.loads(
-        c.backend_link(lib, json.dumps([built]), json.dumps([answer]), f"libframe.{ext}", root)
+        c.backend_link(lib, json.dumps([built]), json.dumps([answer]), f"libstack.{ext}", root)
     )["library"]
     door = o.Door(lib)
     loaded = door.unit_load(library, name, bytes.fromhex(unit["meta"]["digest"]))
@@ -228,14 +235,16 @@ def run_large_frame_on_a_small_thread(o, c, lib, folder, done):
     (words,) = caught
     head = f"{name}: its host functions need {needed} bytes of stack and this thread has "
     assert words.startswith(head), (words, head)
+    assert words.endswith(" left; launch it from a thread with more stack"), words
     left = int(words[len(head) :].split(" ", 1)[0])
     assert left < needed, (left, needed)
     assert list(y) == [-1.0] * count, list(y)
     door.launch(plan)
     assert list(y) == [chain_value(x) for x in last], list(y)
     done.append(
-        f"end to end: a unit whose unoptimised frame measures {needed - 65536} bytes is refused "
-        f"from a {SMALL_THREAD // 1024} KiB thread ({needed} needed, {left} left) and nothing ran; "
+        f"end to end: a unit whose unoptimised stack measures {measured} bytes is refused "
+        f"from a {SMALL_THREAD // 1024} KiB thread ({needed} needed, {left} left, {margin} past "
+        "four times the thread) and nothing ran; "
         "from the main thread it runs to the exact values"
     )
 
@@ -718,7 +727,7 @@ def run(done, not_run, o, raises, folders, make_nodes):
         keys.add(built["key"])
         again = json.loads(c.backend_build(lib, asked, root))
         assert again["hit"] is True and again["key"] == built["key"], "a second build ran a tool"
-        assert again["figures"] == built["figures"] and built["figures"]["frame_bytes"] >= 0, built
+        assert again["figures"] == built["figures"] and built["figures"]["stack_bytes"] >= 0, built
         parts.append(built)
         metas.append(unit["meta"])
     done.append("end to end: build compiled each unit once and answered a hit the second time")
@@ -743,7 +752,7 @@ def run(done, not_run, o, raises, folders, make_nodes):
     run_through_runtime(o, lib, library, units[0])
     run_over_caller_map(o, c, lib, machine, make_nodes, os.path.dirname(path), done)
     run_scratch_kernel(o, c, lib, machine, os.path.dirname(path), done)
-    run_large_frame_on_a_small_thread(o, c, lib, os.path.dirname(path), done)
+    run_large_stack_on_a_small_thread(o, c, lib, os.path.dirname(path), done)
     done.append("end to end: the linked unit runs through the cpu library's runtime: y = a + b")
     check_published_corpus_kernel(c, lib, os.path.dirname(path), machine, work, root, done)
     stats = json.loads(c.backend_state(lib, root))

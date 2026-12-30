@@ -49,8 +49,11 @@ pub fn register(toolkit: Toolkit) -> Toolkit {
     toolkit
         .with_library(IDENTITY)
         .with_probe(device::SECTION, device::probe)
-        .with_grammar("ptxas_info", figures::ptxas_info_grammar)
-        .with_grammar("image_resources", figures::image_resources_grammar)
+        // `ptxas_info` reads the tool's report and not the image, `image_resources` the image and not the text; both read every input
+        .with_grammar("ptxas_info", |report, _| Ok(figures::ptxas_info(report)))
+        .with_grammar("image_resources", |_, image| {
+            Ok(figures::image_resources(image))
+        })
 }
 
 /// The backend of this library.

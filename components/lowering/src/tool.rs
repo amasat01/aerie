@@ -300,27 +300,57 @@ pub fn build<B: Backend>(
     backend.build_unit(&req, &machine, root)
 }
 
-/// The fact of a host target record that states the largest frame of the unit's compiled host functions, which the runtime
-/// compares with the stack of the thread that runs it.
-const HOST_FRAME_BYTES: &str = "host_frame_bytes";
-/// The fact every host target record states (the scratch each host thread holds for the unit): the records that need a frame.
+/// The fact of a host target record that states the sum of the frames of the unit's compiled host functions, which bounds the
+/// stack any call path through them takes; the runtime compares it with the stack of the thread that runs the unit.
+const HOST_STACK_BYTES: &str = "host_stack_bytes";
+/// The fact every host target record states (the scratch each host thread holds for the unit): the records that need a stack.
 const HOST_SCRATCH_BYTES: &str = "host_scratch_bytes";
 
-/// The frame each build answer of `parts` measured: `(unit, target, bytes)` of every answer whose `figures` state `frame_bytes`.
-fn measured_frames(parts: &Json) -> Vec<(&str, &str, i64)> {
-    let mut frames = vec![];
+/// One build answer's measurement: the unit and target it compiled and the stack it states.
+struct Measured<'a> {
+    /// The unit the answer compiled.
+    unit: &'a str,
+    /// The target it compiled the unit for.
+    target: &'a str,
+    /// The stack the answer states, in bytes.
+    bytes: i64,
+}
+
+/// The stack each build answer of `parts` measured: every answer whose `figures` state `stack_bytes`, with its `unit` and
+/// `target`. An answer of another kind (a device image) states none and is not one.
+///
+/// # Errors
+/// Refuses a stack that is not a whole number of bytes or is negative, an answer without its unit or target, and two answers for
+/// one unit and target.
+fn measured_stacks(parts: &Json) -> Result<Vec<Measured<'_>>, toolkit::Refusal> {
+    let mut found: Vec<Measured<'_>> = vec![];
     for part in parts.arr() {
-        let bytes = part
-            .get("figures")
-            .and_then(|f| f.get("frame_bytes"))
-            .and_then(Json::int);
-        if let (Some(unit), Some(target), Some(bytes)) =
-            (text(part, "unit"), text(part, "target"), bytes)
-        {
-            frames.push((unit, target, bytes));
+        let Some(figure) = part.get("figures").and_then(|f| f.get("stack_bytes")) else {
+            continue;
+        };
+        let (Some(unit), Some(target)) = (text(part, "unit"), text(part, "target")) else {
+            return Err(refuse(
+                "link: a build answer states a stack and not the unit and target it compiled; link the answers the build gave",
+            ));
+        };
+        let bytes = figure.int().filter(|bytes| *bytes >= 0).ok_or_else(|| {
+            refuse(format!(
+                "link: the build answer of the unit {unit:?} for the target {target:?} states a stack of {} bytes; a stack is a whole number of bytes, 0 or more",
+                figure.to_text()
+            ))
+        })?;
+        if found.iter().any(|m| m.unit == unit && m.target == target) {
+            return Err(refuse(format!(
+                "link: two build answers state the stack of the unit {unit:?} for the target {target:?}; link one answer per unit and target"
+            )));
         }
+        found.push(Measured {
+            unit,
+            target,
+            bytes,
+        });
     }
-    frames
+    Ok(found)
 }
 
 /// The member `key` of the object `j`, to change it.
@@ -331,16 +361,18 @@ fn member_mut<'a>(j: &'a mut Json, key: &str) -> Option<&'a mut Json> {
     }
 }
 
-/// The merged `answers` of a set (a JSON list) with `host_frame_bytes` written on every host target record of every unit: the
-/// `frame_bytes` the build answer of `parts` that compiled that unit for that target measured. A host target record is one that
+/// The merged `answers` of a set (a JSON list) with `host_stack_bytes` written on every host target record of every unit: the
+/// `stack_bytes` the build answer of `parts` that compiled that unit for that target measured. A host target record is one that
 /// states `host_scratch_bytes`; the facts stay sorted by name. The set's text is written from what this answers, so the fact is
 /// inside the library and a stored library read back states it.
 ///
 /// # Errors
-/// Refuses answers or parts that are not JSON, and a host target record for which no build answer states a frame.
-pub fn with_host_frames(parts: &str, answers: &str) -> Result<String, toolkit::Refusal> {
+/// Refuses answers or parts that are not JSON, a measurement [`measured_stacks`] refuses, a host target record for which no build
+/// answer states a stack, and a build answer for a unit or target of which the set holds no host target record.
+pub fn with_host_stacks(parts: &str, answers: &str) -> Result<String, toolkit::Refusal> {
     let parts = parse("the parts", parts)?;
-    let frames = measured_frames(&parts);
+    let measured = measured_stacks(&parts)?;
+    let mut used = vec![false; measured.len()];
     let mut answers = parse("the answers", answers)?;
     let Json::Arr(list) = &mut answers else {
         return Err(refuse("link: the answers are not a list"));
@@ -368,23 +400,32 @@ pub fn with_host_frames(parts: &str, answers: &str) -> Result<String, toolkit::R
                 {
                     continue;
                 }
-                let Some(&(_, _, bytes)) = frames.iter().find(|(u, t, _)| *u == name && *t == key)
+                let Some(at) = measured
+                    .iter()
+                    .position(|m| m.unit == name && m.target == key)
                 else {
                     return Err(refuse(format!(
-                        "link: the unit {name:?} has a host target {key:?} and no build answer states the frame of its host functions; build the unit for that target and link its answer"
+                        "link: the unit {name:?} has a host target {key:?} and no build answer states its stack; build the unit for that target and link its answer"
                     )));
                 };
-                let at = facts
-                    .partition_point(|f| text(f, "name").unwrap_or_default() < HOST_FRAME_BYTES);
+                used[at] = true;
+                let place = facts
+                    .partition_point(|f| text(f, "name").unwrap_or_default() < HOST_STACK_BYTES);
                 facts.insert(
-                    at,
+                    place,
                     Json::Obj(vec![
-                        ("name".into(), Json::Str(HOST_FRAME_BYTES.into())),
-                        ("value".into(), Json::Num(bytes.to_string())),
+                        ("name".into(), Json::Str(HOST_STACK_BYTES.into())),
+                        ("value".into(), Json::Num(measured[at].bytes.to_string())),
                     ]),
                 );
             }
         }
+    }
+    if let Some(stranger) = measured.iter().zip(&used).find(|(_, used)| !**used) {
+        let Measured { unit, target, .. } = stranger.0;
+        return Err(refuse(format!(
+            "link: a build answer states the stack of the unit {unit:?} for the target {target:?}, which the set holds no host record of; link the answers of this set's units"
+        )));
     }
     Ok(answers.to_text())
 }

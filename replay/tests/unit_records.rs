@@ -747,14 +747,14 @@ fn the_meta_the_binding_loads_is_the_one_the_lowering_writes_for_its_dispatch_gr
         .iter()
         .map(|unit| {
             format!(
-                r#"{{"unit": {:?}, "target": "host", "figures": {{"frame_bytes": 0}}}}"#,
+                r#"{{"unit": {:?}, "target": "host", "figures": {{"stack_bytes": 0}}}}"#,
                 unit.meta.name
             )
         })
         .collect();
     let answers = format!("[{}]", lowered.to_json());
     let folded =
-        aerie_lowering::tool::with_host_frames(&format!("[{}]", built.join(",")), &answers)
+        aerie_lowering::tool::with_host_stacks(&format!("[{}]", built.join(",")), &answers)
             .unwrap();
     let folded = codec::json::parse(&folded).unwrap();
     let units = folded.arr()[0].get("units").unwrap().arr();

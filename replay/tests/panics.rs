@@ -120,7 +120,7 @@ fn a_panic_in_any_entry_that_serves_a_backend_answers_the_panic_status_naming_th
         .filter(|unit| !unit.texts.is_empty())
         .map(|unit| {
             format!(
-                r#"{{"unit": {:?}, "target": "host", "figures": {{"frame_bytes": 0}}}}"#,
+                r#"{{"unit": {:?}, "target": "host", "figures": {{"stack_bytes": 0}}}}"#,
                 unit.meta.name
             )
         })

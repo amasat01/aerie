@@ -6,8 +6,9 @@ use crate::refusal::Done;
 use crate::runtime::Runtime;
 use codec::json::J;
 
-/// A reading of text (a tool's output) or of an image's bytes into a record; the grammar decides which of the two it reads.
-pub type Grammar = fn(text: &str, image: &[u8]) -> J;
+/// A reading of text (a tool's output) or of an image's bytes into a record; the grammar decides which of the two it reads, and
+/// refuses with its reason a text or an image it cannot trust.
+pub type Grammar = fn(text: &str, image: &[u8]) -> Result<J, String>;
 
 /// What a probe is given: the member of the tool table named like the probe (when the table has one), the machine ask, the
 /// environment, the tools found, and the runtime compile library when one stands in for a tool.

@@ -3,14 +3,9 @@
 use codec::json::J;
 use toolkit::wire;
 
-/// The grammar as the toolkit registers it: read from the tool's output; no image is read.
-pub(crate) fn gcc_family_grammar(macros: &str, _image: &[u8]) -> J {
-    gcc_family(macros)
-}
-
 /// `{"gcc": bool, "gcc_release": "major.minor" | null}` from the output of `-dM -E`: GCC proper defines `__GNUC__` and not
 /// `__clang__`.
-fn gcc_family(macros: &str) -> J {
+pub(crate) fn gcc_family(macros: &str) -> J {
     let value = |name: &str| {
         macros.lines().find_map(|l| {
             let mut w = l.split_whitespace();

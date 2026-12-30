@@ -117,7 +117,12 @@ impl Toolkit {
             return Ok(wire::obj(vec![]));
         };
         match self.grammars.iter().find(|(known, _)| *known == name) {
-            Some((_, grammar)) => Ok(grammar(text, image)),
+            Some((_, grammar)) => grammar(text, image).map_err(|reason| {
+                Refusal::new(
+                    Kind::ToolFailed,
+                    format!("figures grammar {name:?} cannot trust what it read: {reason}"),
+                )
+            }),
             None => Err(Refusal::bad(format!(
                 "figures grammar {name:?} is not one of: {}",
                 names(&self.grammars)
@@ -545,9 +550,6 @@ mod tests {
 
     #[test]
     fn a_grammar_nobody_registered_is_refused_naming_the_registered_ones() {
-        fn nothing(_: &str, _: &[u8]) -> J {
-            wire::obj(vec![])
-        }
         let toolkit = Toolkit::new(
             r#"{"passed_variables":["PATH"],"tools":{}}"#,
             &[],
@@ -555,7 +557,7 @@ mod tests {
         )
         .unwrap()
         .with_library("the library under test")
-        .with_grammar("known", nothing);
+        .with_grammar("known", |_, _| Ok(wire::obj(vec![])));
         assert_eq!(wire::render(&toolkit.figures(None, "", &[]).unwrap()), "{}");
         assert!(toolkit.figures(Some("known"), "", &[]).is_ok());
         let why = toolkit.figures(Some("nope"), "", &[]).unwrap_err();

@@ -522,7 +522,11 @@ fn read_probe(probe: &J, output: Option<&str>, grammars: &[(&str, Grammar)]) -> 
                     names(grammars)
                 )));
             };
-            grammar(out, &[])
+            grammar(out, &[]).map_err(|reason| {
+                Refusal::bad(format!(
+                    "probe: the grammar {other:?} cannot trust the output: {reason}"
+                ))
+            })?
         }
     })
 }

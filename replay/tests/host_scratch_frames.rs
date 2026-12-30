@@ -1,7 +1,7 @@
 //! The host text of the ordered-sum shape, the one whose working rows once sat on the thread's stack, is compiled for this machine
 //! and every function of its object keeps a frame with a bound, and a small one: the rows live in the scratch the runtime hands in, so the
 //! entry and the whole chain of frames stay inside what the smallest platform thread leaves a body. Built by the host library, each
-//! unit's build answer measures its largest frame and the set of the library states it on the unit's host target record.
+//! unit's build answer measures the sum of its frames and the set of the library states it on the unit's host target record.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -136,9 +136,9 @@ fn host_machine(root: &Path, level: &str) -> Option<String> {
     }
 }
 
-/// The largest frame of the stack-usage report the compile of `built` (a build answer) writes when it is run again by hand in
-/// `dir`: the second column of every line, read without the library's grammar.
-fn largest_frame_compiled_again(built: &J, dir: &Path) -> u64 {
+/// The sum of the frames of the stack-usage report the compile of `built` (a build answer) writes when it is run again by hand
+/// in `dir`: the second column of every line, read without the library's grammar.
+fn stack_compiled_again(built: &J, dir: &Path) -> u64 {
     let source = built
         .get("files")
         .and_then(|f| f.get(built.get("source")?.str()?))
@@ -174,8 +174,7 @@ fn largest_frame_compiled_again(built: &J, dir: &Path) -> u64 {
     report
         .lines()
         .map(|line| line.split('\t').nth(1).unwrap().parse::<u64>().unwrap())
-        .max()
-        .unwrap_or(0)
+        .sum()
 }
 
 /// The set text of the merged `answers` (a JSON list), as the link writes it.
@@ -199,11 +198,11 @@ fn set_text_of(answers: &str) -> String {
     aerie_lowering::lower::set_text(&input).unwrap()
 }
 
-/// The set of a library of the ordered-sum call states on each host unit's target record the largest frame of that unit's own
-/// stack-usage report (the compile run again by hand is the reference), the same after the build is served from the store; a
-/// link without the unit's build answer is refused by name; the unoptimised build states the larger frame.
+/// The set of a library of the ordered-sum call states on each host unit's target record the sum of the frames of that unit's
+/// own stack-usage report (the compile run again by hand is the reference), the same after the build is served from the store;
+/// a link without the unit's build answer is refused by name; the unoptimised build states the larger stack.
 #[test]
-fn each_host_unit_of_a_set_states_the_largest_frame_its_own_compile_reports() {
+fn each_host_unit_of_a_set_states_the_sum_of_the_frames_its_own_compile_reports() {
     let call = typed::calls()
         .into_iter()
         .find(|c| c.name == "ordered_sum_host")
@@ -211,10 +210,10 @@ fn each_host_unit_of_a_set_states_the_largest_frame_its_own_compile_reports() {
     let answer = typed::lowered(&call, false);
     let answers = format!("[{}]", answer.to_json());
     assert!(
-        !set_text_of(&answers).contains("host_frame_bytes"),
-        "the lowering states no frame of its own"
+        !set_text_of(&answers).contains("host_stack_bytes"),
+        "the lowering states no stack of its own"
     );
-    let mut largest = vec![];
+    let mut measured = vec![];
     for level in ["O0", "O3"] {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("set_frames_{level}"));
         let Some(machine) = host_machine(&root, level) else {
@@ -231,11 +230,11 @@ fn each_host_unit_of_a_set_states_the_largest_frame_its_own_compile_reports() {
                 json::parse(&tool::build(&aerie_cpu_lib::Cpu, &ask, &root).unwrap()).unwrap();
             let stated = built
                 .get("figures")
-                .and_then(|f| f.get("frame_bytes"))
+                .and_then(|f| f.get("stack_bytes"))
                 .map(J::int);
             let dir = root.join(format!("again_{}", unit.meta.name));
             std::fs::create_dir_all(&dir).unwrap();
-            let reference = largest_frame_compiled_again(&built, &dir);
+            let reference = stack_compiled_again(&built, &dir);
             assert_eq!(
                 stated,
                 Some(i64::try_from(reference).unwrap()),
@@ -249,36 +248,36 @@ fn each_host_unit_of_a_set_states_the_largest_frame_its_own_compile_reports() {
                 (Some(&J::Bool(true)), built.get("figures"))
             );
             let fact =
-                format!(r#"M(name, "host_frame_bytes"), M(text, NULL), M(number, {reference})"#);
-            largest.push((level, unit.meta.name.clone(), reference, fact));
+                format!(r#"M(name, "host_stack_bytes"), M(text, NULL), M(number, {reference})"#);
+            measured.push((level, unit.meta.name.clone(), reference, fact));
             parts.push(toolkit::wire::render(&built));
         }
-        let folded = tool::with_host_frames(&format!("[{}]", parts.join(",")), &answers).unwrap();
+        let folded = tool::with_host_stacks(&format!("[{}]", parts.join(",")), &answers).unwrap();
         let set = set_text_of(&folded);
-        for (_, name, _, fact) in largest.iter().filter(|(at, ..)| *at == level) {
+        for (_, name, _, fact) in measured.iter().filter(|(at, ..)| *at == level) {
             assert!(
                 set.contains(fact),
                 "{level} {name}: the set does not state {fact}"
             );
         }
-        let why = tool::with_host_frames("[]", &answers)
+        let why = tool::with_host_stacks("[]", &answers)
             .unwrap_err()
             .to_string();
         assert!(
-            why.contains("has a host target \"host\" and no build answer states the frame"),
+            why.contains("has a host target \"host\" and no build answer states its stack"),
             "{why}"
         );
     }
-    for (level, name, bytes, _) in &largest {
-        println!("{name} {level}: largest frame {bytes} B");
+    for (level, name, bytes, _) in &measured {
+        println!("{name} {level}: stack {bytes} B");
     }
-    let unoptimised: u64 = largest
+    let unoptimised: u64 = measured
         .iter()
         .filter(|(l, ..)| *l == "O0")
         .map(|(_, _, b, _)| *b)
         .max()
         .unwrap();
-    let optimised: u64 = largest
+    let optimised: u64 = measured
         .iter()
         .filter(|(l, ..)| *l == "O3")
         .map(|(_, _, b, _)| *b)
@@ -288,4 +287,74 @@ fn each_host_unit_of_a_set_states_the_largest_frame_its_own_compile_reports() {
         unoptimised > optimised,
         "-O0 {unoptimised} B against -O3 {optimised} B"
     );
+}
+
+/// The build answers of the host units of `answer`, each stating a stack of `bytes`, as the parts of a link.
+fn parts_stating(answer: &aerie_lowering::lower::request::KernelAnswer, bytes: i64) -> Vec<String> {
+    answer
+        .units
+        .iter()
+        .filter(|unit| !unit.texts.is_empty())
+        .map(|unit| {
+            format!(
+                r#"{{"unit": {:?}, "target": "host", "figures": {{"stack_bytes": {bytes}}}}}"#,
+                unit.meta.name
+            )
+        })
+        .collect()
+}
+
+/// The link refuses by name build answers that do not fit the set: two for one unit and target, one for a unit or a target the
+/// set holds no host record of, and a negative stack. One answer per host unit and target links.
+#[test]
+fn the_link_refuses_build_answers_that_do_not_fit_the_set_by_name() {
+    let call = typed::calls()
+        .into_iter()
+        .find(|c| c.name == "ordered_sum_host")
+        .unwrap();
+    let answer = typed::lowered(&call, false);
+    let answers = format!("[{}]", answer.to_json());
+    let good = parts_stating(&answer, 0);
+    let refusal = |parts: &[String]| {
+        tool::with_host_stacks(&format!("[{}]", parts.join(",")), &answers)
+            .map_or_else(|why| why.to_string(), |_| "linked".to_string())
+    };
+    assert_eq!(refusal(&good), "linked");
+    let twice = [good.clone(), vec![good[0].clone()]].concat();
+    let stranger = [
+        good.clone(),
+        vec![good[0].replace("ordered_sum\"", "elsewhere\"")],
+    ]
+    .concat();
+    let other_target = [
+        good.clone(),
+        vec![good[0].replace(r#""target": "host""#, r#""target": "far""#)],
+    ]
+    .concat();
+    let negative = parts_stating(&answer, -1);
+    let mut missed = vec![];
+    for (parts, words) in [
+        (
+            twice,
+            r#"link: two build answers state the stack of the unit "ordered_sum" for the target "host""#,
+        ),
+        (
+            stranger,
+            r#"link: a build answer states the stack of the unit "elsewhere" for the target "host", which the set holds no host record of"#,
+        ),
+        (
+            other_target,
+            r#"link: a build answer states the stack of the unit "ordered_sum" for the target "far", which the set holds no host record of"#,
+        ),
+        (
+            negative,
+            r#"link: the build answer of the unit "ordered_sum" for the target "host" states a stack of -1 bytes"#,
+        ),
+    ] {
+        let why = refusal(&parts);
+        if !why.contains(words) {
+            missed.push(format!("{words}: {why}"));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
 }
