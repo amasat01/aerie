@@ -62,44 +62,54 @@
 extern "C" {
 #endif
 
-/* The number of this door, the one source of it: a library reads it from this file when it is
+/** The number of this door, the one source of it: a library reads it from this file when it is
    built. Any change of the entry table's members or signatures, of a struct that crosses the door,
    or of a key, member or meaning of a text that crosses it moves this number. ob_open refuses a
    library of another number with code door_number: "open: the library speaks backend door N, this
    binding speaks M". */
 #define OB_ABI 20
 
+/** One opened backend library: opaque, made by ob_open and closed by ob_close. The loader keeps
+   its struct for the process, so a closed handle is refused by name, never read as freed memory. */
 typedef struct ob_backend ob_backend;
 
-/* An answer of one call: opaque, made and owned by the loader. */
+/** An answer of one call: opaque, made and owned by the loader. */
 typedef struct ob_answer ob_answer;
 
-/* What a caller reads of an answer. struct_size: the caller sets sizeof(ob_view). n_parts: 4 for an
-   RX_OK answer of ob_render, else 1. code: "" or one of the codes above. text: NUL-terminated,
+/** What a caller reads of an answer. struct_size: the caller sets sizeof(ob_view). n_parts: 4 for
+   an RX_OK answer of ob_render, else 1. code: "" or one of the codes above. text: NUL-terminated,
    the parts back to back. len: the bytes of text before the NUL, the sum of part_lens; unused
    parts are 0. status: RX_OK, RX_REFUSED, RX_BADARG or RX_PANIC. reserved: 0. The pointers are
    valid until the answer is freed. */
 typedef struct {
+    /** The caller's sizeof(ob_view); a view of another size is refused. */
     uint32_t struct_size;
+    /** Number of parts in text: 4 for an RX_OK answer of ob_render, else 1. */
     uint32_t n_parts;
+    /** The refusal's code, "" when it has none; static text, valid for the process. */
     const char* code;
+    /** The answer's NUL-terminated text, the parts back to back; owned by the answer. */
     const char* text;
+    /** Bytes of text before the NUL, the sum of part_lens. */
     size_t len;
+    /** Byte length of each part of text; unused parts are 0. */
     size_t part_lens[4];
+    /** RX_OK, RX_REFUSED, RX_BADARG or RX_PANIC. */
     int32_t status;
+    /** Written as 0. */
     uint32_t reserved;
 } ob_view;
 
-/* Writes every member of view from answer and returns RX_OK. It writes nothing and returns
+/** Writes every member of view from answer and returns RX_OK. It writes nothing and returns
    RX_BADARG for a NULL answer, a NULL view, or a view whose struct_size is not sizeof(ob_view).
    Any thread may call it on an answer not yet freed. */
 int32_t ob_answer_view(const ob_answer* answer, ob_view* view);
 
-/* Frees answer and hands its reply back to the library that made it. NULL and the static answers
+/** Frees answer and hands its reply back to the library that made it. NULL and the static answers
    are accepted and ignored. Called once per answer, by one thread. */
 void ob_answer_free(ob_answer* answer);
 
-/* The library's side of one answer: the first six members of ob_view, in its order, then keep, the
+/** The library's side of one answer: the first six members of ob_view, in its order, then keep, the
    library's record of text, which release frees. The reply protocol of every table member that
    writes a reply:
    1. The loader sets struct_size to sizeof(ob_reply), code, text and keep to NULL and the rest to
@@ -117,16 +127,24 @@ void ob_answer_free(ob_answer* answer);
       into its own answer and calls release before the entry returns, on the calling thread.
    6. release and every table member are callable from any thread at once. */
 typedef struct {
+    /** sizeof(ob_reply), set by the loader; a library of another size writes nothing. */
     uint32_t struct_size;
+    /** Number of parts in text: 4 only for an RX_OK of render, else 1. */
     uint32_t n_parts;
+    /** The code of an RX_REFUSED reply; NULL or "" otherwise. Static text. */
     const char* code;
+    /** The answer or the refusal's message without the step, NUL-terminated; owned by the library
+     * until release. */
     const char* text;
+    /** Bytes of text before the NUL, the sum of part_lens. */
     size_t len;
+    /** Byte length of each part of text; unused parts are 0. */
     size_t part_lens[4];
+    /** The library's own record of text, which release frees; the loader never reads it. */
     void* keep;
 } ob_reply;
 
-/* The entry table of a library, as aerie_v1 returns it. abi is the first member and is read before
+/** The entry table of a library, as aerie_v1 returns it. abi is the first member and is read before
    any other, so a table of any shape is refused safely; reserved is 0. name and identity are static
    texts: the library's name and its identity, 64 hex digits. release frees what a reply holds.
    ctx_new, ctx_free, last_error, last_code, load, canonical and declare are the IR door's rx_
@@ -135,40 +153,69 @@ typedef struct {
    in it, reads a refusal of those with last_error and last_code, and frees the context after the
    call. Every other member writes a reply as ob_reply states and runs with no context. */
 typedef struct {
+    /** The door number the library speaks, read before any other member. */
     uint32_t abi;
+    /** Zero. */
     uint32_t reserved;
+    /** The library's name, a static text. */
     const char* name;
+    /** The library's identity, 64 hex digits, a static text. */
     const char* identity;
+    /** Frees what a reply holds, once per reply the library wrote; callable from any thread. */
     void (*release)(ob_reply*);
+    /** The IR door's context constructor (rx_ctx_new form); the loader makes a context only for
+     * render, lower and author. */
     rx_ctx* (*ctx_new)(void);
+    /** Frees a context the loader made, after the call. */
     void (*ctx_free)(rx_ctx*);
+    /** The message of the last refusal in the context, as the IR door reads it. */
     const char* (*last_error)(const rx_ctx*);
+    /** The code of the last refusal in the context, as the IR door reads it. */
     const char* (*last_code)(const rx_ctx*);
+    /** Loads a node dump into the context, as the IR door's load does. */
     int (*load)(rx_ctx*, const char*, size_t, rx_node*, size_t, size_t*);
+    /** Takes the unit's canonical walk in the context, as rx_canonical does. */
     int (*canonical)(
         rx_ctx*, const rx_node*, size_t, const char*, const char*, const char*, rx_walk*);
+    /** Declares a dialect in the context, as the IR door's declare does. */
     int (*declare)(rx_ctx*, const char*, size_t, const char*);
+    /** Renders one unit; the entry behind ob_render. */
     int32_t (*render)(rx_ctx*, rx_walk, const char*, size_t, ob_reply*);
+    /** Answers the machine facts of a target; the entry behind ob_facts. Runs with no context. */
     int32_t (*facts)(const char*, const char*, const char*, ob_reply*);
+    /** Lowers one kernel; the entry behind ob_lower. */
     int32_t (*lower)(rx_ctx*, const char*, size_t, ob_reply*);
+    /** Answers a data document by name; the entry behind ob_card. Runs with no context. */
     int32_t (*card)(const char*, ob_reply*);
+    /** Answers the machine the library's tools run on; the entry behind ob_machine. Runs with no
+     * context. */
     int32_t (*machine)(const char*, ob_reply*);
+    /** Builds one unit through the library's tool and store; the entry behind ob_build. Runs with
+     * no context. */
     int32_t (*build)(const char*, size_t, const char*, ob_reply*);
+    /** Links the library of a set; the entry behind ob_link. Runs with no context. */
     int32_t (*link)(const char*, size_t, const char*, size_t, const char*, const char*, ob_reply*);
+    /** Answers the store counters under a root; the entry behind ob_state. Runs with no context. */
     int32_t (*state)(const char*, ob_reply*);
+    /** Merges the answers of one kernel; the entry behind ob_merge. Runs with no context. */
     int32_t (*merge)(const char*, size_t, ob_reply*);
+    /** Raises C++ kernel bodies into the IR; the entry behind ob_raise. Runs with no context. */
     int32_t (*raise)(const char*, size_t, ob_reply*);
+    /** Writes the C++ text of one kernel; the entry behind ob_author, which runs in a context
+     * the loader makes from the caller's roots. */
     int32_t (*author)(rx_ctx*, const rx_node*, size_t, const char*, const char*, size_t, ob_reply*);
+    /** Publishes a build under a root; the entry behind ob_publish. Runs with no context. */
     int32_t (*publish)(const char*, size_t, const char*, ob_reply*);
+    /** Answers the library's writer record; the entry behind ob_writer. Runs with no context. */
     int32_t (*writer)(ob_reply*);
 } ob_table;
 
-/* The one exported symbol of a library; the loader finds it by name. */
+/** The one exported symbol of a library; the loader finds it by name. */
 const ob_table* aerie_v1(void);
 
 /* The library side. Every entry below takes an open library and answers through *out. */
 
-/* Opens the backend in folder: reads the folder's manifest, opens the library file it names,
+/** Opens the backend in folder: reads the folder's manifest, opens the library file it names,
    <folder>/libaerie_<name>.dylib (.so on Linux), and reads its entry table. On success *lib is the
    handle and the answer is EMPTY; on refusal *lib is NULL. A folder without that file is refused
    naming both ("open: <folder> holds no libaerie_<name>.dylib"), and so are a refused manifest, a
@@ -178,7 +225,7 @@ const ob_table* aerie_v1(void);
    refused "open: no place for the handle" and folder NULL "open: no folder given". */
 int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out);
 
-/* Closes lib and unmaps its library. The handle holds one atomic word: a closed flag and the count
+/** Closes lib and unmaps its library. The handle holds one atomic word: a closed flag and the count
    of calls in flight and answers alive. Every entry adds one to the count before it reads anything
    else of the handle and refuses a closed one; the one passes to the call's answer and
    ob_answer_free takes it back. ob_close sets the flag only from a count of 0, so no call starts
@@ -187,27 +234,27 @@ int32_t ob_open(const char* folder, ob_backend** lib, ob_answer** out);
    the answer is EMPTY. */
 int32_t ob_close(ob_backend* lib, ob_answer** out);
 
-/* The backend's name (for example "cpu"): its manifest's, which its library states too (ob_open
+/** The backend's name (for example "cpu"): its manifest's, which its library states too (ob_open
    refuses one that states another). The loader's copy: valid for the process, also after
    ob_close. NULL for lib NULL. */
 const char* ob_name(const ob_backend* lib);
 
-/* The library's identity, 64 hex digits, the loader's copy: valid for the process, also after
+/** The library's identity, 64 hex digits, the loader's copy: valid for the process, also after
    ob_close. NULL for lib NULL. */
 const char* ob_identity(const ob_backend* lib);
 
-/* The word a user reads for the backend: its name with each underscore written as a dash
+/** The word a user reads for the backend: its name with each underscore written as a dash
    ("embedded_c" is shown "embedded-c"). The name stays what files and symbols are named by. Valid
    as long as the handle; NULL for a NULL lib. */
 const char* ob_shown(const ob_backend* lib);
 
-/* The runtime side. A library that carries a runtime exports that runtime's door functions beside
+/** The runtime side. A library that carries a runtime exports that runtime's door functions beside
    aerie_v1 (they are named eg_*). This returns the address of one of them, or NULL when the
    library does not export it, when lib is NULL or closed, and for a name that is NULL or outside
    the prefix eg_. The address is used only before ob_close(lib) is called. */
 void* ob_runtime_symbol(ob_backend* lib, const char* name);
 
-/* Renders one unit in a fresh context of the library. dump holds every node of the unit (as
+/** Renders one unit in a fresh context of the library. dump holds every node of the unit (as
    rx_dump of all of them, in handle order), so a node reference of the unit is its position in the
    dump and the same number in the library's context. dialects holds one line per declaration: a
    manifest JSON line, then its first-party key text line. declared, force (NULL: none) and exempt
@@ -218,51 +265,52 @@ int32_t ob_render(ob_backend* lib, const char* dump, size_t dump_len, const char
     const char* declared, const char* force, const char* exempt, const rx_node* sinks,
     size_t n_sinks, const char* contract, size_t contract_len, ob_answer** out);
 
-/* The machine facts of a target for a compiler identity, as the backend's facts record; stated
+/** The machine facts of a target for a compiler identity, as the backend's facts record; stated
    (NULL: the machine running) is the machine the build is for when it is not the one running. The
    caller passes the answer back in a render's contract without reading it. */
 int32_t ob_facts(
     ob_backend* lib, const char* target, const char* compiler, const char* stated, ob_answer** out);
 
-/* Lowers one kernel: the dump (as ob_render takes it) is loaded into a fresh context of the
+/** Lowers one kernel: the dump (as ob_render takes it) is loaded into a fresh context of the
    library, which answers the request (JSON; its sinks are node positions of the dump) with the
    lowering's answer record. */
 int32_t ob_lower(ob_backend* lib, const char* dump, size_t dump_len, const char* dialects,
     const char* request, size_t request_len, ob_answer** out);
 
-/* The text of a data document the library holds, by name; a name it does not hold is refused by
+/** The text of a data document the library holds, by name; a name it does not hold is refused by
    name. */
 int32_t ob_card(ob_backend* lib, const char* name, ob_answer** out);
 
-/* The library's writer record: exactly the `writer` member of its facts answer, compiled constants,
-   asked of no machine. One part, a JSON object the caller hands on unread (a request's `writers`).
-   A library built before this entry speaks door 15 and is refused at ob_open by its door number. */
+/** The library's writer record: exactly the `writer` member of its facts answer, compiled
+   constants, asked of no machine. One part, a JSON object the caller hands on unread (a request's
+   `writers`). A library built before this entry speaks door 15 and is refused at ob_open by its
+   door number. */
 int32_t ob_writer(ob_backend* lib, ob_answer** out);
 
-/* The machine the library's tools run on, for the build a caller makes: ask in, the backend's
+/** The machine the library's tools run on, for the build a caller makes: ask in, the backend's
    machine record out. A caller hands the answer, as given, to ob_lower and to ob_build. */
 int32_t ob_machine(ob_backend* lib, const char* ask, ob_answer** out);
 
-/* Builds one unit through the library's tool and the store under root (a folder, created when
+/** Builds one unit through the library's tool and the store under root (a folder, created when
    missing): the unit request in, the toolkit's build record out. A second call for the same unit
    on the same machine runs no tool. */
 int32_t ob_build(
     ob_backend* lib, const char* unit, size_t unit_len, const char* root, ob_answer** out);
 
-/* Links the library of a set: parts is a JSON list of the answers of ob_build, as given; answer is
+/** Links the library of a set: parts is a JSON list of the answers of ob_build, as given; answer is
    the merged answer of the kernel (ob_merge), from which the library makes the text of the set;
    name is the library's file name. The answer is the toolkit's link record. */
 int32_t ob_link(ob_backend* lib, const char* parts, size_t parts_len, const char* answer,
     size_t answer_len, const char* name, const char* root, ob_answer** out);
 
-/* The store counters of this process under root, as the toolkit states them. */
+/** The store counters of this process under root, as the toolkit states them. */
 int32_t ob_state(ob_backend* lib, const char* root, ob_answer** out);
 
-/* Merges the answers the libraries of one build gave for one kernel (a JSON list) into one answer
+/** Merges the answers the libraries of one build gave for one kernel (a JSON list) into one answer
    of the lowering's answer record. */
 int32_t ob_merge(ob_backend* lib, const char* answers, size_t answers_len, ob_answer** out);
 
-/* Raises C++ kernel bodies into the IR. request is JSON of the author's build only: {"entry": <the
+/** Raises C++ kernel bodies into the IR. request is JSON of the author's build only: {"entry": <the
    translation unit that includes the kernels>, "kernels": [<qualified names>], "roots": [<folders
    whose files are the project's>], "include": [<folders>], "define": ["NAME" or "NAME=VALUE"],
    "std": <language standard, "c++20" when left out>, "response_files": [<compiler response files
@@ -281,7 +329,7 @@ int32_t ob_merge(ob_backend* lib, const char* answers, size_t answers_len, ob_an
    and the source line. */
 int32_t ob_raise(ob_backend* lib, const char* request, size_t request_len, ob_answer** out);
 
-/* The C++ text of one kernel as an author would write it: roots are the kernel's statements (nodes
+/** The C++ text of one kernel as an author would write it: roots are the kernel's statements (nodes
    of ctx, in the order the kernel lists them) and name the function the text defines. companions
    is the correction planes the kernel declares, a JSON array of [correction plane, plane it
    corrects] pairs ("[]" for none); a compensated accumulate whose plane has no pair is refused by
@@ -292,7 +340,7 @@ int32_t ob_raise(ob_backend* lib, const char* request, size_t request_len, ob_an
 int32_t ob_author(rx_ctx* ctx, ob_backend* lib, const rx_node* roots, size_t n_roots,
     const char* name, const char* companions, size_t companions_len, ob_answer** out);
 
-/* Publishes a build under root: inputs is the JSON text of one build ("where" says what root is,
+/** Publishes a build under root: inputs is the JSON text of one build ("where" says what root is,
    "store" for the cache a front end names or "folder" for a work folder a user names; the key, the
    library's file stem, the merged answer, the answer of each build call and the link's answer; the
    files are read from the paths those answers name). The build lands whole or not at all in its
@@ -313,13 +361,13 @@ int32_t ob_publish(
 /* The checking side. These entries need no library: they state what a valid manifest and target
    id are, so that a caller passes paths and names and gets back checked facts. */
 
-/* The canonical spelling of a target name, the one spelling a user reads and types: lowercase, each
-   run of whitespace, dashes and underscores written as one dash ("Cu_Da" is "cu-da", "Embedded_C"
-   is "embedded-c"); the result must be a letter followed by letters, digits and dashes, else the
-   name is refused. The dash is part of the id: "embeddedc" is another name. */
+/** The canonical spelling of a target name, the one spelling a user reads and types: lowercase,
+   each run of whitespace, dashes and underscores written as one dash ("Cu_Da" is "cu-da",
+   "Embedded_C" is "embedded-c"); the result must be a letter followed by letters, digits and
+   dashes, else the name is refused. The dash is part of the id: "embeddedc" is another name. */
 int32_t ob_target_id(const char* name, ob_answer** out);
 
-/* The roster of the backend folders of a search. folders is a JSON list of paths; each holds a
+/** The roster of the backend folders of a search. folders is a JSON list of paths; each holds a
    manifest aerie.json. The answer is {"aeries": [{"folder", "name", "version", "shown", "targets":
    [<rows, request in its canonical spelling>]}, ...] ("name" is the machine form that stems the
    library's file and entry point, "shown" the same with each underscore written as a dash, the
@@ -331,7 +379,7 @@ int32_t ob_target_id(const char* name, ob_answer** out);
    host memory: "two libraries enter host memory: <a> and <b>; remove one from the search path". */
 int32_t ob_roster(const char* folders, ob_answer** out);
 
-/* The backend that serves a target, over a roster as ob_roster answered it: {"id": <canonical id>,
+/** The backend that serves a target, over a roster as ob_roster answered it: {"id": <canonical id>,
    "aerie": <its name, the machine form that stems files>, "backend": <the same as a user reads
    it>}, with "ordinal": 0 when the row is entered on a device. target is any spelling of the id; a
    name that is no target id, and an id nobody serves, are refused (the second names the served ids,
@@ -341,7 +389,7 @@ int32_t ob_roster(const char* folders, ob_answer** out);
    device targets served. */
 int32_t ob_serving(const char* roster, const char* target, ob_answer** out);
 
-/* The plan of a build over a roster as ob_roster answered it: targets is a JSON list of target
+/** The plan of a build over a roster as ob_roster answered it: targets is a JSON list of target
    ids. The answer is the steps of the build, its linker and its loader, each backend stated twice:
    by its machine name ("aerie", "linker", "loads": what files and symbols are named by) and by the
    word a user reads ("backend", "linker_backend", "loads_backend"); a target the
@@ -351,11 +399,11 @@ int32_t ob_serving(const char* roster, const char* target, ob_answer** out);
    and true for every other ask, which keeps its source rows in "alone". */
 int32_t ob_plan(const char* roster, const char* targets, ob_answer** out);
 
-/* The key under which a build is stored: inputs is the JSON text of the build's steps (identity
+/** The key under which a build is stored: inputs is the JSON text of the build's steps (identity
    and machine key of each), requests and dumps; the answer is {"key": <64 hex>}. */
 int32_t ob_build_key(const char* inputs, ob_answer** out);
 
-/* The build record ask names in folder, read back after every file is checked against its digest.
+/** The build record ask names in folder, read back after every file is checked against its digest.
    ask is the JSON text {"key": <key>|null, "unit": <name>|null}, at most one of them given. A
    folder that holds a published.json is one build's place and answers that build (an ask it does
    not hold is refused by name). Else key reads <folder>/builds/<key>, and a key nobody published
@@ -369,7 +417,7 @@ int32_t ob_build_key(const char* inputs, ob_answer** out);
    differs, is refused by name (io). */
 int32_t ob_published(const char* folder, const char* ask, ob_answer** out);
 
-/* An operation over the store under root. op "reset" removes the folders the store wrote under
+/** An operation over the store under root. op "reset" removes the folders the store wrote under
    root and nothing else, and refuses a root it never wrote; any other op is refused
    by name (bad_request). The counters of a library are its own entry, ob_state. */
 int32_t ob_store(const char* op, const char* root, ob_answer** out);
