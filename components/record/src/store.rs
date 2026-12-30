@@ -214,7 +214,10 @@ impl BuildRecord {
                 )?;
                 let image = match u.get("image_file") {
                     None | Some(J::Null) => None,
-                    Some(J::Str(file)) => Some(file.to_string()),
+                    Some(J::Str(file)) => {
+                        require_plain("image_file", file)?;
+                        Some(file.to_string())
+                    }
                     Some(_) => return Err(bad("image_file")),
                 };
                 Ok(UnitRecord {
@@ -231,6 +234,7 @@ impl BuildRecord {
         let files = files
             .iter()
             .map(|(name, digest)| {
+                require_plain("files", name)?;
                 Ok((
                     name.to_string(),
                     digest.str().ok_or_else(|| bad("files"))?.to_string(),
@@ -803,9 +807,23 @@ fn present(folder: &Path) -> Result<Option<String>, Refusal> {
     Ok(None)
 }
 
-/// Whether `name` names a file inside a folder and nothing else: not empty, no separator, not hidden.
+/// Whether `name` names a file inside a folder and nothing else, on every platform the store runs on: not empty, no separator
+/// of either kind, no drive or stream mark, not hidden (so neither `.` nor `..`), no NUL. The publish and the read of a build
+/// both decide by this one rule.
 fn plain(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0'])
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':', '\0'])
+}
+
+/// Refuses a file name `name` of the member `member` of the build record that is not [`plain`], naming it: a reader opens
+/// every file of a record by joining its name to the build's folder, so a name that is not plain would reach outside it.
+fn require_plain(member: &str, name: &str) -> Result<(), Refusal> {
+    if plain(name) {
+        return Ok(());
+    }
+    Err(Refusal::bad_request(format!(
+        "the build record's {member} names {}, which is not a plain file name",
+        quote(name)
+    )))
 }
 
 impl Draft {

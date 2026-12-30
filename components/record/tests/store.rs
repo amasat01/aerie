@@ -1624,3 +1624,86 @@ fn a_record_naming_an_image_file_it_does_not_hold_or_of_another_kind_is_refused(
     let null = text.replace(r#""image_file":"k.img""#, r#""image_file":null"#);
     assert!(BuildRecord::from_json(&null).is_ok());
 }
+
+/// The record text of a published build (with an image where `image`), whose text `from` is spelled `to`.
+fn record_with(image: bool, from: &str, to: &str) -> String {
+    let (_root, folder, _) = if image {
+        one_build_with_image("plain_record")
+    } else {
+        one_build("plain_record")
+    };
+    let text = std::fs::read_to_string(folder.join("published.json")).unwrap();
+    assert!(text.contains(from), "the record states {from}");
+    text.replace(from, to)
+}
+
+/// `name` as the refusals quote it: between single quotes, JSON-escaped.
+fn quoted(name: &str) -> String {
+    format!("'{}'", name.replace('\\', "\\\\"))
+}
+
+/// The names no file of a build may have: the folder's own, a parent's, a path, an absolute or a drive form, or empty.
+const NOT_PLAIN: [&str; 8] = ["../x", "/tmp/x", "a/b", "..", "", "C:x", "a\\b", ".hidden"];
+
+#[test]
+fn a_record_whose_files_or_image_name_a_file_outside_the_folder_is_refused_naming_the_member_and_the_name(
+) {
+    for name in NOT_PLAIN {
+        let json = name.replace('\\', "\\\\");
+        let files = record_with(false, r#""k.c":"#, &format!("\"{json}\":"));
+        assert_eq!(
+            BuildRecord::from_json(&files).unwrap_err().message,
+            format!(
+                "the build record's files names {}, which is not a plain file name",
+                quoted(name)
+            ),
+            "a files key {name:?}"
+        );
+        let image = record_with(
+            true,
+            r#""image_file":"k.img""#,
+            &format!("\"image_file\":\"{json}\""),
+        );
+        assert_eq!(
+            BuildRecord::from_json(&image).unwrap_err().message,
+            format!(
+                "the build record's image_file names {}, which is not a plain file name",
+                quoted(name)
+            ),
+            "an image_file {name:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stored_build_whose_record_names_a_file_outside_its_folder_is_refused_and_that_file_is_not_hashed(
+) {
+    let (root, folder, _) = one_build("outside");
+    // the file outside holds what the record's digest asks for, so a reader that opens it would accept the record
+    std::fs::write(root.join("outside.c"), b"int k(void) { return 0; }").unwrap();
+    let text = std::fs::read_to_string(folder.join("published.json")).unwrap();
+    let planted = text.replace(r#""k.c":"#, r#""../../outside.c":"#);
+    std::fs::write(folder.join("published.json"), planted).unwrap();
+    assert!(
+        refusal(&folder).contains("names '../../outside.c', which is not a plain file name"),
+        "{}",
+        refusal(&folder)
+    );
+}
+
+#[test]
+fn a_publish_whose_source_is_not_a_plain_file_name_is_refused_by_name_and_writes_nothing() {
+    for name in ["../k.c", "/etc/k.c", ".k.c", "a\\k.c", "C:k.c"] {
+        let root = common::fresh("source_name");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let json = name.replace('\\', "\\\\");
+        let text = inputs(&work).replace(r#""k.c""#, &format!("\"{json}\""));
+        let why = publish(&text, &root).expect_err("refused");
+        assert_eq!(
+            why.message,
+            format!("the source name {} is not a plain file name", quoted(name))
+        );
+        assert!(!Layout::new(&root).build(&"c3".repeat(32)).exists());
+    }
+}
