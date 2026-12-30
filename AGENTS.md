@@ -16,7 +16,7 @@ group `hawk.backends` and called only through the binding. The build reads three
 
 Environment: `PYTHON` (interpreter the binding is built for), `AERIE_EAGLE_SRC` (eagle source root; every leg that builds is red without it), `CXX` (a C++23 compiler), `CLANG_TIDY` (the tidy leg is red without it), `cargo`; `RAPTOR` names the raptor checkout (default `../raptor`).
 
-- `make gate` runs every leg (`fmt clippy test exports conformance binding floor abi wheels ruff cformat tidy words folders docs`); `make gate-<leg>` or `sh ci/gate.sh <leg> ...` runs the legs named. CI runs `sh ci/gate.sh fmt clippy test exports conformance binding floor abi wheels ruff tidy words folders`.
+- `make gate` runs `sh ci/gate.sh` with no leg, which runs every leg of it (`fmt clippy test exports conformance binding binding_tsan floor abi wheels ruff cformat tidy words folders docs isolation`); `make gate-<leg>` or `sh ci/gate.sh <leg> ...` runs the legs named. CI runs `sh ci/gate.sh fmt clippy test exports conformance binding floor abi wheels ruff tidy words folders`.
 - `sh binding/build.sh` builds the binding and its checks; `sh ci/dist.sh` builds every backend into `dist/`; `python ci/wheels.py build` writes the wheels; `sh ci/conformance.sh` checks every backend of `dist/` against the one contract.
 - Each leg prints what it examined and is red when that is nothing.
 

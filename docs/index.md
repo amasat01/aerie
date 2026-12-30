@@ -12,7 +12,7 @@ embedded build.
 
 If you want to run kernels, you do not need this site. You install hawk, which brings what it needs, and you type
 `backend` where you choose how a kernel runs. The page
-[Install and choose a backend](https://amasat01.github.io/hawk/get-started/install-and-choose-a-backend.html) in the
+[Install and choose a backend](https://amasat01.github.io/hawk/content/installation.html) in the
 hawk documentation shows how to pick one for your machine.
 
 Read on if you build the backends, write one, or call one from C.
@@ -38,15 +38,15 @@ holds the small C loader that opens a backend library. `components/` holds the c
 ## How the pieces work together
 
 Each backend is one compiled library with a manifest, `aerie.json`, beside it. The manifest names the backend and the
-targets it serves. A backend folder depends only on `contract/` and `components/`, never on the folder of another
-backend, so a backend can be built, tested and installed alone.
+targets it serves. A backend folder depends on `contract/`, `components/` and the sibling repositories `raptor`,
+`aether` and `eagle`, never on the folder of another backend.
 
 The binding is the only way hawk calls a backend. hawk finds the installed backends through the entry-point group
 `hawk.backends`, and the binding opens each library. hawk never imports a backend, and a backend wheel contains no
 Python module.
 
 The binding refuses a backend that speaks a door number it does not know. The door is the C contract in
-`contract/aerie.h`.
+`contract/aerie.h`: the one header every backend implements, with a number that changes whenever the contract does.
 
 ## Where to go next
 
@@ -59,10 +59,24 @@ The binding refuses a backend that speaks a door number it does not know. The do
 aerie is released under the Apache-2.0 licence.
 
 ```{toctree}
+:caption: For everyone
+:maxdepth: 1
+:hidden:
+
+for-everyone/packages-and-versions
+```
+
+```{toctree}
 :caption: For developers
 :maxdepth: 1
 :hidden:
 
+for-developers/build-a-backend-from-source-and-run-its-gate
+for-developers/build-from-source
+for-developers/the-c-contract
+for-developers/manifest-and-facts
+for-developers/add-a-target-to-a-backend
+for-developers/the-published-build-record
 for-developers/the-binding-and-free-threaded-python
 for-developers/contributing
 for-developers/writing-your-own-backend

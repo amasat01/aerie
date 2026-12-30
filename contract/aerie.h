@@ -54,7 +54,26 @@
    is called. The caller holds this; the loader counts no address.
    Undefined, because the loader cannot check them: a handle that no ob_open made; an answer freed
    twice or viewed after its free; a text without its NUL; a length past its buffer; an rx_ctx that
-   another thread holds. */
+   another thread holds.
+
+   RECORDS. The door carries the records below as JSON text and never reads them. A backend written
+   in Rust states them through the trait Backend of components/lowering/src/backend.rs, and the C
+   entry table of this header is generated from that trait by components/lowering/src/door.rs.
+   - manifest: the file aerie.json of the backend's folder (keys name, version and targets, a row
+     of targets stating request, about, entry, format and optionally class and retired), read by
+     components/manifest/src/manifest.rs.
+   - facts record: the machine facts of a target, answered by ob_facts and read from the data
+     documents of the backend's facts folder (components/lowering/src/facts.rs).
+   - lowering request and lowering answer record: what ob_lower reads and answers, and what
+     ob_merge merges (components/lowering/src/lower/request.rs and lower/mod.rs).
+   - machine record: the tools the library runs and the machine they run on, answered by
+     ob_machine (Machine, components/toolkit/src/discover.rs).
+   - build record: what ob_build answers for one unit, kept with the unit in the store (Built,
+     components/toolkit/src/store.rs).
+   - link record: what ob_link answers for a set (components/toolkit/src/link.rs).
+   - writer record: what ob_writer answers (components/lowering/src/writer_core.rs).
+   - contract JSON: the unit's contract, which a caller takes from the facts answer and hands on to
+     ob_render unread. */
 #ifndef AERIE_H
 #define AERIE_H
 #include "raptor_ir.h"
@@ -179,32 +198,45 @@ typedef struct {
         rx_ctx*, const rx_node*, size_t, const char*, const char*, const char*, rx_walk*);
     /** Declares a dialect in the context, as the IR door's declare does. */
     int (*declare)(rx_ctx*, const char*, size_t, const char*);
-    /** Renders one unit; the entry behind ob_render. */
+    /** Renders one unit; the entry behind ob_render. Arguments, in order: ctx (holds the
+     * unit), walk (its canonical walk), contract and contract_len (the contract JSON), reply. */
     int32_t (*render)(rx_ctx*, rx_walk, const char*, size_t, ob_reply*);
-    /** Answers the machine facts of a target; the entry behind ob_facts. Runs with no context. */
-    int32_t (*facts)(const char*, const char*, const char*, ob_reply*);
-    /** Lowers one kernel; the entry behind ob_lower. */
-    int32_t (*lower)(rx_ctx*, const char*, size_t, ob_reply*);
-    /** Answers a data document by name; the entry behind ob_card. Runs with no context. */
-    int32_t (*card)(const char*, ob_reply*);
-    /** Answers the machine the library's tools run on; the entry behind ob_machine. Runs with no
+    /** Answers the facts record; the entry behind ob_facts. Arguments, in order: target,
+     * compiler (the compiler identity), stated (NULL: the machine running), reply. Runs with no
      * context. */
+    int32_t (*facts)(const char*, const char*, const char*, ob_reply*);
+    /** Lowers one kernel; the entry behind ob_lower. Arguments, in order: ctx (holds the dump),
+     * request and request_len (the lowering request JSON), reply. */
+    int32_t (*lower)(rx_ctx*, const char*, size_t, ob_reply*);
+    /** Answers a data document of the backend's facts folder; the entry behind ob_card.
+     * Arguments, in order: name (the document's file name), reply. Runs with no context. */
+    int32_t (*card)(const char*, ob_reply*);
+    /** Answers the machine the library's tools run on; the entry behind ob_machine.
+     * Arguments, in order: ask, reply. Runs with no context. */
     int32_t (*machine)(const char*, ob_reply*);
-    /** Builds one unit through the library's tool and store; the entry behind ob_build. Runs with
-     * no context. */
+    /** Builds one unit through the library's tool and store; the entry behind ob_build.
+     * Arguments, in order: unit and unit_len (the unit request), root (the store folder), reply.
+     * Runs with no context. */
     int32_t (*build)(const char*, size_t, const char*, ob_reply*);
-    /** Links the library of a set; the entry behind ob_link. Runs with no context. */
+    /** Links the library of a set; the entry behind ob_link. Arguments, in order: parts and
+     * parts_len (the builds' answers), answer and answer_len (the merged answer), name (the
+     * library's file name), root, reply. Runs with no context. */
     int32_t (*link)(const char*, size_t, const char*, size_t, const char*, const char*, ob_reply*);
-    /** Answers the store counters under a root; the entry behind ob_state. Runs with no context. */
+    /** Answers the store counters under a root; the entry behind ob_state.
+     * Arguments, in order: root, reply. Runs with no context. */
     int32_t (*state)(const char*, ob_reply*);
-    /** Merges the answers of one kernel; the entry behind ob_merge. Runs with no context. */
+    /** Merges the answers of one kernel; the entry behind ob_merge. Arguments, in order: answers
+     * and answers_len (a JSON list), reply. Runs with no context. */
     int32_t (*merge)(const char*, size_t, ob_reply*);
-    /** Raises C++ kernel bodies into the IR; the entry behind ob_raise. Runs with no context. */
+    /** Raises C++ kernel bodies into the IR; the entry behind ob_raise. Arguments, in order:
+     * request and request_len (JSON), reply. Runs with no context. */
     int32_t (*raise)(const char*, size_t, ob_reply*);
     /** Writes the C++ text of one kernel; the entry behind ob_author, which runs in a context
-     * the loader makes from the caller's roots. */
+     * the loader makes from the caller's roots. Arguments, in order: ctx, roots and n_roots (node
+     * positions), name (the kernel), companions and companions_len (JSON), reply. */
     int32_t (*author)(rx_ctx*, const rx_node*, size_t, const char*, const char*, size_t, ob_reply*);
-    /** Publishes a build under a root; the entry behind ob_publish. Runs with no context. */
+    /** Publishes a build under a root; the entry behind ob_publish. Arguments, in order: inputs
+     * and inputs_len (the build's JSON), root, reply. Runs with no context. */
     int32_t (*publish)(const char*, size_t, const char*, ob_reply*);
     /** Answers the library's writer record; the entry behind ob_writer. Runs with no context. */
     int32_t (*writer)(ob_reply*);

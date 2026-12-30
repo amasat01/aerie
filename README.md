@@ -13,7 +13,8 @@ The compiled backend libraries of the RAPTOR family and the one Python binding t
 
 [hawk](https://github.com/amasat01/hawk) writes kernels; a backend builds and runs them. Each backend is one
 self-contained compiled library. hawk finds an installed backend through the entry-point group `hawk.backends` and
-calls it only through the binding: no backend is imported, and hawk holds no backend code.
+calls it only through the binding: no backend is imported, and hawk holds no backend code. The door is the C contract
+`contract/aerie.h`, the one header every backend implements.
 
 ## What is here
 
@@ -28,28 +29,37 @@ calls it only through the binding: no backend is imported, and hawk holds no bac
 | `ci/` | the build, the gate and the wheel builder |
 
 A backend is found by its manifest `backends/<name>/aerie.json`; no script lists the backends. A backend folder
-depends on `contract/` and `components/` only, never on another backend's folder (`sh ci/gate.sh folders` checks it).
+depends on `contract/`, `components/` and the sibling repositories `raptor`, `aether` and `eagle`, never on another
+backend's folder (`sh ci/gate.sh folders` checks it).
 
 ## Install
 
-Users install hawk, which brings the binding and the host backend:
-
-```
-pip install raptor-hawk                  # host
-pip install "raptor-hawk[cuda12]"        # CUDA 12 (or cuda13)
-pip install "raptor-hawk[embedded-c]"    # C export
-```
+Users install hawk, which brings the binding and the host backend; the
+[hawk installation page](https://amasat01.github.io/hawk/content/installation.html) says how to choose another.
 
 ## Build
 
 The build reads three sibling checkouts beside this folder: `raptor` (the IR and the contract's facts), `aether`
-(the numerics and the unit writers) and `eagle` (the runtime door).
+(the numerics and the unit writers) and `eagle` (the runtime door), and this folder is named `aerie`. It needs these
+settings:
+
+- `PYTHON`: the interpreter the binding is built for (Python 3.12 or newer).
+- `AERIE_EAGLE_SRC`: the root of the eagle checkout.
+- `CXX`: a C++23 compiler.
+- `NM`: LLVM's `llvm-nm`, which reads raptor's archives when it is not on `PATH`.
+- `RAPTOR`: the raptor checkout, `../raptor` when unset.
+- `cargo` on `PATH`.
+
+The libraries and the binding take raptor's release archives from `raptor/target/release` of that checkout, whatever
+`CARGO_TARGET_DIR` says, so build them first:
 
 ```
+export PYTHON=/path/to/python3 AERIE_EAGLE_SRC=/path/to/eagle CXX=/path/to/clang++ NM=/path/to/llvm-nm
+cargo build --release --manifest-path ../raptor/Cargo.toml -p raptor_ir -p raptor_wings -p raptor_support
 sh ci/dist.sh                 # every backend into dist/
 sh binding/build.sh           # the binding and its checks
-python ci/wheels.py build     # the wheels into dist/wheels/
-sh ci/conformance.sh          # every backend of dist/ against the one door contract
+"$PYTHON" ci/wheels.py build     # the wheels into dist/wheels/
+sh ci/conformance.sh          # every backend of dist/ against the door contract
 sh ci/gate.sh                 # the whole gate
 ```
 

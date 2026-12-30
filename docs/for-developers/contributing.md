@@ -13,8 +13,8 @@ make gate                  # the same as sh ci/gate.sh
 make gate-test             # one leg through make
 ```
 
-The legs that build need the sibling checkouts `raptor`, `aether` and `eagle` beside this repository, and
-`AERIE_EAGLE_SRC`, the root of the eagle checkout. Other variables are named under the legs that need them. The header
+The legs that build need the sibling checkouts `raptor`, `aether` and `eagle` beside this repository,
+`AERIE_EAGLE_SRC`, the root of the eagle checkout, and `CXX`, a C++23 compiler. Other variables are named under the legs that need them. The header
 of `ci/gate.sh` states all of them.
 
 ## The legs
@@ -43,8 +43,9 @@ of `ci/gate.sh` states all of them.
 
 ## Skips
 
-Three legs skip when the machine cannot run them, and say so. `floor` skips without a Python 3.12 interpreter
+Five legs can skip when the machine cannot run them, and say so. `floor` skips without a Python 3.12 interpreter
 (`PYTHON_FLOOR`, and `FLOOR_INCLUDE` for its headers). `cformat` skips on any other major version of `clang-format`.
+`test`, `binding` and `binding_tsan` count the rows they could not run as `NOT RUN`, and the leg is listed as skipped.
 `tidy` is red, not skipped, when `CLANG_TIDY` is unset. A skip proves nothing, so run the leg where it can run before
 you rely on it.
 

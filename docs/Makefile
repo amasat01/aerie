@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Minimal makefile for the aerie Sphinx (MyST/Markdown) documentation.
-# aerie documents its own pages only: there is no generated reference step.
+# The contract page is generated from the header and committed; the build also writes the reference index.
 
 SPHINXOPTS    ?=
 SPHINXBUILD   ?= python -m sphinx
@@ -21,6 +21,7 @@ clean:
 # reports every warning instead of stopping at the first.
 strict:
 	@$(SPHINXBUILD) -M html "$(SOURCEDIR)" "$(BUILDDIR)" -W --keep-going $(SPHINXOPTS) $(O)
+	python _tools/gen_contract_page.py --index $(BUILDDIR)/html/reference.jsonl
 
 # Check every internal + external link. Named explicitly (rather than left to
 # the catch-all below) so it is documented and discoverable the same way the
