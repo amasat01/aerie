@@ -195,5 +195,8 @@ fn a_key_group_keeps_its_sliced_stores_and_its_text_has_no_guard() {
     let request = typed::request_for(&call, Target::Device, false);
     let refusal =
         typed::run_on(&call, &request, Some("sm_75")).expect_err("no plane for the product");
-    assert!(refusal.contains("the plan holds nowhere"), "{refusal}");
+    assert!(
+        refusal.contains("is read whole where no plane holds it"),
+        "{refusal}"
+    );
 }
