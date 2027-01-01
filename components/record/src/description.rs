@@ -130,7 +130,7 @@ pub struct Description {
     pub reads_first: Vec<String>,
     /// Every plane the kernel binds, over all its stages and group members, sorted.
     pub planes: Vec<String>,
-    /// The backend whose runtime door loads the unit, as a user reads its name.
+    /// The backend that loads the unit, as a user reads its name.
     pub loads: String,
     /// The record of each target of the build, sorted by target id.
     pub targets: Vec<(String, TargetEntry)>,

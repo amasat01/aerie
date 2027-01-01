@@ -127,7 +127,7 @@ pub struct UnitRecord {
     pub digest: String,
     /// The unit's description, with the build members of each target it was built for.
     pub description: Description,
-    /// The file of the place that holds the unit's image, for a unit one of whose targets makes an image; `None` for a unit
+    /// The file of the place that holds the unit's image, for a unit one of whose targets makes an image; absent for a unit
     /// without one (its entry in `published.json` then has no `image_file` member).
     pub image: Option<String>,
 }

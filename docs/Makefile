@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Minimal makefile for the aerie Sphinx (MyST/Markdown) documentation.
-# The contract page is generated from the header and committed; the build also writes the reference index.
+# The contract, manifest-and-facts and build-record pages are generated from the repository's data and committed;
+# the build also writes the reference index.
 
 SPHINXOPTS    ?=
 SPHINXBUILD   ?= python -m sphinx

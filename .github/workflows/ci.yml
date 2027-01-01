@@ -171,7 +171,7 @@ jobs:
           export PYTHON PYTHON_FLOOR
           sh ci/gate.sh binding floor wheels
 
-  # the generated contract page is checked against the header and its generator is tested; the pages themselves
+  # the generated pages are checked against their sources and their generators are tested; the pages themselves
   # are built, every warning an error, by the docs workflow
   docs-check:
     runs-on: ubuntu-24.04
@@ -182,7 +182,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: the contract page matches the header, and its generator's tests pass
+      - name: the generated pages match their sources, and their generators' tests pass
         run: |
           python docs/_tools/gen_contract_page.py --check
+          python docs/_tools/gen_manifest_page.py --check
+          python docs/_tools/gen_record_page.py --check
           python -m unittest discover -s docs/_tools -p "test_*.py"
