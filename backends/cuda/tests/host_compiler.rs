@@ -1,8 +1,8 @@
 //! The host compiler of a device build, found by the library's shipped tool table: the standard variables before `PATH`.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{fake_compiler, scratch, script};
-use rcore::json::J;
 use std::fs;
 use toolkit::{wire, Env, Toolkit};
 

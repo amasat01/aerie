@@ -1,7 +1,7 @@
 //! JSON in and out: the request accessors that refuse by name, the value builders and the writer. The reader is the tree's own
-//! (`rcore::json`); it has no writer, so this module has the one the tool side needs.
+//! (`codec::json`); it has no writer, so this module has the one the tool side needs.
 use crate::refusal::{Done, Refusal};
-use rcore::json::{self, J};
+use codec::json::{self, J};
 use std::fmt::Write;
 
 /// Parses `text`, refusing with the reader's own message.
@@ -58,7 +58,7 @@ pub fn texts(j: &J, key: &str, what: &str) -> Done<Vec<String>> {
 /// A JSON string.
 #[must_use]
 pub fn s(x: &str) -> J {
-    J::Str(x.to_string())
+    J::Str(x.to_string().into())
 }
 
 /// A JSON number from a count.
@@ -77,7 +77,12 @@ pub fn strs<S: AsRef<str>>(items: &[S]) -> J {
 /// A JSON object from key and value pairs, in the order given.
 #[must_use]
 pub fn obj(pairs: Vec<(&str, J)>) -> J {
-    J::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    J::Obj(
+        pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_string().into(), v))
+            .collect(),
+    )
 }
 
 /// The JSON text of `j`, compact, keys in the order held.
@@ -152,7 +157,7 @@ mod tests {
     fn a_rendered_value_parses_back_to_the_same_text() {
         let j = obj(vec![
             ("a", s("q\"\\\n\u{1}é")),
-            ("b", J::Arr(vec![n(3), J::Null, J::Bool(true)])),
+            ("b", J::Arr(vec![n(3), J::Null, J::Bool(true)].into())),
             ("c", obj(vec![])),
         ]);
         let text = render(&j);

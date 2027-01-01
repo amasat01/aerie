@@ -4,13 +4,16 @@
 //! initialiser in C and a positional one in C++17 (which has no designated form), so the same text compiles as both.
 //!
 //! What the digest of a unit is: the unit's canonical walk digest (SHA-256 of the walk, 64 hex digits in the answer), decoded to
-//! its 32 bytes. The device image is named by its bytes symbol and its size symbol; its content is never part of the source.
+//! its 32 bytes. What a target makes of a unit (its entry, thread box, folds, realisations, steps table and facts) is written as one
+//! `eg_unit_target` record per target, sorted by key; a device image's content is never part of the source.
+use super::active::FAULT_PLANE;
 use super::unit_meta::{
-    BranchCost, Derived, Dispatch, DispatchStrategy, Gemm, Group, LibraryMeta, StepsTable,
-    ThreadBox, UnitMeta, BRANCH_FLAGS, BRANCH_HAS_STORES, FINISH_FLAGS, GEMM_FLAGS, GEMM_PER_LANE,
-    LIBRARY_META_SYMBOL, SCHEMA_MAJOR, SLOT_FLAGS, UNIT_FLAGS,
+    BranchCost, Derived, Dispatch, DispatchStrategy, FactValue, Gemm, Group, StepsTable,
+    TargetRecord, ThreadBox, UnitMeta, BRANCH_FLAGS, BRANCH_HAS_STORES, BRANCH_UNPRICED,
+    FINISH_FLAGS, GEMM_FLAGS, GEMM_PER_SAMPLE, LIBRARY_META_SYMBOL, SLOT_FLAGS, UNIT_CHECKED,
+    UNIT_FLAGS,
 };
-use aether_writers::refuse::{fault, Refusal};
+use aether_contract::refuse::{fault, Refusal};
 use std::fmt::Write;
 
 /// The first lines of every source: the headers and the member macro.
@@ -150,7 +153,7 @@ impl Out {
             ("name", lit(name)),
             ("digest", digest_bytes(digest)?),
         ];
-        Ok(self.record("eg_unit_ref", what, &members).to_string())
+        Ok(self.record("eg_unit_ref", what, &members).clone())
     }
     /// A thread box object, or NULL.
     fn thread_box(&mut self, what: &str, held: &Option<ThreadBox>) -> String {
@@ -269,11 +272,13 @@ fn branch_costs(out: &mut Out, at: usize, costs: &[BranchCost]) -> Result<String
                 "the branch cost {j} of dispatch group {at}: a count is not a finite number"
             )));
         }
-        let word = if c.stores.is_some() {
-            BRANCH_HAS_STORES
-        } else {
-            0
-        };
+        let mut word = 0;
+        if c.stores.is_some() {
+            word |= BRANCH_HAS_STORES;
+        }
+        if c.unpriced {
+            word |= BRANCH_UNPRICED;
+        }
         // the vectorisation bits stay unstated: their verdict is another writer's, not the cost model's
         let mut members = vec![("flags", flags(word, &BRANCH_FLAGS))];
         members.extend(counts.map(|(member, n)| (member, format!("{n:?}"))));
@@ -317,9 +322,6 @@ fn body(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
         let members = [
             ("slot", c.slot.to_string()),
             ("target_slot", c.target_slot.to_string()),
-            ("reserved0", "0".into()),
-            ("host_fold_entry", lit_or_null(&c.host_fold_entry)),
-            ("device_fold_function", lit_or_null(&c.device_fold_function)),
         ];
         companions.push(out.record("eg_unit_companion", &format!("c{at}"), &members));
     }
@@ -337,6 +339,7 @@ fn body(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
             ("name", lit(&c.name)),
             ("comp_slots", comp),
             ("position", flag(c.position).into()),
+            ("reserved0", "0".into()),
         ];
         cells.push(out.record("eg_unit_cell", &format!("cell{at}"), &members));
     }
@@ -367,7 +370,7 @@ fn body(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
             ("keyed", index(p.keyed)),
             ("target_slot", index(p.target_slot)),
             ("reserved0", "0".into()),
-            ("per_lane", p.per_lane.to_string()),
+            ("size", p.size.to_string()),
             ("fill", p.fill.to_string()),
             ("name", lit(&p.name)),
             ("target_stage", index(p.target_stage)),
@@ -413,6 +416,7 @@ fn body(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
             ("branch_costs", costs),
             // the vectorisation verdicts of the fused loop are not stated (see `BranchCost`)
             ("cost_flags", "0u".into()),
+            ("reserved1", "0".into()),
         ];
         dispatches.push(out.record("eg_unit_dispatch", &format!("d{at}"), &members));
     }
@@ -466,7 +470,7 @@ fn launch(out: &mut Out, unit: &UnitMeta) -> String {
         axes.push(out.record("eg_unit_plane_axes", &format!("pa{at}"), &members));
     }
     let members = [
-        ("n_lane_axes", l.lane_labels.len().to_string()),
+        ("n_sample_axes", l.sample_labels.len().to_string()),
         ("block", l.block.to_string()),
         ("active_map_slot", index(l.active_map_slot)),
         ("active_count_slot", index(l.active_count_slot)),
@@ -474,17 +478,18 @@ fn launch(out: &mut Out, unit: &UnitMeta) -> String {
         ("index_count_slot", index(l.index_count_slot)),
         ("n_plane_axes", axes.len().to_string()),
         ("group", l.group.to_string()),
-        ("lane_labels", out.labels("lane_labels", &l.lane_labels)),
         (
-            "lane_extents",
-            out.numbers("int64_t", "lane_extents", &l.lane_extents),
+            "sample_labels",
+            out.labels("sample_labels", &l.sample_labels),
+        ),
+        (
+            "sample_extents",
+            out.numbers("int64_t", "sample_extents", &l.sample_extents),
         ),
         (
             "plane_axes",
             out.pointers("eg_unit_plane_axes", "plane_axes", &axes),
         ),
-        ("host_box", out.thread_box("host_box", &l.host_box)),
-        ("device_box", out.thread_box("device_box", &l.device_box)),
     ];
     out.record("eg_unit_launch", "launch", &members)
 }
@@ -504,24 +509,8 @@ fn finish(out: &mut Out, unit: &UnitMeta) -> String {
         ("steps_max", f.steps_max.unwrap_or(0).to_string()),
         ("step_ops", f.step_ops.unwrap_or(-1).to_string()),
         ("fp64_ops_ir", f.fp64_ops_ir.unwrap_or(-1).to_string()),
-        (
-            "host_steps_reverse",
-            out.steps_table("host_steps", &f.host_steps_reverse),
-        ),
-        (
-            "device_steps_reverse",
-            out.steps_table("device_steps", &f.device_steps_reverse),
-        ),
         ("n_events", f.n_events.to_string()),
         ("reserved1", "0".into()),
-        (
-            "device_persist_function",
-            lit_or_null(&f.device_persist_function),
-        ),
-        (
-            "device_range_function",
-            lit_or_null(&f.device_range_function),
-        ),
     ];
     format!("&{}", out.record("eg_unit_finish", "finish", &members))
 }
@@ -554,11 +543,13 @@ fn stages(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
         let members = [
             ("n_cells_in", s.cells_in.len().to_string()),
             ("n_cells_out", s.cells_out.len().to_string()),
-            ("reserved0", "0".into()),
+            ("space", s.space.c_name().into()),
             ("unit", format!("&{unit_ref}")),
             ("cells_in", out.names(&format!("st{at}_in"), &s.cells_in)),
             ("cells_out", out.names(&format!("st{at}_out"), &s.cells_out)),
             ("team", team),
+            ("keyed", index(s.keyed)),
+            ("reserved0", "0".into()),
         ];
         all.push(out.record("eg_unit_stage", &format!("st{at}"), &members));
     }
@@ -616,10 +607,10 @@ fn derived(out: &mut Out, derived: Option<&Derived>) -> String {
     format!("&{}", out.record("eg_unit_derived", "derived", &members))
 }
 
-/// An extent of a stored plane: the header's name for the run's lane count, else the number.
+/// An extent of a stored plane: the header's name for the run's sample count, else the number.
 fn extent(n: i64) -> String {
-    if n == GEMM_PER_LANE {
-        "EG_GEMM_PER_LANE".into()
+    if n == GEMM_PER_SAMPLE {
+        "EG_GEMM_PER_SAMPLE".into()
     } else {
         n.to_string()
     }
@@ -653,7 +644,7 @@ fn gemm(out: &mut Out, gemm: Option<&Gemm>) -> String {
         .collect();
     let members = [
         ("n_calls", calls.len().to_string()),
-        ("lane_fanin", g.lane_fanin.to_string()),
+        ("sample_fanin", g.sample_fanin.to_string()),
         (
             "calls",
             out.pointers("eg_unit_gemm_call", "gemm_calls", &calls),
@@ -675,8 +666,7 @@ fn group(out: &mut Out, group: Option<&Group>) -> String {
             let members = [
                 ("dtype", p.dtype.c_name().into()),
                 ("rank", p.shape.len().to_string()),
-                ("host_realisation", p.host_realisation.c_name().into()),
-                ("device_realisation", p.device_realisation.c_name().into()),
+                ("reserved0", "0".into()),
                 (
                     "shape",
                     out.numbers("int64_t", &format!("gs{at}_shape"), &p.shape),
@@ -717,57 +707,131 @@ fn group(out: &mut Out, group: Option<&Group>) -> String {
     format!("&{}", out.record("eg_unit_group", "group", &members))
 }
 
+/// The target records of a unit, sorted by key as the header states, as the pointer array's name; NULL for a unit no library lowered.
+fn targets(out: &mut Out, unit: &UnitMeta) -> String {
+    let mut held: Vec<&TargetRecord> = unit.targets.iter().collect();
+    held.sort_by(|a, b| a.key.cmp(&b.key));
+    let records: Vec<String> = held
+        .iter()
+        .enumerate()
+        .map(|(at, record)| target(out, at, record))
+        .collect();
+    out.pointers("eg_unit_target", "targets", &records)
+}
+
+/// The record of one target, as the name of its object.
+fn target(out: &mut Out, at: usize, record: &TargetRecord) -> String {
+    let facts: Vec<String> = record
+        .facts
+        .iter()
+        .enumerate()
+        .map(|(n, fact)| {
+            let (kind, text, number) = match &fact.value {
+                FactValue::Text(text) => ("EG_FACT_TEXT", lit(text), "0".to_string()),
+                FactValue::Number(number) => ("EG_FACT_NUMBER", "NULL".into(), number.to_string()),
+            };
+            let members = [
+                ("kind", kind.into()),
+                ("name", lit(&fact.name)),
+                ("text", text),
+                ("number", number),
+            ];
+            out.record("eg_unit_fact", &format!("t{at}_f{n}"), &members)
+        })
+        .collect();
+    let folds: Vec<String> = record.folds.iter().map(lit_or_null).collect();
+    let realisations: Vec<String> = record
+        .realisations
+        .iter()
+        .map(|r| r.c_name().to_string())
+        .collect();
+    let members = [
+        ("n_folds", folds.len().to_string()),
+        ("n_realisations", realisations.len().to_string()),
+        ("n_facts", facts.len().to_string()),
+        ("key", lit(&record.key)),
+        ("entry", lit_or_null(&record.entry)),
+        (
+            "box",
+            out.thread_box(&format!("t{at}_box"), &record.thread_box),
+        ),
+        (
+            "steps_reverse",
+            out.steps_table(&format!("t{at}_steps"), &record.steps_reverse),
+        ),
+        (
+            "folds",
+            out.array("char* const", &format!("t{at}_folds"), &folds),
+        ),
+        (
+            "realisations",
+            out.array(
+                "eg_scratch_realisation",
+                &format!("t{at}_realisations"),
+                &realisations,
+            ),
+        ),
+        (
+            "facts",
+            out.pointers("eg_unit_fact", &format!("t{at}_facts"), &facts),
+        ),
+    ];
+    out.record("eg_unit_target", &format!("t{at}"), &members)
+}
+
+/// The `fault_slot` member of a unit: the ordinal of its fault cells when it is checked, else -1.
+fn fault_slot(unit: &UnitMeta) -> Result<String, Refusal> {
+    if unit.flags & UNIT_CHECKED == 0 {
+        return Ok("-1".into());
+    }
+    unit.body
+        .slots
+        .iter()
+        .position(|slot| slot.name == FAULT_PLANE)
+        .map(|at| at.to_string())
+        .ok_or_else(|| fault(format!("the checked unit {} has no fault cells", unit.name)))
+}
+
 /// One unit's objects; returns the unit record's name.
 fn unit(out: &mut Out, unit: &UnitMeta) -> Result<String, Refusal> {
     let stage_list = stages(out, unit)?;
     let derived_list = derived(out, unit.derived.as_ref());
     let gemm_record = gemm(out, unit.gemm.as_ref());
     let group_record = group(out, unit.group.as_ref());
+    let target_list = targets(out, unit);
     let (body, launch, finish) = (body(out, unit)?, launch(out, unit), finish(out, unit));
     let members = [
         ("flags", flags(unit.flags, &UNIT_FLAGS)),
         ("name", lit(&unit.name)),
         ("digest", digest_bytes(&unit.digest)?),
         ("pattern", unit.pattern.c_name().into()),
-        ("scalar_type", unit.scalar_type.c_name().into()),
-        ("host_entry", lit_or_null(&unit.host_entry)),
-        ("device_image", lit_or_null(&unit.device_image)),
-        ("device_function", lit_or_null(&unit.device_function)),
-        ("device_image_bytes", unit.device_image_bytes.to_string()),
-        ("device_image_format", unit.device_image_format.c_name()),
+        ("precision", unit.precision.c_name().into()),
         ("n_stages", unit.stages.len().to_string()),
+        ("reserved1", "0".into()),
         ("stages", stage_list),
         ("body", format!("&{body}")),
         ("launch", format!("&{launch}")),
         ("finish", finish),
-        ("device_image_size", lit_or_null(&unit.device_image_size)),
         ("derived", derived_list),
-        ("device_compiler", lit_or_null(&unit.device_compiler)),
-        ("device_flags", lit_or_null(&unit.device_flags)),
-        ("device_ptx_isa", unit.device_ptx_isa.to_string()),
-        ("reserved1", "0".into()),
         ("gemm", gemm_record),
-        // the record is of an unchecked unit: no EG_UNIT_CHECKED flag, and the header's absent value (-1) for the fault slot, which
-        // an omitted member would leave at 0, the number of a real slot
-        ("fault_slot", "-1".into()),
+        // a checked unit names the slot of its fault cells; any other states the header's absent value (-1), which an omitted
+        // member would leave at 0, the number of a real slot
+        ("fault_slot", fault_slot(unit)?),
         ("reserved2", "0".into()),
         ("group", group_record),
+        ("address_bytes", unit.address_bytes.to_string()),
+        ("n_targets", unit.targets.len().to_string()),
+        ("targets", target_list),
     ];
     Ok(out.record("eg_unit_meta", "meta", &members))
 }
 
 /// The C source of the meta of one kernel's units.
-pub fn source(library: &LibraryMeta, units: &[&UnitMeta]) -> Result<String, Refusal> {
+pub fn source(units: &[&UnitMeta]) -> Result<String, Refusal> {
     let mut out = Out {
         text: PRELUDE.to_string(),
         unit: String::new(),
     };
-    if library.schema_major != SCHEMA_MAJOR {
-        return Err(fault(format!(
-            "the records are written for schema major {SCHEMA_MAJOR}, not {}",
-            library.schema_major
-        )));
-    }
     let mut named = vec![];
     for (at, held) in units.iter().enumerate() {
         out.unit = format!("u{at}");
@@ -777,8 +841,8 @@ pub fn source(library: &LibraryMeta, units: &[&UnitMeta]) -> Result<String, Refu
     let list = out.pointers("eg_unit_meta", "units", &named);
     let members = [
         ("schema_major", "EG_META_SCHEMA_MAJOR".into()),
-        ("schema_minor", library.schema_minor.to_string() + "u"),
         ("n_units", named.len().to_string() + "u"),
+        ("reserved0", "0".into()),
         ("units", list),
     ];
     let lib = out.record("eg_library_meta", "meta", &members);
@@ -837,6 +901,22 @@ mod tests {
     }
 
     #[test]
+    fn the_library_record_is_written_member_by_member_as_the_header_states_it() {
+        let text = source(&[]).unwrap();
+        let record = text
+            .lines()
+            .find(|line| line.contains("struct eg_library_meta lib_meta"))
+            .unwrap();
+        assert!(
+            record.ends_with(
+                "{M(struct_size, sizeof(struct eg_library_meta)), M(schema_major, EG_META_SCHEMA_MAJOR), \
+                 M(n_units, 0u), M(reserved0, 0), M(units, NULL)};"
+            ),
+            "{record}"
+        );
+    }
+
+    #[test]
     fn the_three_valid_segmented_records_are_written() {
         assert!(check_dispatch(&lister()).is_ok());
         assert!(check_dispatch(&fixed()).is_ok());
@@ -882,7 +962,7 @@ mod tests {
         ];
         for record in &torn {
             let why = check_dispatch(record).expect_err("a record that disagrees");
-            assert_eq!(why.kind, aether_writers::refuse::RefusalKind::Fault);
+            assert_eq!(why.kind, aether_contract::refuse::RefusalKind::Fault);
         }
     }
 
@@ -928,7 +1008,41 @@ mod tests {
         ];
         for record in &torn {
             let why = check_dispatch(record).expect_err("an automatic record that disagrees");
-            assert_eq!(why.kind, aether_writers::refuse::RefusalKind::Fault);
+            assert_eq!(why.kind, aether_contract::refuse::RefusalKind::Fault);
         }
+    }
+
+    #[test]
+    fn an_unpriced_branch_cost_states_its_bit_and_a_priced_one_does_not() {
+        let costs = [
+            BranchCost::default(),
+            BranchCost {
+                unpriced: true,
+                ..BranchCost::default()
+            },
+            BranchCost {
+                unpriced: true,
+                stores: Some(1.0),
+                ..BranchCost::default()
+            },
+        ];
+        let mut out = Out {
+            text: String::new(),
+            unit: "u".into(),
+        };
+        branch_costs(&mut out, 0, &costs).unwrap();
+        // oracle: the header's own names, one member list per record, the flags first
+        let flags_of = |j: usize| {
+            let record = out
+                .text
+                .lines()
+                .find(|l| l.contains(&format!("u_d0_cost{j} =")))
+                .unwrap();
+            let after = record.split("M(flags, ").nth(1).unwrap();
+            after.split("), M(arith32").next().unwrap().to_string()
+        };
+        assert_eq!(flags_of(0), "0u");
+        assert_eq!(flags_of(1), "EG_BRANCH_UNPRICED");
+        assert_eq!(flags_of(2), "EG_BRANCH_HAS_STORES | EG_BRANCH_UNPRICED");
     }
 }

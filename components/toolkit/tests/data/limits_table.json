@@ -1,1 +1,1 @@
-{"tools": {}, "limits": {"jobs": {"env": "HAWK_COMPILE_JOBS", "default": 2}}}
+{"passed_variables":["PATH"],"tools": {}, "limits": {"jobs": {"env": "HAWK_COMPILE_JOBS", "default": 2}}}

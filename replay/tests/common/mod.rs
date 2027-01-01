@@ -11,3 +11,21 @@ pub fn skipped(variable: Option<&str>, reason: &str) {
         None => println!("skipped: {test}: {reason}"),
     }
 }
+
+/// The plain-C library's machine answer for this machine, as text; none when it has no C compiler.
+#[allow(
+    dead_code,
+    reason = "only the files that build with the plain-C library use it"
+)]
+pub fn c_machine(root: &std::path::Path) -> Option<String> {
+    use codec::json::{self, J};
+    let ask = format!(
+        r#"{{"target": "embedded-c", "options": {{}}, "opt_level": "O1", "root": "{}"}}"#,
+        root.display()
+    );
+    let answer = aerie_lowering::tool::machine(&aerie_embedded_c_lib::CBackend, &ask).unwrap();
+    match json::parse(&answer).unwrap().get("tools_absent") {
+        Some(J::Str(_)) => None,
+        _ => Some(answer),
+    }
+}

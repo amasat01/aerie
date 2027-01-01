@@ -2,7 +2,7 @@
 //! for the running GPU and the driver's release, take a pin from the ask or from the environment variable the table names, and clamp
 //! the result to the archs the toolkit can target. Library names, function names, attribute numbers and the spelling of an arch are
 //! the table's; [`probe`] is what the library registers under the table's `device` member.
-use rcore::json::J;
+use codec::json::J;
 use std::ffi::c_int;
 use toolkit::dl::Library;
 use toolkit::refusal::{Done, Refusal};
@@ -114,7 +114,7 @@ fn call_name<'a>(calls: &'a J, key: &str) -> Done<&'a str> {
 /// Refuses a table whose `driver` record lacks a member.
 pub fn probe_driver(spec: &J) -> Done<Result<Driver, String>> {
     let names = wire::texts(spec, "libraries", "device.driver")?;
-    let Some(lib) = Library::open_first(&names) else {
+    let Some(lib) = Library::open_first(&names, &[]) else {
         return Ok(Err(format!(
             "no driver library found (looked for {})",
             names.join(", ")
@@ -169,24 +169,22 @@ fn decode_release(spec: &J, encoded: i64) -> Done<String> {
     Ok(format!("{}.{}", encoded / major, (encoded % major) / minor))
 }
 
-/// The arch of the current device (else device 0) by the table's attributes and `arch_format`.
+/// The arch of device 0 by the table's attributes and `arch_format`. It is read by ordinal: the probe runs where no context is
+/// current, and asking the driver for the current one is an error there.
 fn gpu_arch(spec: &J, lib: &Library, calls: &J) -> Done<Option<String>> {
     // SAFETY: the table states these names as the functions with the signatures of the aliases above.
-    let (current, ordinal, attribute) = unsafe {
+    let (ordinal, attribute) = unsafe {
         (
-            lib.function::<OutInt>(call_name(calls, "current_device")?),
             lib.function::<ByOrdinal>(call_name(calls, "device_by_ordinal")?),
             lib.function::<Attribute>(call_name(calls, "attribute")?),
         )
     };
-    let (Some(current), Some(ordinal), Some(attribute)) = (current, ordinal, attribute) else {
+    let (Some(ordinal), Some(attribute)) = (ordinal, attribute) else {
         return Ok(None);
     };
     let mut device: c_int = 0;
-    // SAFETY: `device` is a valid out-pointer for both calls.
-    let found =
-        unsafe { current(&raw mut device) } == 0 || unsafe { ordinal(&raw mut device, 0) } == 0;
-    if !found {
+    // SAFETY: `device` is a valid out-pointer for the call.
+    if unsafe { ordinal(&raw mut device, 0) } != 0 {
         return Ok(None);
     }
     let attributes = wire::need(spec, "attributes", "device.driver")?;

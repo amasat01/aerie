@@ -2,13 +2,13 @@
 //! of the image are exercised against scripts), and the named refusals of a build: budget, timeout, memory, failure.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{fake_compiler, member, one_tool_table, output_of, runs, scratch, script, unit};
-use rcore::json::J;
 use std::fs;
 use std::path::PathBuf;
 use toolkit::{wire, Env, Kind, Toolkit};
 
-const TABLE: &str = r#"{"tools":{
+const TABLE: &str = r#"{"passed_variables":["PATH","NVCC_PREPEND_FLAGS","NVCC_APPEND_FLAGS"],"tools":{
   "compiler":{"rules":[{"env":"FAKE_NVCC","required":true}]},
   "host_compiler":{"rules":[{"env":"FAKE_HOST","required":true}]}}}"#;
 
@@ -108,7 +108,7 @@ fn a_device_image_is_built_embedded_and_linked_with_fake_tools_and_a_second_link
 
 /// A toolkit over the fake of `dir` whose limits read the environment variables of the table.
 fn limited(dir: &std::path::Path, extra: &[(&str, &str)]) -> Toolkit {
-    let table = r#"{"tools":{"compiler":{"rules":[{"env":"FAKE_CXX","required":true}],"fix":"set FAKE_CXX"}},
+    let table = r#"{"passed_variables":["PATH","NVCC_PREPEND_FLAGS","NVCC_APPEND_FLAGS"],"tools":{"compiler":{"rules":[{"env":"FAKE_CXX","required":true}],"fix":"set FAKE_CXX"}},
         "limits":{"source_budget":{"env":"T_BUDGET","default":8388608},"timeout":{"env":"T_TIMEOUT","default":1800}}}"#;
     let fake = dir.join("fakecc").display().to_string();
     let mut pairs = vec![("FAKE_CXX", fake.as_str()), ("PATH", "/bin:/usr/bin")];
@@ -147,12 +147,7 @@ fn a_tool_over_its_time_is_refused_by_name_and_publishes_nothing() {
         .build(&unit("u", "int x;"), &dir.join("s"))
         .unwrap_err();
     assert_eq!(refused.kind, Kind::TimedOut);
-    assert!(!dir
-        .join("s")
-        .read_dir()
-        .unwrap()
-        .flatten()
-        .any(|e| e.path().join("record.json").exists()));
+    assert!(!common::holds_a_slot(&dir.join("s")));
 }
 
 #[test]
@@ -285,7 +280,7 @@ fn a_hit_on_an_object_built_under_another_unit_name_links_the_file_the_store_hol
         ("FAKE_HOST", linker.to_str().unwrap()),
         ("PATH", "/bin:/usr/bin"),
     ]);
-    let table = r#"{"tools":{
+    let table = r#"{"passed_variables":["PATH","NVCC_PREPEND_FLAGS","NVCC_APPEND_FLAGS"],"tools":{
       "compiler":{"rules":[{"env":"FAKE_NVCC","required":true}]},
       "linker":{"rules":[{"env":"FAKE_HOST","required":true}]}}}"#;
     let tk = common::new_toolkit(table, &[], env).unwrap();

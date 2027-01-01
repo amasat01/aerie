@@ -11,8 +11,9 @@
 //! A record without digests is no slot either; it is rebuilt once and then carries them.
 use crate::refusal::{Done, Kind, Refusal};
 use crate::wire;
-use rcore::json::J;
-use rcore::sha256;
+use aerie_record::store::Layout;
+use codec::json::J;
+use codec::sha256;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -159,7 +160,7 @@ impl Store {
                 "store key {key:?} is not lower-case hex"
             )));
         }
-        Ok(self.root.join(&key[..2]).join(key))
+        Ok(Layout::new(&self.root).units().join(&key[..2]).join(key))
     }
 
     /// The whole slot at `slot`, if there is one.
@@ -206,31 +207,35 @@ impl Store {
     /// # Errors
     /// Refuses with a [`Refusal`](crate::refusal::Refusal) that names what is wrong with the request or the tool.
     pub fn get_or_build(&self, key: &str, build: impl FnOnce(&Path) -> Done<Built>) -> Done<Entry> {
-        self.slot_built(key, build, true)
+        self.get_or_build_holding(key, |_| true, build)
     }
 
-    /// As [`Store::get_or_build`], for a slot that is no build (a kept probe answer): the hit and miss counters do not count it.
-    pub(crate) fn keep(&self, key: &str, build: impl FnOnce(&Path) -> Done<Built>) -> Done<Entry> {
-        self.slot_built(key, build, false)
-    }
-
-    /// The slot of `key`, built when no asker has built it; `counted` says whether the hit and miss counters see it.
-    fn slot_built(
+    /// As [`Store::get_or_build`], for a slot whose key cannot cover everything its build read: `holds` is asked of every slot found,
+    /// and one it refuses is built again, as a damaged one is.
+    ///
+    /// # Errors
+    /// Refuses with a [`Refusal`](crate::refusal::Refusal) that names what is wrong with the request or the tool.
+    pub fn get_or_build_holding(
         &self,
         key: &str,
+        holds: impl Fn(&Entry) -> bool,
         build: impl FnOnce(&Path) -> Done<Built>,
-        counted: bool,
     ) -> Done<Entry> {
-        let count = |counter: &AtomicU64| {
-            if counted {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-        };
         let slot = self.slot(key)?;
-        if let Some(entry) = Self::find(&slot) {
-            count(&HITS);
+        if let Some(entry) = Self::find(&slot).filter(|e| holds(e)) {
+            HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(entry);
         }
+        Layout::new(&self.root).marking(|| self.build_missing(&slot, &holds, build))
+    }
+
+    /// Builds the slot `slot` under its lock, creating the folders it needs (called inside the marking of the root).
+    fn build_missing(
+        &self,
+        slot: &Path,
+        holds: &impl Fn(&Entry) -> bool,
+        build: impl FnOnce(&Path) -> Done<Built>,
+    ) -> Done<Entry> {
         let parent = slot.parent().unwrap_or(&self.root);
         fs::create_dir_all(parent).map_err(|e| Refusal::io("cannot create", parent, &e))?;
         let lock_path = slot.with_extension("lock");
@@ -238,20 +243,24 @@ impl Store {
             File::create(&lock_path).map_err(|e| Refusal::io("cannot create", &lock_path, &e))?;
         lock.lock()
             .map_err(|e| Refusal::io("cannot lock", &lock_path, &e))?;
-        match Self::inspect(&slot) {
-            Lookup::Whole(entry) => {
-                count(&HITS);
+        match Self::inspect(slot) {
+            Lookup::Whole(entry) if holds(&entry) => {
+                HITS.fetch_add(1, Ordering::Relaxed);
                 return Ok(entry);
             }
+            Lookup::Whole(_) => {
+                // what the build read has changed under the same key: no record is trusted while the rebuild is under way
+                let _ = fs::remove_file(slot.join("record.json"));
+            }
             Lookup::Absent(Absence::Damaged(_)) => {
-                count(&DAMAGED);
+                DAMAGED.fetch_add(1, Ordering::Relaxed);
                 // No record is trusted while the rebuild is under way, so a builder that dies leaves no damaged slot to serve.
                 let _ = fs::remove_file(slot.join("record.json"));
             }
             Lookup::Absent(_) => {}
         }
-        count(&MISSES);
-        publish(&slot, build)
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        publish(slot, build)
     }
 }
 
@@ -299,6 +308,10 @@ fn publish(slot: &Path, build: impl FnOnce(&Path) -> Done<Built>) -> Done<Entry>
         })
     });
     let _ = fs::remove_dir_all(&scratch);
+    if outcome.is_err() {
+        // a failed build leaves no empty slot folder behind; a slot that holds anything is not empty and stays
+        let _ = fs::remove_dir(slot);
+    }
     outcome
 }
 

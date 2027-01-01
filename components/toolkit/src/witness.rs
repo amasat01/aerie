@@ -10,8 +10,8 @@ use crate::run;
 use crate::store::{Built, Store};
 use crate::toolkit::Toolkit;
 use crate::wire;
-use rcore::json::J;
-use rcore::sha256;
+use codec::json::J;
+use codec::sha256;
 use std::path::Path;
 
 /// Where an `{include:<tree>}` place of a probe points.
@@ -72,16 +72,20 @@ impl Toolkit {
         let mut out = vec![];
         for witness in list.arr() {
             let name = wire::text(witness, "name", "witness")?;
-            out.push((name.to_string(), self.witness(machine, witness, root)?));
+            out.push((
+                name.to_string().into(),
+                self.witness(machine, witness, root)?,
+            ));
         }
-        Ok(J::Obj(out))
+        Ok(J::Obj(out.into()))
     }
 
     /// One witness. A witness that could not be built or run answers `unrun` and is not kept: its cause may pass.
     fn witness(&self, machine: &Machine, witness: &J, root: Option<&Path>) -> Done<J> {
         let source = wire::text(witness, "source", "witness")?;
         let mut terms = vec![
-            "toolkit.witness/1".to_string(),
+            "toolkit.witness/2".to_string(),
+            machine.environment.clone(),
             source.to_string(),
             self.processor_identity(),
         ];
@@ -122,9 +126,7 @@ impl Toolkit {
     /// Builds and runs the witness; a `ToolFailed` refusal says why it could not.
     fn measure(&self, machine: &Machine, witness: &J) -> Done<String> {
         let dir = scratch_dir()?;
-        let outcome = self.measure_in(machine, witness, &dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        outcome
+        self.measure_in(machine, witness, dir.as_ref())
     }
 
     /// `measure` in the folder `dir`.

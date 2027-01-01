@@ -1,7 +1,7 @@
 //! The identity of the machine the tools run on: a digest naming the processor, the term a key needs when a result depends on the
 //! instruction set. A native build is the same flag text on every processor, so the digest keeps a shared store from serving one
 //! processor's binary to another. The two system queries it is made of are shared by the host facts.
-use rcore::sha256;
+use codec::sha256;
 use std::fs;
 use std::process::Command;
 

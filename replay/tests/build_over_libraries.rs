@@ -1,17 +1,25 @@
-//! A build over the host and the device library: the device library leads and states a record, the host library lowers to it, and
-//! `merge` joins the two answers. A library's texts do not change with the other's presence, a companion refuses a cut it cannot
-//! meet, the answer states the steps table and the dispatch costs of its target, and a reserved kernel name is refused.
+//! A build over the host and the device library: each library lowers from the request and its own card, and `merge` joins the two
+//! answers. A library's texts do not change with the other's presence, the merge refuses a stray unit and answers that share no
+//! unit, the answer states the steps table and the dispatch costs of its target, a reserved kernel name is refused, and an emulated
+//! device kernel lowers by the correction planes its declaration states.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod fakes;
+mod merge_input;
 use aerie_lowering::backend::Backend;
-use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, LaneAxis};
+use aerie_lowering::lower::request::{KernelAnswer, KernelRequest, SampleAxis, Settings};
 use aerie_lowering::tool;
-use aether_writers::contract::types::Target;
+use aerie_replay::Target;
+use aether_contract::json::Contract;
+use codec::json::{self, J};
 use fakes::{script, store};
 use raptor_ir::door::{rx_ctx_free, rx_ctx_new, RX_OK};
 use raptor_ir::dump::rx_load;
 use raptor_ir::record::Ctx;
-use rcore::json::{self, J};
-use std::path::Path;
 
 /// The device compiler identity the device facts are asked with.
 const DEVICE_COMPILER: &str =
@@ -37,7 +45,7 @@ fn kernel_dumped(text: &str) -> (*mut Ctx, u32, Vec<u32>) {
             text.len(),
             handles.as_mut_ptr(),
             handles.len(),
-            &mut n,
+            &raw mut n,
         )
     };
     assert_eq!(status, RX_OK);
@@ -74,39 +82,57 @@ fn plain_kernel() -> (*mut Ctx, u32) {
 
 /// The request of the kernel for one target, with the facts that target's library states.
 fn request_for(target: Target, sink: u32) -> KernelRequest {
+    request_over(target, "Float64", &format!("[{sink}]"), "[]", "[]")
+}
+
+/// The request of a kernel of the sinks and declared slots (JSON arrays) over the sample axes `sample_space`, built at `scalar`, for
+/// one target, with the facts that target's library states.
+fn request_over(
+    target: Target,
+    scalar: &str,
+    sinks: &str,
+    declared: &str,
+    sample_space: &str,
+) -> KernelRequest {
     let base = format!(
-        r#"{{"v": 1, "name": "k", "scalar": "Float64", "targets": ["Host"], "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": [{sink}], "declared": [], "exempt": []}}}}, "facts": {{"Host": "{{}}"}}}}"#
+        r#"{{"name": "k", "precision": "{scalar}", "target": "host", "kind": {{"guard": "Default", "active_set": false, "sink": "Plain"}}, "body": {{"Plain": {{"name": "k", "sinks": {sinks}, "declared": {declared}, "exempt": []}}}}, "sample_space": {sample_space}}}"#
     );
     let mut request = KernelRequest::from_json(&base).unwrap();
-    let dir = aerie_replay::merged_facts();
     let (name, compiler, stated) = match target {
-        Target::Host => ("host", HOST_COMPILER, r#"{"headers":"roots"}"#),
-        Target::Device => ("cuda", DEVICE_COMPILER, "{}"),
+        Target::Host => ("host", HOST_COMPILER, r#"{"headers":"roots","gcc":false}"#),
+        Target::Device => ("cuda", DEVICE_COMPILER, r#"{"device_release":"12.6"}"#),
     };
-    let facts = aerie_replay::answer_named(
-        &dir,
-        name,
-        compiler,
-        &aerie_cpu_lib::host_state::probe(),
-        stated,
-    )
-    .unwrap();
-    request.targets = vec![target];
-    request.facts = vec![(target, facts)];
+    let facts =
+        aerie_replay::answer_named(name, compiler, &aerie_cpu_lib::host_state::probe(), stated)
+            .unwrap();
+    request.target = name.into();
+    request.facts = facts;
+    // the machine answer the door keeps beside the facts, which the merge hands on into the build asks
+    request.machine = Some(
+        Contract::parse(&format!(
+            r#"{{"key":"replay-{target:?}","stated":{{}},"tools_absent":null}}"#
+        ))
+        .unwrap()
+        .0,
+    );
     request.image_format = (target == Target::Device).then(|| "Cubin".to_string());
     request
 }
 
-/// What the library of the request's one target answers to the request, from the data files of that library's folder of the
-/// checkout: its answer text, or the status and the error text as the door gives them.
+/// What the library of the request's one target answers to the request, from the data documents compiled into that library: its
+/// answer text, or the status and the error text as the door gives them.
 fn lowered(ctx: *mut Ctx, request: &KernelRequest) -> Result<String, String> {
-    let target = request.targets[0];
-    let facts_dir = Path::new(aerie_replay::facts_of(target));
+    let target = match request.target.as_str() {
+        "cuda" => Target::Device,
+        _ => Target::Host,
+    };
     let text = request.to_json();
     let done = match target {
-        Target::Host => aerie_lowering::lower::lower(&aerie_cpu_lib::Cpu, ctx, &text, facts_dir),
+        Target::Host => {
+            aerie_lowering::lower::lower(&aerie_cpu_lib::Cpu, ctx, &text, &request.facts)
+        }
         Target::Device => {
-            aerie_lowering::lower::lower(&aerie_cuda_lib::Cuda, ctx, &text, facts_dir)
+            aerie_lowering::lower::lower(&aerie_cuda_lib::Cuda, ctx, &text, &request.facts)
         }
     };
     match done {
@@ -119,23 +145,19 @@ fn lowered(ctx: *mut Ctx, request: &KernelRequest) -> Result<String, String> {
     }
 }
 
-/// The device answer of a build whose companion is the host, and the host answer lowered to its record.
+/// The device answer and the host answer to one kernel, each lowered as the library of its target does.
 fn both(ctx: *mut Ctx, sink: u32) -> (String, String) {
-    let mut lead = request_for(Target::Device, sink);
-    lead.companions = vec![Target::Host];
-    let lead_text = lowered(ctx, &lead).unwrap();
-    let record = KernelAnswer::from_json(&lead_text).unwrap().peer.unwrap();
-    let mut beside = request_for(Target::Host, sink);
-    beside.peer = Some((Target::Device, record));
-    (lead_text, lowered(ctx, &beside).unwrap())
+    let lead = lowered(ctx, &request_for(Target::Device, sink)).unwrap();
+    let beside = lowered(ctx, &request_for(Target::Host, sink)).unwrap();
+    (lead, beside)
 }
 
-/// The texts of every unit of an answer, with their targets.
-fn texts_of(answer: &str) -> Vec<(Target, String)> {
+/// The texts of every unit of an answer, with the keys of their targets.
+fn texts_of(answer: &str) -> Vec<(String, String)> {
     let parsed = KernelAnswer::from_json(answer).unwrap();
     let units = parsed.units.iter();
     units
-        .flat_map(|u| u.texts.iter().map(|t| (t.target, t.text.clone())))
+        .flat_map(|u| u.texts.iter().map(|t| (t.key.clone(), t.text.clone())))
         .collect()
 }
 
@@ -151,39 +173,109 @@ fn a_library_states_the_same_texts_whether_or_not_the_other_is_in_the_build() {
     unsafe { rx_ctx_free(ctx) };
 }
 
+/// The IR document of the kernel `name` of the example C++ project of the aether checkout, raised by the cpu library's raise entry.
+fn raised(name: &str) -> String {
+    let project = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../aether/tests/raise/project"
+    );
+    let out = std::env::temp_dir().join(format!("aerie_raised_{}", std::process::id()));
+    let request = format!(
+        r#"{{"entry": "{project}/physics/kernels.cpp", "kernels": ["{name}"], "roots": ["{project}/physics", "{project}/numerics"],
+            "include": ["{project}/physics/include", "{project}/numerics/include"], "out": "{}"}}"#,
+        out.display()
+    );
+    let table = aerie_replay::table_of(Target::Host);
+    // SAFETY: the request is valid for its length and the reply is the one `ask` prepares.
+    let answered = aerie_replay::ask(table, |reply| unsafe {
+        (table.raise)(request.as_ptr().cast(), request.len(), reply)
+    });
+    assert_eq!(answered.status, RX_OK, "{}", answered.text);
+    let answer = json::parse(&answered.text).unwrap();
+    let kernel = &answer.get("kernels").unwrap().arr()[0];
+    kernel.get("ir").and_then(J::str).unwrap().to_string()
+}
+
+/// Oracle: each library's acceptance of the request: the one document the cpu library raised is lowered from one context by the
+/// cpu and by the cuda library, and each answers the texts of its units.
 #[test]
-fn the_merge_of_the_two_answers_holds_both_targets_in_the_order_host_then_device() {
-    let (ctx, sink) = plain_kernel();
-    let (lead, beside) = both(ctx, sink);
-    // the answers are given in the other order than the merge's
-    let merged = aerie_lowering::lower::merge(&format!("[{lead},{beside}]")).unwrap();
-    let answer = KernelAnswer::from_json(&merged).unwrap();
-    let targets: Vec<Target> = answer.units[0].texts.iter().map(|t| t.target).collect();
-    assert_eq!(targets, [Target::Host, Target::Device]);
-    let meta = &answer.units[0].meta;
-    assert!(meta.host_entry.is_some() && meta.device_function.is_some());
-    assert!(answer.steps_reverse.host.is_some() && answer.steps_reverse.device.is_some());
-    assert!(answer.peer.is_none() && !answer.meta_source.is_empty());
-    let twice = aerie_lowering::lower::merge(&format!("[{lead},{lead}]")).unwrap_err();
-    assert!(twice.reason.contains("same target"), "{}", twice.reason);
+fn a_kernel_raised_once_is_built_by_the_cpu_and_the_cuda_library_alike() {
+    let (ctx, _, roots) = kernel_dumped(&raised("physics::drag"));
+    let sinks = format!("{roots:?}");
+    for target in [Target::Host, Target::Device] {
+        let request = request_over(target, "Float64", &sinks, "[]", "[]");
+        let answer = lowered(ctx, &request).unwrap_or_else(|why| panic!("{target:?}: {why}"));
+        assert!(!texts_of(&answer).is_empty(), "{target:?}: {answer}");
+    }
     // SAFETY: the context is not used again.
     unsafe { rx_ctx_free(ctx) };
 }
 
 #[test]
-fn a_companion_refuses_a_cut_it_cannot_meet_by_naming_both_cuts() {
+fn the_merge_of_the_two_answers_holds_both_targets_in_the_order_of_their_ids() {
     let (ctx, sink) = plain_kernel();
-    let mut lead = request_for(Target::Device, sink);
-    lead.companions = vec![Target::Host];
-    let mut record = KernelAnswer::from_json(&lowered(ctx, &lead).unwrap())
-        .unwrap()
-        .peer
-        .unwrap();
-    record.units = vec!["k".into(), "k_2".into()];
-    let mut beside = request_for(Target::Host, sink);
-    beside.peer = Some((Target::Device, record));
-    let why = lowered(ctx, &beside).unwrap_err();
-    assert!(why.contains("the cut") && why.contains("k_2"), "{why}");
+    let (lead, beside) = both(ctx, sink);
+    // the answers are given in the other order than the merge's
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &beside]))
+            .unwrap();
+    let answer = KernelAnswer::from_json(&merged).unwrap();
+    let keys: Vec<&str> = answer.units[0]
+        .texts
+        .iter()
+        .map(|t| t.key.as_str())
+        .collect();
+    assert_eq!(keys, ["cuda", "host"]);
+    let meta = &answer.units[0].meta;
+    let records: Vec<&str> = meta.targets.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(records, ["cuda", "host"]);
+    assert!(meta.targets.iter().all(|record| record.entry.is_some()));
+    assert!(answer.steps_reverse.host.is_some() && answer.steps_reverse.device.is_some());
+    assert_eq!(answer.meta_source, "");
+    let twice =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &lead]))
+            .unwrap_err();
+    assert!(
+        twice.reason.contains("two answers are for the target"),
+        "{}",
+        twice.reason
+    );
+    // SAFETY: the context is not used again.
+    unsafe { rx_ctx_free(ctx) };
+}
+
+/// A unit one answer lists that is no stage of a unit both list is refused by name; so are answers that share no unit.
+#[test]
+fn a_stray_unit_and_a_renamed_entry_are_refused_by_the_merge_alone() {
+    let (ctx, sink) = plain_kernel();
+    let (lead, beside) = both(ctx, sink);
+    let mut stray = KernelAnswer::from_json(&lead).unwrap();
+    let mut extra = stray.units[0].clone();
+    extra.meta.name = "other".into();
+    stray.units.push(extra);
+    let stray = stray.to_json();
+    let why =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&stray, &beside]))
+            .unwrap_err();
+    assert!(
+        why.reason.contains(
+            "merge: the unit \"other\" is listed by one answer and is no stage of a unit both list"
+        ),
+        "{}",
+        why.reason
+    );
+    let mut renamed = KernelAnswer::from_json(&beside).unwrap();
+    renamed.units[0].meta.name = "renamed".into();
+    let renamed = renamed.to_json();
+    let why =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &renamed]))
+            .unwrap_err();
+    assert!(
+        why.reason
+            .contains("merge: the answers list no unit of the same name"),
+        "{}",
+        why.reason
+    );
     // SAFETY: the context is not used again.
     unsafe { rx_ctx_free(ctx) };
 }
@@ -194,7 +286,7 @@ fn a_companion_refuses_a_cut_it_cannot_meet_by_naming_both_cuts() {
 fn the_merged_answer_states_the_dispatch_costs_of_a_host_only_build_with_every_member_unstated() {
     let (ctx, sink) = plain_kernel();
     let host = lowered(ctx, &request_for(Target::Host, sink)).unwrap();
-    let merged = aerie_lowering::lower::merge(&format!("[{host}]")).unwrap();
+    let merged = aerie_lowering::lower::merge(&merge_input::input(&["host"], &[&host])).unwrap();
     let costs = KernelAnswer::from_json(&merged)
         .unwrap()
         .dispatch_costs
@@ -246,69 +338,43 @@ fn a_kernel_named_after_a_reserved_name_is_refused_by_name() {
     unsafe { rx_ctx_free(ctx) };
 }
 
+/// What a library answers when the request states a setting key its card does not declare: it resets the key, lists it as left, and a
+/// merge of the targets that declare it in none refuses it by name.
+fn left_by_the_host_and_refused_by_the_merge(key: &str, state: impl Fn(&mut Settings)) {
+    let (ctx, sink) = plain_kernel();
+    let mut host = request_for(Target::Host, sink);
+    state(&mut host.settings);
+    let answer = lowered(ctx, &host).unwrap();
+    assert!(
+        answer.contains(&format!("\"settings_left\":{{\"undeclared\":[\"{key}\"]")),
+        "{answer}"
+    );
+    let why = aerie_lowering::lower::merge(&merge_input::input(&["host"], &[&answer])).unwrap_err();
+    assert!(
+        why.reason.contains(&format!(
+            "build settings key \"{key}\" is declared by none of the targets [\"host\"]"
+        )),
+        "{}",
+        why.reason
+    );
+    let mut device = request_for(Target::Device, sink);
+    state(&mut device.settings);
+    let taken = lowered(ctx, &device).unwrap();
+    assert!(taken.contains("\"undeclared\":[]"), "{taken}");
+    // SAFETY: the context is not used again.
+    unsafe { rx_ctx_free(ctx) };
+}
+
 #[test]
-fn a_setting_the_target_does_not_declare_is_refused_by_name_and_the_target_that_declares_it_takes_it(
+fn a_setting_the_target_does_not_declare_is_left_by_its_library_and_the_target_that_declares_it_takes_it(
 ) {
-    let (ctx, sink) = plain_kernel();
-    let mut host = request_for(Target::Host, sink);
-    host.settings.fold_rows = Some(2);
-    let why = lowered(ctx, &host).unwrap_err();
-    assert!(
-        why.contains("\"fold_rows\"") && why.contains("declared by none"),
-        "{why}"
-    );
-    let mut device = request_for(Target::Device, sink);
-    device.settings.fold_rows = Some(2);
-    lowered(ctx, &device).unwrap();
-    // SAFETY: the context is not used again.
-    unsafe { rx_ctx_free(ctx) };
+    left_by_the_host_and_refused_by_the_merge("fold_rows", |s| s.fold_rows = Some(2));
 }
 
 #[test]
-fn the_fast_entry_setting_is_refused_by_the_host_card_by_name_and_taken_by_the_device_card() {
-    // the host library has no fast entry points to build, so its card does not declare the setting and a host-only build is told so
-    let (ctx, sink) = plain_kernel();
-    let mut host = request_for(Target::Host, sink);
-    host.settings.fast_entries = true;
-    let why = lowered(ctx, &host).unwrap_err();
-    assert!(
-        why.contains("\"fast_entries\"") && why.contains("declared by none"),
-        "{why}"
-    );
-    let mut device = request_for(Target::Device, sink);
-    device.settings.fast_entries = true;
-    lowered(ctx, &device).unwrap();
-    // SAFETY: the context is not used again.
-    unsafe { rx_ctx_free(ctx) };
-}
-
-#[test]
-fn a_companion_takes_a_setting_the_leader_declares_and_refuses_one_that_neither_declares() {
-    let (ctx, sink) = plain_kernel();
-    let mut lead = request_for(Target::Device, sink);
-    lead.companions = vec![Target::Host];
-    lead.settings.fold_rows = Some(2);
-    let record = KernelAnswer::from_json(&lowered(ctx, &lead).unwrap())
-        .unwrap()
-        .peer
-        .unwrap();
-    assert!(record.settings.contains(&"fold_rows".to_string()));
-    // the host card does not name fold_rows; the leader's record does
-    let mut beside = request_for(Target::Host, sink);
-    beside.settings.fold_rows = Some(2);
-    beside.peer = Some((Target::Device, record.clone()));
-    lowered(ctx, &beside).unwrap();
-    // a record that does not list it leaves the companion to its own card
-    let mut silent = record;
-    silent.settings.retain(|key| key != "fold_rows");
-    beside.peer = Some((Target::Device, silent));
-    let why = lowered(ctx, &beside).unwrap_err();
-    assert!(
-        why.contains("\"fold_rows\"") && why.contains("declared by none"),
-        "{why}"
-    );
-    // SAFETY: the context is not used again.
-    unsafe { rx_ctx_free(ctx) };
+fn the_fast_entry_setting_is_left_by_the_host_card_and_taken_by_the_device_card() {
+    // the host library has no fast entry points to build, so its card does not declare the setting
+    left_by_the_host_and_refused_by_the_merge("fast_entries", |s| s.fast_entries = true);
 }
 
 /// The device answer `lead` with the define the leader states for a text that gates its fast entry points behind a macro (the plain
@@ -337,15 +403,19 @@ fn a_two_library_merge_keeps_the_defines_of_the_device_and_states_none_for_the_h
         stating.contains("\"defines\":{\"cuda\":[\"HAWK_FAST_ENTRIES=1\"]}"),
         "{stating}"
     );
-    let merged = aerie_lowering::lower::merge(&format!("[{stating},{beside}]")).unwrap();
+    let merged =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&stating, &beside]))
+            .unwrap();
     assert_eq!(
         defines(&merged),
         [("cuda".to_string(), "HAWK_FAST_ENTRIES=1".to_string())]
     );
-    let plain = aerie_lowering::lower::merge(&format!("[{lead},{beside}]")).unwrap();
+    let plain =
+        aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &beside]))
+            .unwrap();
     assert!(
-        !plain.contains("\"defines\""),
-        "an answer with no define has no member"
+        defines(&plain).is_empty() && !plain.contains("\"defines\":{"),
+        "a unit with no define states no member"
     );
     // SAFETY: the context is not used again.
     unsafe { rx_ctx_free(ctx) };
@@ -358,22 +428,23 @@ fn a_merged_pair_states_each_member_of_a_target_as_the_library_of_that_target_di
     let (ctx, sink) = plain_kernel();
     let (lead, beside) = both(ctx, sink);
     let merged = KernelAnswer::from_json(
-        &aerie_lowering::lower::merge(&format!("[{lead},{beside}]")).unwrap(),
+        &aerie_lowering::lower::merge(&merge_input::input(&["cuda", "host"], &[&lead, &beside]))
+            .unwrap(),
     )
     .unwrap();
     let (device, host) = (
         KernelAnswer::from_json(&lead).unwrap(),
         KernelAnswer::from_json(&beside).unwrap(),
     );
-    let of = |answer: &KernelAnswer, target: Target| {
+    let of = |answer: &KernelAnswer, target: &str| {
         let texts = answer.units.iter().flat_map(|u| &u.texts);
         texts
-            .filter(|t| t.target == target)
+            .filter(|t| t.key == target)
             .map(|t| format!("{t:?}"))
             .collect::<Vec<_>>()
     };
-    for (alone, target) in [(&host, Target::Host), (&device, Target::Device)] {
-        assert!(!of(alone, target).is_empty());
+    for (alone, target) in [(&host, "host"), (&device, "cuda")] {
+        assert_ne!(of(alone, target), [] as [std::string::String; 0]);
         assert_eq!(
             of(&merged, target),
             of(alone, target),
@@ -388,24 +459,8 @@ fn a_merged_pair_states_each_member_of_a_target_as_the_library_of_that_target_di
         &device.units[0].meta,
         &host.units[0].meta,
     );
-    assert_eq!(
-        (
-            &m.device_function,
-            &m.device_image_format,
-            &m.device_flags,
-            &m.launch.device_box
-        ),
-        (
-            &d.device_function,
-            &d.device_image_format,
-            &d.device_flags,
-            &d.launch.device_box
-        )
-    );
-    assert_eq!(
-        (&m.host_entry, &m.launch.host_box),
-        (&h.host_entry, &h.launch.host_box)
-    );
+    assert_eq!(m.record("cuda"), d.record("cuda"));
+    assert_eq!(m.record("host"), h.record("host"));
     // SAFETY: the context is not used again.
     unsafe { rx_ctx_free(ctx) };
 }
@@ -419,8 +474,11 @@ fn the_device_build_request_filled_from_the_merged_answer_carries_the_define_in_
 {
     let (ctx, sink) = plain_kernel();
     let (lead, beside) = both(ctx, sink);
-    let merged =
-        aerie_lowering::lower::merge(&format!("[{},{beside}]", with_device_define(&lead))).unwrap();
+    let merged = aerie_lowering::lower::merge(&merge_input::input(
+        &["cuda", "host"],
+        &[&with_device_define(&lead), &beside],
+    ))
+    .unwrap();
     let answer = KernelAnswer::from_json(&merged).unwrap();
     let defines: Vec<String> = answer.units[0]
         .defines
@@ -431,7 +489,7 @@ fn the_device_build_request_filled_from_the_merged_answer_carries_the_define_in_
     assert_eq!(defines, ["\"HAWK_FAST_ENTRIES=1\""]);
     let text = texts_of(&merged)
         .into_iter()
-        .find(|(target, _)| *target == Target::Device)
+        .find(|(target, _)| target == "cuda")
         .unwrap()
         .1;
     let root = store("merged_define_argv");
@@ -454,7 +512,7 @@ fn the_device_build_request_filled_from_the_merged_answer_carries_the_define_in_
     let ask = r#"{"target": "cuda", "options": {"arch": "sm_61"}, "opt_level": ""}"#;
     let machine = tool::machine(&aerie_cuda_lib::Cuda, ask).unwrap();
     let request = format!(
-        r#"{{"name": "k", "text": {text:?}, "machine": {machine}, "defines": [{}]}}"#,
+        r#"{{"name": "k", "text": {text:?}, "machine": {machine:?}, "defines": [{}]}}"#,
         defines.join(", ")
     );
     tool::build(&aerie_cuda_lib::Cuda, &request, &root).unwrap();
@@ -496,12 +554,12 @@ fn a_plane_the_request_states_a_broadcast_pattern_for_is_a_gathered_slot_with_th
 }
 
 #[test]
-fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_lane_axis() {
-    // each kernel of the working-set oracle that reads a matrix plane `A`, asked with no pattern and with one flag per lane axis
+fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_sample_axis() {
+    // each kernel of the working-set oracle that reads a matrix plane `A`, asked with no pattern and with one flag per sample axis
     for name in ["mv_small", "solve3", "mm_rolled", "inv_det"] {
         let (ctx, sink) = kernel_named(name);
         let mut plain = request_for(Target::Host, sink);
-        plain.lane_space = vec![LaneAxis {
+        plain.sample_space = vec![SampleAxis {
             label: Some("a".into()),
             extent: None,
         }];
@@ -510,7 +568,7 @@ fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_la
         for request in [plain, stated] {
             let answer = KernelAnswer::from_json(&lowered(ctx, &request).unwrap()).unwrap();
             for unit in &answer.units {
-                let axes = unit.meta.launch.lane_labels.len();
+                let axes = unit.meta.launch.sample_labels.len();
                 for slot in &unit.meta.body.slots {
                     let gathered = slot.flags & aerie_lowering::lower::unit_meta::SLOT_GATHER != 0;
                     assert_eq!(gathered, slot.gather.is_some(), "{name}: {}", slot.name);
@@ -525,10 +583,10 @@ fn no_unit_the_lowering_emits_is_gathered_without_a_keep_mask_of_one_flag_per_la
     }
 }
 
-/// Oracle: the requests hawk sends for three kernels over a grid of two lane axes (a: 3, b: 4), captured with their dumps in
+/// Oracle: the requests hawk sends for three kernels over a grid of two sample axes (a: 3, b: 4), captured with their dumps in
 /// `tests/data/broadcast_table_cases.json`: `bcast_two` reads a table of scalars the caller gives along `a` only (pattern
 /// [true, false], payload []), `vec_two` a table of three components given the same way (payload [3]), and `shared_two` a table
-/// with no pattern, one table for every lane.
+/// with no pattern, one table for every sample.
 #[test]
 fn a_table_of_scalars_with_a_stated_pattern_and_payload_is_a_gathered_lookup_and_no_other_table_is()
 {
@@ -546,12 +604,12 @@ fn a_table_of_scalars_with_a_stated_pattern_and_payload_is_a_gathered_lookup_and
         let case = cases.get(case).unwrap();
         let (ctx, sink, _) = kernel_dumped(case.get("dump").and_then(J::str).unwrap());
         let mut request = request_for(Target::Host, sink);
-        request.lane_space = case
-            .get("lane_space")
+        request.sample_space = case
+            .get("sample_space")
             .unwrap()
             .arr()
             .iter()
-            .map(|axis| LaneAxis {
+            .map(|axis| SampleAxis {
                 label: axis.get("label").and_then(J::str).map(str::to_string),
                 extent: axis.get("extent").map(J::int),
             })
@@ -584,7 +642,7 @@ fn a_table_of_scalars_with_a_stated_pattern_and_payload_is_a_gathered_lookup_and
     assert_eq!(held.role, SlotRole::Lookup);
     assert_eq!(held.gather, Some(vec![true, false]));
     assert_ne!(held.flags & SLOT_GATHER, 0);
-    assert!(held.shape.is_empty());
+    assert_eq!(held.shape, [] as [i64; 0]);
     // a row with no payload, a table the caller declares shared, a table of three components, a table with no pattern and a table with an axis of its own: none gathered
     for (held, shared) in [
         (slot_of("bcast_two", "x", false, true), false),
@@ -625,4 +683,138 @@ fn the_device_library_names_the_form_of_its_artifact_and_refuses_the_others() {
     );
     let host = request_for(Target::Host, 0);
     assert_eq!(aerie_cpu_lib::Cpu.artifact_form(&host).unwrap(), None);
+}
+
+/// The kernel `hawk.scatter(acc)[key] += x` with the default contract, as a front end sends it for the device: the add is
+/// compensated, its correction plane `acc_c` is declared, and a zero commit at the same key binds the plane (sinks 3 and 5).
+const SCATTER_DUMP: &str = "raptor.ir.dump/3
+n|Leaf|int32|()|'index'|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'key'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
+n|Op|i32|()|None|(#0,)|(('kind', 'cast'), ('literal', 'i32'))
+n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
+n|Update|f64|()|None|(#2, #1)|(('kind', 'update'), ('role', 'plane_out'), ('name', 'acc'), ('op', 'add'), ('conflict', 'unique'), ('summation', 'compensated'), ('order', 'any'), ('returns_old', False), ('reduced', None), ('edge', 'zero'), ('axes', ()))
+n|Const|f64|()|None|()|(('literal', 0.0),)
+n|Update|f64|()|None|(#4, #1)|(('kind', 'update'), ('role', 'plane_out'), ('name', 'acc_c'), ('op', 'add'), ('conflict', 'unique'), ('summation', 'auto'), ('order', 'any'), ('returns_old', False), ('reduced', None), ('edge', 'zero'), ('axes', ()))
+root|#3
+root|#5
+";
+
+/// The kernel `y = hawk.sum(x, over="col", contract="compensated")` over 64 columns a key: the sum over samples is compensated
+/// and `y_c` is its declared correction plane (sinks 8 and 10).
+const COLUMN_SUM_DUMP: &str = "raptor.ir.dump/3
+n|Leaf|f64|()|None|()|(('kind', 'vocab_read'), ('role', 'plane_in'), ('name', 'x'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
+n|SampleIndex|i32|()|None|()|()
+n|RoleConst|i32|()|None|()|(('literal', 64), ('label', 'sample_key_stride'))
+n|Op|i32|()|None|(#1, #2)|(('kind', 'div'), ('literal', None))
+n|Leaf|i32|()|None|()|(('kind', 'nsamples'), ('role', 'nsamples'), ('name', 'n_samples'), ('quantity', None), ('wire_index', 0), ('sorted', False), ('axes', ()))
+n|Const|i32|()|None|()|(('literal', 64),)
+n|Op|i32|()|None|(#4, #5)|(('kind', 'div'), ('literal', None))
+n|ReduceSamples|f64|()|None|(#0,)|(('op', 'sum'), ('key', #3), ('count', #6), ('contract', 'compensated'), ('kept', (('key', None),)), ('grid', (('key', None), ('col', 64))))
+n|Update|f64|()|None|(#0, #3)|(('kind', 'update'), ('role', 'plane_out'), ('name', 'y'), ('op', 'add'), ('conflict', 'unique'), ('summation', 'compensated'), ('order', 'any'), ('returns_old', False), ('reduced', #7), ('edge', 'unchecked'), ('axes', (('key', None),)))
+n|Const|f64|()|None|()|(('literal', 0.0),)
+n|Update|f64|()|None|(#9, #3)|(('kind', 'update'), ('role', 'plane_out'), ('name', 'y_c'), ('op', 'add'), ('conflict', 'unique'), ('summation', 'auto'), ('order', 'any'), ('returns_old', False), ('reduced', None), ('edge', 'unchecked'), ('axes', (('key', None),)))
+root|#8
+root|#10
+";
+
+/// The answer of the device library, emulated, to a kernel of the dump with the correction plane `correction` of `plane`: declared
+/// as the front end declares it, or left out.
+fn emulated_device_answer(
+    (dump, sinks, sample_space): (&str, &str, &str),
+    (correction, plane, axes): (&str, &str, &str),
+    declared: bool,
+) -> Result<String, String> {
+    let (ctx, _, _) = kernel_dumped(dump);
+    let slot = format!(
+        r#"[{{"role": "PlaneOut", "name": "{correction}", "dtype": "F64", "shape": [], {axes}"companion_of": "{plane}"}}]"#
+    );
+    let request = request_over(
+        Target::Device,
+        "Emulated",
+        sinks,
+        if declared { &slot } else { "[]" },
+        sample_space,
+    );
+    let answer = lowered(ctx, &request);
+    // SAFETY: the context is not used again.
+    unsafe { rx_ctx_free(ctx) };
+    answer
+}
+
+/// Oracle: the declaration of the front end (`companion_of` on the correction plane) is the only statement of the pair. The
+/// device lowers an emulated default scatter and a compensated column sum, whose accumulates it compensates, by that declaration,
+/// with no stage declaring the correction plane; the same kernels with the plane left undeclared are refused by name.
+#[test]
+fn an_emulated_device_kernel_with_a_declared_correction_plane_lowers_and_one_without_is_refused_by_name(
+) {
+    let scatter = (SCATTER_DUMP, "[3, 5]", "[{}]");
+    let column_sum = (
+        COLUMN_SUM_DUMP,
+        "[8, 10]",
+        r#"[{"label": "key"}, {"label": "col", "extent": 64}]"#,
+    );
+    for (kernel, pair) in [
+        (scatter, ("acc_c", "acc", "")),
+        (column_sum, ("y_c", "y", r#""axes": [{"label": "key"}], "#)),
+    ] {
+        let answer =
+            KernelAnswer::from_json(&emulated_device_answer(kernel, pair, true).unwrap()).unwrap();
+        let slots: Vec<&str> = answer
+            .units
+            .iter()
+            .flat_map(|unit| unit.meta.body.slots.iter().map(|slot| slot.name.as_str()))
+            .collect();
+        // the stages hold their compensation in the partials they fold, so no stage declares the correction plane (a slot no
+        // stage writes is one the caller would have to bind), and the plane the caller binds is the corrected one
+        assert!(
+            slots.contains(&pair.1) && !slots.contains(&pair.0),
+            "{slots:?}"
+        );
+        let why = emulated_device_answer(kernel, pair, false).unwrap_err();
+        assert!(
+            why.contains("has no correction plane")
+                && why.contains(&format!("companion_of=\"{}\"", pair.1)),
+            "{why}"
+        );
+    }
+}
+
+/// The precision ids the texts of an answer state, in the order of their units.
+fn precisions_of(answer: &str) -> Vec<String> {
+    let parsed = KernelAnswer::from_json(answer).unwrap();
+    let units = parsed.units.iter();
+    units
+        .flat_map(|u| u.texts.iter().map(|t| t.precision.clone()))
+        .collect()
+}
+
+/// Oracle: the member of a text that states the precision is named `precision` and holds float64, float32 or emulated; the
+/// member the writers once named otherwise is not written.
+#[test]
+fn a_text_states_its_precision_as_float64_float32_or_emulated_and_no_member_of_another_name() {
+    let (ctx, sink) = plain_kernel();
+    for (scalar, word) in [("Float64", "float64"), ("Float32", "float32")] {
+        let request = request_over(Target::Host, scalar, &format!("[{sink}]"), "[]", "[]");
+        let answer = lowered(ctx, &request).unwrap();
+        assert_eq!(precisions_of(&answer), [word], "{scalar}");
+        assert!(
+            answer.contains(&format!(r#""precision":"{word}""#)),
+            "{answer}"
+        );
+        assert!(!answer.contains(r#""mode""#), "{answer}");
+    }
+    // SAFETY: the context is not used again.
+    unsafe { rx_ctx_free(ctx) };
+}
+
+/// Oracle: an emulated build states the precision emulated.
+#[test]
+fn an_emulated_device_text_states_the_precision_emulated() {
+    let scatter = (SCATTER_DUMP, "[3, 5]", "[{}]");
+    let answer = emulated_device_answer(scatter, ("acc_c", "acc", ""), true).unwrap();
+    let found = precisions_of(&answer);
+    assert!(
+        !found.is_empty() && found.iter().all(|word| word == "emulated"),
+        "{found:?}"
+    );
+    assert!(!answer.contains(r#""mode""#), "{answer}");
 }

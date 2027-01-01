@@ -12,7 +12,9 @@ fn stats_count_hits_misses_and_tool_runs_and_reset_zeroes_them() {
         ("FAKE_CXX", fake.to_str().unwrap()),
         ("PATH", "/bin:/usr/bin"),
     ]);
-    let tk = Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env).unwrap();
+    let tk = Toolkit::new(&one_tool_table("FAKE_CXX"), &[], env)
+        .unwrap()
+        .with_library("the library under test");
     let count = |key: &str| member(&tk.state("stats", &dir).unwrap(), key).int();
     tk.state("reset", &dir).unwrap();
     assert_eq!(

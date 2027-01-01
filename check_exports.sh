@@ -1,10 +1,9 @@
 #!/bin/sh
 # Each built library exports `aerie_v1` and, when it carries the runtime door, exactly the functions of that door's header (eagle's
-# eg_door.h, under AERIE_EAGLE_SRC); a library without the door exports no door function. The cpu library carries the door when its
-# manifest source states a runtime. A library whose source holds the @RUNTIME@ line carries it only when it was built with the toolchain
-# for it (the cuda library with a CUDA toolkit, see its build.rs): the library itself says which mode it is in, by defining the door's
-# first function, and the line printed for it names the mode that was checked, so a run that prints "without the device runtime"
-# proves nothing about the device group.
+# eg_door.h, under AERIE_EAGLE_SRC); a library without the door exports no door function. A library carries the door only when it was
+# built with the toolchain for it (the cuda library with a CUDA toolkit, see its build.rs): the library itself says which mode it is
+# in, by defining the door's first function, and the line printed for each names the mode that was checked, so a run that prints
+# "without the device runtime" proves nothing about the device group.
 # No library needs an OpenMP runtime, and no library exports or needs the CUDA runtime or driver API (the cuda library links its
 # runtime statically and private, and loads cuBLAS and cuFFT at use). No rlib defines the entry. The rules are ci/export_rules.sh.
 set -e
@@ -24,11 +23,7 @@ for id in $(backend_ids); do
   lib=$(ls target/debug/lib$name.dylib target/debug/lib$name.so 2>/dev/null | head -1)
   got=$(defined_names "$lib")
   mode=$(echo "$got" | door_mode)
-  case $(backend_runtime "$id") in
-    built) with_door=$([ "$mode" = "with the device runtime" ] && echo yes || echo no) ;;
-    always) with_door=yes ;;
-    *) with_door=no ;;
-  esac
+  with_door=$([ "$mode" = "with the device runtime" ] && echo yes || echo no)
   want=aerie_v1
   if [ "$with_door" = yes ]; then want=$(printf 'aerie_v1\n%s\n' "$(door_functions)"); fi
   differ=$(echo "$got" | export_differences "$want")
@@ -41,8 +36,8 @@ for id in $(backend_ids); do
   bad=$(echo "$got" | cuda_symbols)
   [ -z "$bad" ] || refuse "$name: the library exports CUDA runtime or driver symbols (the static runtime must stay private):" "$bad"
   line="$name: $(echo "$got" | wc -l | tr -d ' ') exported symbols: aerie_v1"
-  [ "$with_door" = no ] || line="$line and the $(echo "$got" | grep -c '^eg_') functions of eagle-door/1"
-  [ "$(backend_runtime "$id")" != built ] || line="$line; mode checked: $mode"
+  [ "$with_door" = no ] || line="$line and the $(echo "$got" | grep -c '^eg_') functions of eagle-door/$(sed -n 's/^#define EG_DOOR_VERSION_MAJOR \([0-9]*\).*/\1/p' "$AERIE_EAGLE_SRC/eagle/door/eg_door.h")"
+  line="$line; mode checked: $mode"
   echo "$line"
 done
 # the rlibs other crates link define no entry symbol: the libraries then link into one test binary

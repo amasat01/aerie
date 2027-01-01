@@ -9,3 +9,6 @@ edition = "2021"
 [[bin]]
 name = "gen"
 path = "src/main.rs"
+
+[lints]
+workspace = true

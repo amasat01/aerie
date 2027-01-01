@@ -6,8 +6,8 @@ use aerie_lowering::facts::{
     closed, flag_of, fusion_row, member, names_of, number, text_of, weights_json, weights_of,
     CardSet, Failed, FusionRow,
 };
-use aether_writers::contract::types::Caches;
-use aether_writers::contract::{Contract, Json};
+use aether_contract::json::{Contract, Json};
+use aether_contract::types::Caches;
 
 /// The optimisation level a build gets when none is asked: the `default_opt_level` of the document that states the compile of the
 /// host (`host_build.json`).
@@ -115,23 +115,19 @@ pub fn profile_is_exact(cards: &CardSet, profile: &str) -> Result<bool, Failed> 
     Ok(cpu.exact_profiles.iter().any(|exact| exact == profile))
 }
 
-/// The profile a host build gets when none is asked, for the instruction set `isa_name` and the compiler `compiler` (its
-/// identity): the instruction set card's default for GCC or for another compiler.
+/// The profile a host build gets when none is asked, for the instruction set `isa_name` and a compiler that is GCC proper or not
+/// (`gcc`): the instruction set card's default for GCC or for another compiler.
 ///
 /// # Errors
-/// Refuses an instruction set without a card and a compiler identity that is not `<path> || <version line> || <digest>`.
-pub fn default_host_profile(
-    cards: &CardSet,
-    compiler: &str,
-    isa_name: &str,
-) -> Result<String, Failed> {
+/// Refuses an instruction set without a card.
+pub fn default_host_profile(cards: &CardSet, gcc: bool, isa_name: &str) -> Result<String, Failed> {
     let Some(&(_, file, _)) = ISA_CARDS.iter().find(|card| card.0 == isa_name) else {
         return Err(Failed::Bad(format!(
             "no card for the instruction set {isa_name}"
         )));
     };
     let isa = load_isa(cards, file, isa_name).map_err(|reason| cards.defect(file, reason))?;
-    Ok(isa.default_profile(identity_is_gcc(compiler)?).clone())
+    Ok(isa.default_profile(gcc).clone())
 }
 
 /// Loads the card of an instruction set, and checks that it names that instruction set.
@@ -198,27 +194,21 @@ pub fn host_fusion(cards: &CardSet, answer: &str) -> Result<FusionRow, Failed> {
         .map_err(|reason| cards.defect(file, reason))
 }
 
-/// Whether a compiler identity (`<path> || <first version line> || <digest>`) names GCC proper: its version line says GCC or
-/// G++ and does not say clang.
-fn identity_is_gcc(identity: &str) -> Result<bool, Failed> {
-    let parts: Vec<&str> = identity.split(" || ").collect();
-    if parts.len() != 3 {
-        return Err(Failed::Bad(
-            "the compiler identity is not <path> || <version line> || <digest>".into(),
-        ));
-    }
-    let line = parts[1].to_lowercase();
-    Ok((line.contains("gcc") || line.contains("g++")) && !line.contains("clang"))
-}
-
-/// The release a compiler identity's version line ends with, as `major.minor` (`g++ (GCC) 13.2.0` gives `13.2`; a major alone gives
-/// minor 0, as the compiler's own macros did); none when the line does not end with a number.
-fn identity_release(identity: &str) -> Option<String> {
-    let last = identity.split(" || ").nth(1)?.split_whitespace().last()?;
-    let mut parts = last.split('.');
-    let (major, minor) = (parts.next()?, parts.next().unwrap_or("0"));
-    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    (number(major) && number(minor)).then(|| format!("{major}.{minor}"))
+/// Whether the compiler of a stated machine is GCC proper, as the macros the compiler predefines said when the machine was asked.
+///
+/// # Errors
+/// Refuses a machine that does not state it: no compiler was found, or its macros could not be read, in which case what the compiler
+/// said comes first.
+pub fn is_gcc(stated: &Stated) -> Result<bool, Failed> {
+    stated.gcc.ok_or_else(|| {
+        let said = stated
+            .family_failed
+            .as_ref()
+            .map_or(String::new(), |why| format!("{why}\n"));
+        Failed::Bad(format!(
+            "{said}stated machine: the compiler family is not stated (no compiler, or its predefined macros could not be read)"
+        ))
+    })
 }
 
 /// The caches as the wire's record; absent when the machine reported none.
@@ -229,7 +219,6 @@ fn caches_json(caches: &Option<Caches>) -> Option<(String, Json)> {
     let record = Json::Obj(vec![
         ("l1d_bytes".into(), number(caches.l1d_bytes)),
         ("l2_bytes".into(), number(caches.l2_bytes)),
-        ("source".into(), Json::Str(caches.source.clone())),
     ]);
     Some(("caches".into(), record))
 }
@@ -260,7 +249,11 @@ pub fn host_machine(
             "{file} has no fusion row for the vector instruction set {vector_isa:?}"
         )));
     }
-    let gcc = identity_is_gcc(compiler)?;
+    // a machine that finds no compiler is described with the family that takes the cautious defaults: nothing is built on it
+    let gcc = match stated.gcc {
+        None if compiler == crate::unit_build::NO_COMPILER => false,
+        _ => is_gcc(stated)?,
+    };
     for named in [&isa.default_gcc, &isa.default_other] {
         if !cpu.profiles.contains(named) {
             return Err(format!("{file}: default profile {named} is not a profile").into());
@@ -294,10 +287,6 @@ pub fn host_machine(
     ];
     members.extend(caches_json(&stated.caches.clone().or(probe.caches.clone())));
     members.push(("select_weight".into(), weights_json(cpu.select_weight)));
-    let release = stated
-        .gcc_release
-        .clone()
-        .or_else(|| identity_release(compiler));
     let headers = stated.headers.as_deref().ok_or_else(|| {
         Failed::Bad("stated machine: a host build needs headers (roots or served)".into())
     })?;
@@ -306,7 +295,7 @@ pub fn host_machine(
         headers,
         gcc,
         opt_level: stated.opt_level.as_deref(),
-        gcc_release: release.as_deref(),
+        gcc_release: stated.gcc_release.as_deref(),
         masked_call_witness: stated.masked_call_witness.as_deref(),
     };
     let vector = cpu.vector_math_profiles.contains(profile);
@@ -325,7 +314,7 @@ mod tests {
     /// Oracle: the cpu card shipped in `backends/cpu/facts/cpu.json`, which lists `native` and `portable` as exact.
     #[test]
     fn a_profile_is_exact_when_the_cpu_card_lists_it() {
-        let docs = CardSet::new(&crate::testing::shipped(), &[], crate::testing::ALL_CARDS);
+        let docs = CardSet::new(crate::DOCUMENTS);
         assert!(profile_is_exact(&docs, "native").unwrap());
         assert!(profile_is_exact(&docs, "portable").unwrap());
         assert!(!profile_is_exact(&docs, "native-vector-math").unwrap());
@@ -344,19 +333,12 @@ mod tests {
         };
         let stated = Stated {
             headers: Some("roots".into()),
+            gcc: Some(false),
             ..Stated::default()
         };
         let compiler = "/usr/bin/c++ || Apple clang version 21.0.0 || 0";
-        let text = answer(
-            &crate::testing::shipped(),
-            &crate::Cpu,
-            compiler,
-            &[],
-            &probe,
-            &stated,
-        )
-        .unwrap();
-        let machine = aether_writers::contract::Contract::parse(&text).unwrap().0;
+        let text = answer(&crate::Cpu, compiler, &probe, &stated).unwrap();
+        let machine = aether_contract::json::Contract::parse(&text).unwrap().0;
         let argv: Vec<&str> = machine
             .get("host_build")
             .and_then(|b| b.get("compile_unit"))
@@ -380,6 +362,8 @@ mod tests {
                 "{include:aether}",
                 "-I",
                 "{include:eagle}",
+                "-I",
+                "{include:raptor}",
                 "{defines}",
                 "-I{include:facts}",
                 "-MD",

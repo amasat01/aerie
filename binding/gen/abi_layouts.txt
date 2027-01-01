@@ -1,0 +1,8 @@
+# The layout digest of each door number: <OB_ABI> <sha256 of the canonical layout text check 8 writes from contract/aerie.h>.
+# A changed layout needs a new door number and a new line; a line is never rewritten once its number is released.
+15 eade481b319d7229955d5196b8e96d2915f7bbff3400887058c79a4a117535e3
+16 1cc8283cc774d8ab5f3647b4342c57adc18865bd7b95e6674a5384011bc75c55
+17 1cc8283cc774d8ab5f3647b4342c57adc18865bd7b95e6674a5384011bc75c55
+18 ed271cf7b9bc3c3ec4a1f1409f774a26c8cb4d72721aac1a39774aa2cc1419a3
+19 ed271cf7b9bc3c3ec4a1f1409f774a26c8cb4d72721aac1a39774aa2cc1419a3
+20 ed271cf7b9bc3c3ec4a1f1409f774a26c8cb4d72721aac1a39774aa2cc1419a3

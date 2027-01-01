@@ -13,12 +13,10 @@ backend_library() {
   sed -n 's/^  "name": "\(.*\)",$/aerie_\1/p' "backends/$1/aerie.json"
 }
 
-# How backend $1 carries the runtime door, from its manifest source: `always` (the source states the runtime), `built` (the source
-# holds the @RUNTIME@ line: the manifest states it when the built library carries it) or `never`.
-backend_runtime() {
-  if grep -q '"runtime"' "backends/$1/aerie.json"; then echo always
-  elif grep -q '@RUNTIME@' "backends/$1/aerie.json"; then echo built
-  else echo never; fi
+# Whether the built library $1 carries the runtime door (`yes` or `no`): the library states it itself, by defining the door's first
+# function, and no copy of that fact is kept in a manifest. Needs ci/export_rules.sh.
+library_runtime() {
+  if [ "$(defined_names "$1" | door_mode)" = "with the device runtime" ]; then echo yes; else echo no; fi
 }
 
 # The folder of the backend whose first target has entry $1 (host or device): the one the binding's tests open for that kind.

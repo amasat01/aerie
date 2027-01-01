@@ -1,5 +1,11 @@
 //! The library's table of valid links against the runtime's own: the rows of `EG_LINK_RULES(X)` in its header and the library's
 //! constant must be the same set. Runs only where the runtime's tree is found (`AERIE_EAGLE_SRC`); without it, it says so and skips.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod common;
 use aerie_lowering::lower::links::LINK_RULES;
 use aerie_lowering::lower::unit_meta::{DerivedRole, LinkForm, LinkWhat};

@@ -2,7 +2,7 @@
 //! three commands that make a host unit library: the compile of a unit text to an object, the compile of the set text, and the
 //! link of the objects into one shared library. Every flag is read from the data files (`host_build.json` and the `host_flags`
 //! of the instruction set's card); nothing is probed. Places the caller fills in are written `{compiler}`, `{source}`, `{object}`,
-//! `{output}`, `{depfile}`, `{include:aether}` and `{include:eagle}` (headers in two roots), `{include:served}` (headers served into
+//! `{output}`, `{depfile}`, `{include:aether}`, `{include:eagle}` and `{include:raptor}` (headers in three roots), `{include:served}` (headers served into
 //! one folder), `{include:facts}`, `{include:door}` and, for the link, `{objects}` (one element for each object). The place `{defines}` stands for
 //! the caller's defines, one element `-D<define>` for each and none when it has none; a unit compile and the compile of the set
 //! text have it.
@@ -17,7 +17,7 @@
 //! spelling is unverified here.
 use crate::host_facts::ISA_CARDS;
 use aerie_lowering::facts::{closed, member, names_of, text_of, CardSet, Failed};
-use aether_writers::contract::Json;
+use aether_contract::json::Json;
 
 /// What the facts question states that the commands depend on: the profile in effect, where the headers are, whether the compiler
 /// is GCC, the optimisation level asked for, and for a GCC the release and the verdict of the masked-call witness (none: it did not run).

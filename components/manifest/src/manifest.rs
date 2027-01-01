@@ -1,17 +1,24 @@
 //! Reading and checking the manifest `aerie.json` of one AERIE folder.
-use crate::json::name;
-use crate::target::{canonical, not_an_id};
-use rcore::json::{parse, J};
+use crate::target::{canonical, not_an_id, shown};
+use aerie_record::json::name;
+use codec::json::{parse, J};
 use std::path::Path;
 
 /// The file a folder holds its manifest in.
 pub const FILE: &str = "aerie.json";
 /// The members a manifest states, in the order the checked manifest keeps them.
-const MEMBERS: [&str; 4] = ["name", "version", "door", "targets"];
-/// The member an AERIE that carries a runtime states: the name and version of the door its library exports the runtime through.
-const RUNTIME: &str = "runtime";
+const MEMBERS: [&str; 3] = ["name", "version", "targets"];
 /// The members every row of `targets` states.
-const ROW_MEMBERS: [&str; 6] = ["request", "target", "about", "device", "entry", "format"];
+const ROW_MEMBERS: [&str; 4] = ["request", "about", "entry", "format"];
+/// The members a row may state: `retired`, the request words the target was once asked by, which a request may no longer use.
+const OPTIONAL_ROW_MEMBERS: [&str; 2] = ["retired", "class"];
+/// Whether `word` can be a row's `class`: one lowercase word naming the kind of machine the target runs on, which a user may type
+/// where a target is named. The rows state the words, the base holds none. A target of no class (freestanding C source) states none.
+fn is_class_word(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase())
+}
+/// The words a row's `entry` states: how the target's build is entered.
+const ENTRIES: [&str; 3] = ["host", "device", "source"];
 
 /// The members of `wanted` that the object `object` does not state, in the order of `wanted`.
 fn lacking<'a>(object: &J, wanted: &[&'a str]) -> Vec<&'a str> {
@@ -22,7 +29,8 @@ fn lacking<'a>(object: &J, wanted: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-/// The checked row for `row` of the manifest at `path`: every member present, the request in its canonical spelling.
+/// The checked row for `row` of the manifest at `path`: every member present and the request in its canonical spelling, the
+/// word a user reads and types.
 fn checked_row(path: &str, row: &J) -> Result<J, String> {
     let J::Obj(members) = row else {
         return Err(format!("{path}: a target row is not an object"));
@@ -35,25 +43,77 @@ fn checked_row(path: &str, row: &J) -> Result<J, String> {
             missing.join(", ")
         ));
     }
+    if let Some((unknown, _)) = members
+        .iter()
+        .find(|(k, _)| !ROW_MEMBERS.contains(&&**k) && !OPTIONAL_ROW_MEMBERS.contains(&&**k))
+    {
+        return Err(format!(
+            "{path}: a target row states {} (the members are {}, and optionally {}); a misspelt member is refused, never \
+             ignored",
+            aerie_record::json::quote(unknown),
+            aerie_record::json::python_list(&ROW_MEMBERS),
+            aerie_record::json::python_list(&OPTIONAL_ROW_MEMBERS)
+        ));
+    }
+    if !row
+        .get("entry")
+        .and_then(J::str)
+        .is_some_and(|w| ENTRIES.contains(&w))
+    {
+        return Err(format!(
+            "{path}: the target row member entry is {}; it is one of {}",
+            row.get("entry").map_or_else(|| "None".to_string(), name),
+            aerie_record::json::python_list(&ENTRIES)
+        ));
+    }
+    if let Some(class) = row.get("class") {
+        if !class.str().is_some_and(is_class_word) {
+            return Err(format!(
+                "{path}: the target row member class is {}; it is one lowercase word",
+                name(class)
+            ));
+        }
+    }
     let request = match row.get("request") {
         Some(J::Str(text)) => canonical(text),
         other => Err(not_an_id(&other.map_or_else(|| "None".to_string(), name))),
     }
     .map_err(|why| format!("{path}: the target request: {why}"))?;
-    let pairs = members
+    retired_refusal(path, row)?;
+    let pairs: Vec<_> = members
         .iter()
         .map(|(k, v)| {
             (
                 k.clone(),
                 if k == "request" {
-                    J::Str(request.clone())
+                    J::Str(request.clone().into())
                 } else {
                     v.clone()
                 },
             )
         })
         .collect();
-    Ok(J::Obj(pairs))
+    Ok(J::Obj(pairs.into()))
+}
+
+/// Refuses a row whose `retired` member is not a list of request words, each a target id.
+fn retired_refusal(path: &str, row: &J) -> Result<(), String> {
+    let Some(retired) = row.get("retired") else {
+        return Ok(());
+    };
+    let J::Arr(words) = retired else {
+        return Err(format!(
+            "{path}: the target row member retired is not a list of request words"
+        ));
+    };
+    for word in words.iter() {
+        match word {
+            J::Str(text) => canonical(text).map(|_| ()),
+            other => Err(not_an_id(&name(other))),
+        }
+        .map_err(|why| format!("{path}: the retired request words: {why}"))?;
+    }
+    Ok(())
 }
 
 /// The refusal for a manifest whose members or keys are not those of an AERIE, or `None` when its shape is right.
@@ -72,25 +132,26 @@ fn shape_refusal(path: &str, manifest: &J) -> Option<String> {
     }
     let mut unknown: Vec<&str> = pairs
         .iter()
-        .map(|(k, _)| k.as_str())
-        .filter(|k| !MEMBERS.contains(k) && *k != RUNTIME)
+        .map(|(k, _)| &**k)
+        .filter(|k| !MEMBERS.contains(k))
         .collect();
     unknown.sort_unstable();
     unknown.first().map(|key| {
         format!(
             "{path}: unknown manifest key {} (the keys are {}); a misspelt key is refused, never ignored",
-            crate::json::quote(key),
-            crate::json::python_list(&MEMBERS)
+            aerie_record::json::quote(key),
+            aerie_record::json::python_list(&MEMBERS)
         )
     })
 }
 
-/// The manifest of `folder`, checked, as the object `{"folder", "name", "version", "door", "targets"}` (and `"runtime"` when the
-/// AERIE states one) whose target requests are in their canonical spelling.
+/// The manifest of `folder`, checked, as the object `{"folder", "name", "version", "targets", "shown"}` whose target requests are in
+/// their canonical spelling and whose `shown` is the name as a user reads it ([`shown`]). The door number and the runtime door are the library's to state, so a manifest that states either is refused
+/// as one that states an unknown member.
 ///
 /// # Errors
 /// The sentence that names the manifest file and the rule broken: the file is not readable JSON, a member is missing or
-/// unknown, a Python wing is stated, the runtime is not text, a row lacks a member, a target id is outside the grammar, or one id is stated in more
+/// unknown, a Python wing is stated, a row lacks a member, a target id is outside the grammar, or one id is stated in more
 /// than one row.
 pub fn read(folder: &Path) -> Result<J, String> {
     let file = folder.join(FILE);
@@ -100,14 +161,6 @@ pub fn read(folder: &Path) -> Result<J, String> {
     let manifest = parse(&text).map_err(|why| format!("{path}: no readable {FILE} ({why})"))?;
     if let Some(refusal) = shape_refusal(&path, &manifest) {
         return Err(refusal);
-    }
-    if manifest
-        .get(RUNTIME)
-        .is_some_and(|runtime| runtime.str().is_none())
-    {
-        return Err(format!(
-            "{path}: the manifest member {RUNTIME} is not text (it names the runtime door, such as \"eagle-door/1\")"
-        ));
     }
     let J::Arr(rows) = manifest.get("targets").cloned().unwrap_or(J::Null) else {
         return Err(format!("{path}: the manifest member targets is not a list"));
@@ -128,20 +181,20 @@ pub fn read(folder: &Path) -> Result<J, String> {
     if let Some(twice) = twice.first() {
         return Err(format!(
             "{path}: the manifest states the target id {} in more than one row (ids are compared in their one spelling)",
-            crate::json::quote(twice)
+            aerie_record::json::quote(twice)
         ));
     }
-    let mut checked = vec![("folder".to_string(), J::Str(folder.display().to_string()))];
+    let mut checked = vec![("folder".into(), J::Str(folder.display().to_string().into()))];
     for member in MEMBERS {
         let value = if member == "targets" {
-            J::Arr(rows.clone())
+            J::Arr(rows.clone().into())
         } else {
             manifest.get(member).cloned().unwrap_or(J::Null)
         };
-        checked.push((member.to_string(), value));
+        checked.push((member.into(), value));
     }
-    if let Some(runtime) = manifest.get(RUNTIME) {
-        checked.push((RUNTIME.to_string(), runtime.clone()));
-    }
-    Ok(J::Obj(checked))
+    // the machine name stems the library's file, its entry point and its folder; `shown` is the form a user reads
+    let name = manifest.get("name").and_then(J::str).unwrap_or_default();
+    checked.push(("shown".into(), J::Str(shown(name).into())));
+    Ok(J::Obj(checked.into()))
 }

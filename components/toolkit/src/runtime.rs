@@ -5,7 +5,7 @@
 use crate::dl::Library;
 use crate::refusal::{Done, Kind, Refusal};
 use crate::wire;
-use rcore::json::J;
+use codec::json::J;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::path::PathBuf;
 use std::ptr;
@@ -56,8 +56,9 @@ impl Runtime {
     /// # Errors
     /// Refuses a record that lacks `libraries` or `calls`.
     pub fn open(spec: &J) -> Done<Option<Runtime>> {
-        let Some(lib) = Library::open_first(&wire::texts(spec, "libraries", "runtime_compile")?)
-        else {
+        let names = wire::texts(spec, "libraries", "runtime_compile")?;
+        let folders = wire::texts(spec, "library_folders", "runtime_compile")?;
+        let Some(lib) = Library::open_first(&names, &folders) else {
             return Ok(None);
         };
         let calls = wire::need(spec, "calls", "runtime_compile")?.clone();

@@ -1,6 +1,6 @@
 """Writes `broadcast_table_cases.json`: the dumps of four kernels as the front end builds them.
 
-Three of them run over the lane axes a (3) and b (4). The file also holds, per kernel, the lane
+Three of them run over the sample axes a (3) and b (4). The file also holds, per kernel, the sample
 space and the broadcast rows of its request: those are the expectations of the test that reads the
 file (`build_over_libraries.rs`), and this script keeps them as they are and replaces only the
 dumps.
@@ -11,8 +11,8 @@ on the path: `python regen_broadcast_table_cases.py`.
 - `bcast_two`: `out = 2 * x + 1`, `x` a table of scalars the caller gives along `a` only
   (pattern [true, false]).
 - `vec_two`: `out = v[0] * v[1] + 2 * v[2]`, `v` a table of three components given the same way.
-- `shared_two`: `out = x + table[1]`, one table for every lane (no pattern).
-- `own_axis_two`: `out = t[1]`, `t` a table with an axis of its own (`elem`), which is no lane
+- `shared_two`: `out = x + table[1]`, one table for every sample (no pattern).
+- `own_axis_two`: `out = t[1]`, `t` a table with an axis of its own (`elem`), which is no sample
   axis: a row for it gathers nothing.
 """
 
@@ -26,12 +26,12 @@ GIVEN_ALONG_A = (True, False)
 
 
 @kernel
-def bcast_two(lane: Grid["a":3, "b":4], x: Scalar, out: Mutable[Scalar]):
+def bcast_two(sample: Grid["a":3, "b":4], x: Scalar, out: Mutable[Scalar]):
     out = 2.0 * x + 1.0
 
 
 @kernel
-def vec_two(lane: Grid["a":3, "b":4], v: Vector[3], out: Mutable[Scalar]):
+def vec_two(sample: Grid["a":3, "b":4], v: Vector[3], out: Mutable[Scalar]):
     out = v[0] * v[1] + 2.0 * v[2]
 
 
@@ -41,7 +41,7 @@ def shared_two(table: Table[Scalar], x: Scalar, out: Mutable[Scalar]):
 
 
 @kernel
-def own_axis_two(lane: Grid["a":3, "b":4], t: Table["elem":3], out: Mutable[Scalar]):
+def own_axis_two(sample: Grid["a":3, "b":4], t: Table["elem":3], out: Mutable[Scalar]):
     out = t[1]
 
 

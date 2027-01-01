@@ -1,14 +1,12 @@
-//! The machine facts the writers need, read from data files and from a probe of the running machine. The files (JSON, in a directory that
-//! ships beside the library) state the profile lists, the per-instruction-set rules and
+//! The machine facts the writers need, read from data documents and from a probe of the running machine. The documents (JSON,
+//! compiled into the library at its build) state the profile lists, the per-instruction-set rules and
 //! the select weights; the probe states the instruction set and the cache sizes. The answer is the JSON of the typed
 //! contract's `machine` record, which the caller hands back to a render without reading it. A file that does not match its
 //! schema is refused by name at load.
 use crate::backend::{unserved, Backend};
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, fault, Refusal};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, fault, Refusal};
 pub use raptor_wings::chain::FusionRow;
-use std::ffi::{c_char, c_int, c_void, CStr};
-use std::path::{Path, PathBuf};
 
 /// Why a facts question failed: the caller asked something that cannot be answered (a malformed stated machine, an unknown target
 /// or profile), or a data file of the library is broken.
@@ -24,15 +22,6 @@ impl From<String> for Failed {
     /// A failure of a data file, which is what every plain text failure of the loaders is.
     fn from(reason: String) -> Failed {
         Failed::Card(reason)
-    }
-}
-
-/// The failure of a defect found in the document `file`, which is the caller's own when `stated`: their mistake, naming the
-/// document, or else a broken data file of the library.
-pub fn blame(stated: bool, file: &str, reason: String) -> Failed {
-    match stated {
-        true => Failed::Bad(format!("the {file} the request states: {reason}")),
-        false => Failed::Card(reason),
     }
 }
 
@@ -61,108 +50,75 @@ pub fn parse_card(text: &str, file: &str) -> Result<Json, String> {
     Ok(Contract::parse(text).map_err(|e| format!("{file}: {e}"))?.0)
 }
 
-/// The text of the data document `name` as it ships in the directory `dir`; a name outside the backend's documents is refused by
-/// name.
-pub fn shipped_card<B: Backend>(backend: &B, dir: &Path, name: &str) -> Result<String, Failed> {
-    let cards = CardSet::new(dir, &[], backend.card_names());
+/// The text of the data document `name` the backend holds; a name outside its documents is refused by name.
+///
+/// # Errors
+/// Refuses a document the backend does not hold.
+pub fn shipped_card<B: Backend>(backend: &B, name: &str) -> Result<String, Failed> {
+    let cards = CardSet::new(backend.documents());
     cards.knows(name)?;
     Ok(cards.text(name)?)
 }
 
-/// Reads the `cards` member of a request or of a stated machine: an object from a document name to the whole text of the
-/// document. A value that is no text is refused by name; whether the library ships a document of that name is asked of the
-/// `CardSet` the cards go into.
-pub fn cards_from_json(value: &Json) -> Result<Vec<(String, String)>, String> {
-    let Json::Obj(members) = value else {
-        return Err("cards is not an object".into());
-    };
-    members
-        .iter()
-        .map(|(name, document)| match document {
-            Json::Str(text) => Ok((name.clone(), text.clone())),
-            _ => Err(format!("cards: {name} is not the text of a document")),
-        })
-        .collect()
+/// The refusal of a stated card, by name: the library's cards are compiled in, and no request or stated machine replaces one.
+pub const CARDS_COMPILED_IN: &str =
+    "the library's cards are compiled in; a stated card is not taken";
+
+/// The data documents of a library: its facts, compiled into it at its build. Every reader takes the text of its document from
+/// here, and a defect in one is a fault of the library, never a mistake of a caller.
+#[derive(Clone, Copy)]
+pub struct CardSet<'a> {
+    /// The documents, each a name and its whole text.
+    documents: &'a [(&'a str, &'a str)],
 }
 
-/// Where the data documents come from: the facts directory, with the documents a caller states for this call laid over it.
-/// Every reader takes the text of its document from here, and a stated document is parsed by the reader of the file it replaces.
-pub struct CardSet {
-    /// The facts directory.
-    dir: PathBuf,
-    /// The documents the caller states, by name, each the whole text of the document.
-    stated: Vec<(String, String)>,
-    /// The documents the library ships, which a caller may replace for one call.
-    names: &'static [&'static str],
-}
-
-impl CardSet {
-    /// The documents of the facts directory `dir`, the caller's `stated` ones in place of the files of their names; `names` are
-    /// the documents the library ships.
-    pub fn new(dir: &Path, stated: &[(String, String)], names: &'static [&'static str]) -> CardSet {
-        CardSet {
-            dir: dir.to_path_buf(),
-            stated: stated.to_vec(),
-            names,
-        }
+impl<'a> CardSet<'a> {
+    /// The set of the documents `documents`, each a file name and its text.
+    #[must_use]
+    pub fn new(documents: &'a [(&'a str, &'a str)]) -> CardSet<'a> {
+        CardSet { documents }
     }
 
-    /// Refuses a document name the library does not ship, naming the documents it does.
+    /// Refuses a document name the library does not hold, naming the documents it does.
+    ///
+    /// # Errors
+    /// Refuses a name outside the set.
     pub fn knows(&self, name: &str) -> Result<(), Failed> {
-        match self.names.contains(&name) {
+        match self.documents.iter().any(|(held, _)| *held == name) {
             true => Ok(()),
             false => Err(Failed::Bad(format!(
                 "card: the unknown document {name}; the documents are {}",
-                self.names.join(", ")
+                self.documents
+                    .iter()
+                    .map(|(held, _)| *held)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))),
         }
     }
 
-    /// Refuses every document the caller states that the library does not ship.
-    pub fn check_stated(&self) -> Result<(), Failed> {
-        self.stated
-            .iter()
-            .try_for_each(|(name, _)| self.knows(name))
-    }
-
-    /// What a defect found while reading the document `file` is: a mistake of the caller's request when the caller stated that
-    /// document, a broken data file of the library otherwise. The one place that decides it, since only the set knows which
-    /// documents are the caller's, and a reader's reason does not always name the document.
-    pub fn defect(&self, file: &str, reason: String) -> Failed {
-        blame(self.states(file), file, reason)
-    }
-
-    /// Whether the caller states the document `file`.
-    pub fn states(&self, file: &str) -> bool {
-        self.stated.iter().any(|(name, _)| name == file)
+    /// The failure of a defect found while reading the document `file`: a broken document of the library.
+    #[must_use]
+    pub fn defect(&self, _file: &str, reason: String) -> Failed {
+        Failed::Card(reason)
     }
 
     /// The text of the document `file`.
+    ///
+    /// # Errors
+    /// Refuses a document the set does not hold.
     pub fn text(&self, file: &str) -> Result<String, String> {
-        if let Some((_, text)) = self.stated.iter().find(|(name, _)| name == file) {
-            return Ok(text.clone());
-        }
-        std::fs::read_to_string(self.dir.join(file)).map_err(|e| format!("cannot read {file}: {e}"))
-    }
-
-    /// A digest of the documents in effect (the text of every document the library ships, the caller's or the file's), or none when
-    /// the caller states no document. A facts answer states it only in that case, and a lowering request is refused when its
-    /// answers state another than its own cards give.
-    pub fn digest(&self) -> Result<Option<String>, String> {
-        if self.stated.is_empty() {
-            return Ok(None);
-        }
-        let mut bytes = vec![];
-        for name in self.names {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(0);
-            bytes.extend_from_slice(self.text(name)?.as_bytes());
-            bytes.push(0);
-        }
-        Ok(Some(rcore::sha256::hex(&bytes)))
+        self.documents
+            .iter()
+            .find(|(held, _)| *held == file)
+            .map(|(_, text)| (*text).to_string())
+            .ok_or_else(|| format!("no document {file}"))
     }
 
     /// The parsed document `file`.
+    ///
+    /// # Errors
+    /// Refuses a document the set does not hold or that is not JSON.
     pub fn json(&self, file: &str) -> Result<Json, String> {
         parse_card(&self.text(file)?, file)
     }
@@ -313,24 +269,22 @@ pub fn weights_json(weights: [f64; 2]) -> Json {
     ])
 }
 
-/// The record a caller states for a machine, split into what the base reads (`cards`: the data documents the answer is made from
-/// in place of the files of their names) and the rest, which the backend reads as its own stated record.
+/// The record a caller states for a machine: a JSON object. A `cards` member is refused by name: the library's cards are compiled
+/// in.
 ///
 /// # Errors
-/// Refuses text that is not a JSON object and a `cards` member that is not an object of texts.
-pub fn split_stated(text: &str) -> Result<(Json, Vec<(String, String)>), Failed> {
+/// Refuses text that is not a JSON object and a record that states `cards`.
+pub fn stated_record(text: &str) -> Result<Json, Failed> {
     let record = Contract::parse(text)
         .map_err(|e| Failed::Bad(format!("stated machine: {e}")))?
         .0;
-    let Json::Obj(mut members) = record else {
+    let Json::Obj(members) = &record else {
         return Err(Failed::Bad("stated machine: not an object".into()));
     };
-    let docs = match members.iter().position(|(key, _)| key == "cards") {
-        Some(at) => cards_from_json(&members.remove(at).1)
-            .map_err(|e| Failed::Bad(format!("stated machine: {e}")))?,
-        None => vec![],
-    };
-    Ok((Json::Obj(members), docs))
+    if members.iter().any(|(key, _)| key == "cards") {
+        return Err(Failed::Bad(format!("stated machine: {CARDS_COMPILED_IN}")));
+    }
+    Ok(record)
 }
 
 /// Refuses a member of a stated record that `keys` do not list, by name.
@@ -377,81 +331,55 @@ pub fn stated_size(record: &Json, key: &str) -> Result<Option<i64>, Failed> {
     }
 }
 
-/// The facts answer of the backend for a compiler identity, from the cards in the directory `dir` (the caller's `docs` laid over
-/// them), the backend's probe and the machine the caller states: the JSON of the contract's `machine` record and, last and only when
-/// the caller states documents, the digest of the cards it was made under (`cards`). A card that does not match its schema and an
-/// identity that is not well formed are refused with the reason.
+/// The facts answer of the backend for a compiler identity, from the library's compiled cards, the backend's probe and the machine
+/// the caller states: the JSON of the contract's `machine` record. A card that does not match its schema and an identity that is
+/// not well formed are refused with the reason.
+///
+/// # Errors
+/// Refuses what the cards or the identity cannot answer.
 pub fn answer<B: Backend>(
-    dir: &Path,
     backend: &B,
     compiler: &str,
-    docs: &[(String, String)],
     probe: &B::Probe,
     stated: &B::Stated,
 ) -> Result<String, Failed> {
-    let cards = CardSet::new(dir, docs, backend.card_names());
-    cards.check_stated()?;
-    let mut machine = backend.machine(&cards, compiler, probe, stated)?;
+    answer_over(
+        &CardSet::new(backend.documents()),
+        backend,
+        compiler,
+        probe,
+        stated,
+    )
+}
+
+/// The facts answer of the backend as `answer` makes it, over the documents of `cards` in place of the library's own: the way a test
+/// gives a backend a document of another content.
+///
+/// # Errors
+/// Refuses what the cards or the identity cannot answer.
+pub fn answer_over<B: Backend>(
+    cards: &CardSet,
+    backend: &B,
+    compiler: &str,
+    probe: &B::Probe,
+    stated: &B::Stated,
+) -> Result<String, Failed> {
+    let mut machine = backend.machine(cards, compiler, probe, stated)?;
     let Json::Obj(members) = &mut machine else {
         return Err(Failed::Card("the machine record is not an object".into()));
     };
-    if let Some(digest) = cards.digest()? {
-        members.push(("cards".into(), Json::Str(digest)));
-    }
+    let writer = backend
+        .writer()
+        .facts()
+        .map_err(|why| Failed::Card(why.reason))?;
+    members.push(("writer".into(), writer));
     Ok(machine.to_text())
 }
 
 /// The refusal of a facts question for a target other than the one the backend serves.
 pub fn serves<B: Backend>(backend: &B, asked: &str) -> Result<(), Failed> {
-    match asked == backend.target_name() {
+    match asked == backend.target_id() {
         true => Ok(()),
         false => Err(Failed::Bad(unserved(backend, asked).reason)),
     }
-}
-
-/// The directory of the data files: the one the caller gives (which must be a directory), else `facts` beside the library file that
-/// holds this code.
-pub fn facts_dir(given: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(dir) = given {
-        return if dir.is_dir() {
-            Ok(dir.to_path_buf())
-        } else {
-            Err(format!("facts: {} is not a directory", dir.display()))
-        };
-    }
-    /// The loader's description of an address, as `dladdr` fills it.
-    #[repr(C)]
-    struct DlInfo {
-        /// The file the address lies in.
-        file: *const c_char,
-        /// Where that file is loaded.
-        base: *mut c_void,
-        /// The nearest symbol below the address.
-        symbol: *const c_char,
-        /// That symbol's address.
-        symbol_address: *mut c_void,
-    }
-    extern "C" {
-        /// Describes the file an address lies in.
-        fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
-    }
-    let mut info = DlInfo {
-        file: std::ptr::null(),
-        base: std::ptr::null_mut(),
-        symbol: std::ptr::null(),
-        symbol_address: std::ptr::null_mut(),
-    };
-    // SAFETY: the address is one of this library's own functions and `info` is the structure `dladdr` fills.
-    let found = unsafe { dladdr(facts_dir as *const c_void, &mut info) };
-    if found == 0 || info.file.is_null() {
-        return Err("cannot tell where the library is".into());
-    }
-    // SAFETY: `dladdr` answered a NUL-terminated file name.
-    let file = unsafe { CStr::from_ptr(info.file) }
-        .to_string_lossy()
-        .into_owned();
-    Path::new(&file)
-        .parent()
-        .map(|dir| dir.join("facts"))
-        .ok_or_else(|| "the library has no directory".into())
 }

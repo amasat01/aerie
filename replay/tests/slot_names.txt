@@ -1,0 +1,21 @@
+EG_GRID_LANES	slot	the unit meta's team grid of lanes: one team lane per launch lane of a block
+FusedLane	third	one member kernel of a fused entry
+LaneSettings	slot	the build's numbers for runs of vector lanes: run, block run and tile
+a_kind_stating_its_set_as_lanes_is_refused_naming_the_member	third	the test that the retired kind member lanes is refused by name
+box_lane_count	slot	the lanes one thread serves in a thread box, read from a card
+box_lanes	slot	the lanes one thread serves in a thread box, by scalar type
+box_lanes_max	slot	the most lanes of a thread box a library's writer holds
+card_lanes	slot	the lanes per thread the build card states for a thread box
+lane_extents	third	the retired unit record member that the meta test asserts is gone
+lane_labels	third	the retired unit record member that the meta test asserts is gone
+lane_rate_per_core	slot	the fused multiply-add lanes a core issues per second: a weight of the cost model
+lane_space	third	the retired request member that two tests assert is refused
+lanes_of_box	slot	the thread box lane counts split from a device card section
+lanes_read	third	the reader of the lanes of a fused entry
+lanes_warp_uniform	slot	the binding method proving a value equal over an aligned run of warp lanes
+n_lane_axes	third	the retired unit record member that the meta test asserts is gone
+own_box_lanes_max	slot	the most thread box lanes this library's writer holds
+rows_spans_the_axis_col_of_4_lanes_with_the_work_arrays_of_its_two_reduces_and_two_phases	group	the test of an axes group of four lanes
+team_lanes	slot	the lanes of a team stage's block
+the_launch_of_a_description_states_its_sample_space_and_no_lane_space	third	the test that the retired request member is no part of a description
+the_text_of_every_unit_the_device_writes_as_a_warp_per_lane_is_the_pinned_text	third	the pinned-text test of the warp form, its name kept so that the pin file stays byte-equal

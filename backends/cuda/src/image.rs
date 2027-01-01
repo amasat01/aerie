@@ -2,9 +2,8 @@
 //! compiler: the answer states which compiler, which flags and which PTX version make the image, and the caller runs them.
 use aerie_lowering::lower::image::ImageCommand;
 use aerie_lowering::lower::request::KernelRequest;
-use aether_writers::contract::types::Target;
-use aether_writers::contract::{Contract, Json};
-use aether_writers::refuse::{bad, unknown, Refusal};
+use aether_contract::json::{Contract, Json};
+use aether_contract::refuse::{bad, unknown, Refusal};
 
 /// The form of device image a build makes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,6 +23,15 @@ impl Form {
             Form::Ptx => "Ptx",
             Form::Cubin => "Cubin",
             Form::Fatbin => "Fatbin",
+        }
+    }
+
+    /// The number the unit record's `image_format` fact holds for the form.
+    fn number(self) -> i64 {
+        match self {
+            Form::Ptx => 1,
+            Form::Cubin => 2,
+            Form::Fatbin => 3,
         }
     }
 
@@ -55,7 +63,7 @@ pub fn form_of(request: &KernelRequest) -> Result<Option<Form>, Refusal> {
 /// The command of the request's device image, from the `device_build` record of its device facts answer. An answer without the
 /// record (made by an older library) is refused by name.
 pub fn command_of_request(request: &KernelRequest, format: Form) -> Result<ImageCommand, Refusal> {
-    command_of_facts(request.facts_for(Target::Device)?, format)
+    command_of_facts(request.own_facts()?, format)
 }
 
 /// The command of an image of `format`, from a device facts answer.
@@ -87,7 +95,12 @@ pub fn command_of_facts(facts: &str, format: Form) -> Result<ImageCommand, Refus
     Ok(ImageCommand {
         compiler: text("compiler")?,
         flags: flags.join(" "),
-        isa_version: if format == Form::Cubin { 0 } else { stated },
+        format: format.number(),
+        numbers: if format == Form::Cubin {
+            vec![]
+        } else {
+            vec![("ptx_isa".into(), stated)]
+        },
     })
 }
 
@@ -97,30 +110,42 @@ mod tests {
     use crate::device_state::Stated;
     use aerie_lowering::facts::answer;
 
-    /// The command of an image for a compiler version line and an architecture, from the shipped facts.
-    fn command(line: &str, arch: &str, format: Form) -> Result<ImageCommand, String> {
-        let dir = crate::testing::shipped();
+    /// The command of an image for a compiler release (as its `release` probe states it) and an architecture, from the shipped facts.
+    fn command(release: &str, arch: &str, format: Form) -> Result<ImageCommand, String> {
         let stated = Stated {
             device_arch: Some(arch.into()),
+            device_release: Some(release.into()),
             ..Stated::default()
         };
+        let line = format!("Cuda compilation tools, release {release}, V{release}.77");
         let identity = format!("/usr/local/cuda/bin/nvcc || {line} || 0");
-        let facts =
-            answer(&dir, &crate::Cuda, &identity, &[], &(), &stated).map_err(String::from)?;
+        let facts = answer(&crate::Cuda, &identity, &(), &stated).map_err(String::from)?;
         command_of_facts(&facts, format).map_err(|why| why.reason)
     }
 
     #[test]
     fn the_command_is_the_stated_flags_and_the_releases_ptx_version() {
-        let line =
-            |release: &str| format!("Cuda compilation tools, release {release}, V{release}.77");
         let common = "-O3 -Xptxas -O3 -Wno-deprecated-gpu-targets";
-        for (release, name, isa) in [("12.6", "nvcc 12.6", 85), ("12.9", "nvcc 12.9", 88)] {
+        // the PTX version of each release, as the release table of the vendor's PTX reference states it
+        let rows = [
+            ("12.6", 85),
+            ("12.7", 86),
+            ("12.8", 87),
+            ("12.9", 88),
+            ("13.0", 90),
+            ("13.1", 91),
+            ("13.2", 92),
+            ("13.3", 93),
+            ("13.4", 94),
+            ("13.5", 95),
+        ];
+        for (release, isa) in rows {
+            let name = format!("nvcc {release}");
             for (arch, cc) in [("sm_61", "61"), ("sm_80", "80")] {
                 let flags = |format: Form| {
-                    let got = command(&line(release), arch, format).unwrap();
+                    let got = command(release, arch, format).unwrap();
                     assert_eq!(got.compiler, name);
-                    (got.flags, got.isa_version)
+                    (got.flags, got.numbers.first().map_or(0, |n| n.1))
                 };
                 let ptx = format!("-ptx -std=c++20 -arch={arch} {common}");
                 assert_eq!(flags(Form::Ptx), (ptx, isa));
@@ -136,15 +161,10 @@ mod tests {
 
     #[test]
     fn a_release_without_a_row_is_refused_by_name() {
-        let why = command(
-            "Cuda compilation tools, release 13.0, V13.0.1",
-            "sm_61",
-            Form::Ptx,
-        )
-        .unwrap_err();
+        let why = command("11.8", "sm_61", Form::Ptx).unwrap_err();
         assert!(why.starts_with("facts"), "{why}");
         assert!(
-            why.contains("13.0") && why.contains("cuda_image.json"),
+            why.contains("11.8") && why.contains("cuda_image.json"),
             "{why}"
         );
     }

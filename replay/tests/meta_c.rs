@@ -1,7 +1,13 @@
 //! The C source of the unit meta compiles against the runtime's headers as C11 and as C++17, follows the headers' member order, and
 //! builds a shared object whose only exported symbol is the meta function and whose data is read-only. The headers are found through
-//! AERIE_EAGLE_SRC, which names the include root that holds `eagle/door/eg_door.h` and `eagle/door/eg_unit_meta.h` (the tree's and the
+//! `AERIE_EAGLE_SRC`, which names the include root that holds `eagle/door/eg_door.h` and `eagle/door/eg_unit_meta.h` (the tree's and the
 //! installed form); without it each test prints that it skipped and passes.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
 mod common;
 mod typed;
 use aerie_lowering::lower::meta_c;
@@ -18,9 +24,10 @@ fn door_dir() -> Option<PathBuf> {
     dir
 }
 
-/// A folder of this test's own under the system's temporary folder.
+/// A folder of this test's own under the system's temporary folder, named for this process too: gates of several work trees run
+/// at once and must not share one.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("aerie_meta_c_{name}"));
+    let dir = std::env::temp_dir().join(format!("aerie_meta_c_{}_{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch folder");
     dir
 }
@@ -108,8 +115,59 @@ fn written_members(source: &str) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// The records of the two runtime sides of the reference unit: every member the header has a host and a device spelling of.
+fn targets_of(table: &StepsTable) -> Vec<TargetRecord> {
+    let text = |name: &str, value: &str| TargetFact {
+        name: name.into(),
+        value: FactValue::Text(value.into()),
+    };
+    let number = |name: &str, value: i64| TargetFact {
+        name: name.into(),
+        value: FactValue::Number(value),
+    };
+    vec![
+        TargetRecord {
+            key: "cuda".into(),
+            entry: Some("u".into()),
+            thread_box: Some(ThreadBox {
+                axis: 1,
+                t: 2,
+                stride: 1,
+            }),
+            folds: vec![Some("fold_dev".into())],
+            realisations: vec![ScratchRealisation::Local, ScratchRealisation::Plane],
+            steps_reverse: Some(table.clone()),
+            facts: vec![
+                text("compiler", "nvcc 12.6"),
+                text("flags", "-fatbin -std=c++20 -O3"),
+                text("image", "u__image"),
+                number("image_format", 2),
+                text("image_size", "u__image_size"),
+                text("persist_function", "u_persist"),
+                number("ptx_isa", 85),
+                text("range_function", "u_range"),
+            ],
+            plan: None,
+        },
+        TargetRecord {
+            key: "host".into(),
+            entry: Some("u_host".into()),
+            thread_box: Some(ThreadBox {
+                axis: 0,
+                t: 4,
+                stride: 2,
+            }),
+            folds: vec![Some("fold_host".into())],
+            realisations: vec![ScratchRealisation::Plane, ScratchRealisation::Local],
+            steps_reverse: Some(table.clone()),
+            facts: vec![],
+            plan: None,
+        },
+    ]
+}
+
 /// Every record of the tree written at least once, every optional member present.
-fn full_tree() -> (LibraryMeta, UnitMeta) {
+fn full_tree() -> UnitMeta {
     let slot = |name: &str, role| Slot {
         flags: SLOT_FLAGS.iter().map(|(bit, _)| bit).sum(),
         role,
@@ -148,8 +206,6 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
         companions: vec![Companion {
             slot: 1,
             target_slot: 0,
-            host_fold_entry: Some("fold_host".into()),
-            device_fold_function: Some("fold_dev".into()),
         }],
         counts: vec![],
         winners: vec![],
@@ -164,13 +220,13 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
         }],
         keyed: vec![keyed],
         team_planes: vec![TeamPlane {
-            dtype: WireDtype::BandPartial,
+            dtype: WireDtype::EmulatedPartial,
             unit: PlaneUnit::Target,
             layout: PlaneLayout::PlaneMajor,
             wide: WideLayout::WarpTiled,
             keyed: Some(0),
             target_slot: Some(1),
-            per_lane: 5,
+            size: 5,
             fill: -1,
             name: "tp".into(),
             target_stage: Some(1),
@@ -189,6 +245,7 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
                 branches: vec![reference.clone(), reference.clone()],
                 sweep: None,
                 branch_costs: vec![],
+                ..Dispatch::default()
             },
             Dispatch {
                 strategy: DispatchStrategy::Segmented,
@@ -202,6 +259,7 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
                 branches: vec![reference.clone(), reference.clone()],
                 sweep: Some(reference.clone()),
                 branch_costs: vec![],
+                ..Dispatch::default()
             },
             Dispatch {
                 strategy: DispatchStrategy::Auto,
@@ -214,7 +272,10 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
                         stores: Some(2.0),
                         ..BranchCost::default()
                     },
-                    BranchCost::default(),
+                    BranchCost {
+                        unpriced: true,
+                        ..BranchCost::default()
+                    },
                 ],
                 ..Dispatch::default()
             },
@@ -242,21 +303,19 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
         status_plane: Some(0),
         of_stage: Some(1),
     };
-    let unit = UnitMeta {
+    UnitMeta {
         flags: 0,
         name: "u".into(),
         digest,
         pattern: Pattern::Pure,
-        scalar_type: ScalarType::Banded,
-        host_entry: Some("u_host".into()),
-        device_image: Some("u__image".into()),
-        device_function: Some("u".into()),
-        device_image_bytes: 0,
-        device_image_format: ArtifactForm("Cubin".into()),
+        precision: Precision::Emulated,
+        address_bytes: 4,
         stages: vec![Stage {
             unit: reference,
             cells_in: vec!["c".into()],
             cells_out: vec!["d".into(), "e".into()],
+            space: StageSpace::Keys,
+            keyed: Some(0),
             team: Some(team),
         }],
         body,
@@ -267,24 +326,14 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
             index_map_slot: Some(0),
             index_count_slot: Some(1),
             group: 4,
-            lane_labels: vec![Some("key".into()), None],
-            lane_extents: vec![-1, 5],
+            sample_labels: vec![Some("key".into()), None],
+            sample_extents: vec![-1, 5],
             plane_axes: vec![PlaneAxes {
                 slot: 0,
                 labels: vec![Some("k".into())],
                 extents: vec![-1],
                 extent_slots: vec![-1],
             }],
-            host_box: Some(ThreadBox {
-                axis: 0,
-                t: 4,
-                stride: 2,
-            }),
-            device_box: Some(ThreadBox {
-                axis: 1,
-                t: 2,
-                stride: 1,
-            }),
         },
         finish: Some(Finish {
             flags: 1,
@@ -295,28 +344,21 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
             steps_max: Some(64),
             step_ops: Some(41),
             fp64_ops_ir: None,
-            host_steps_reverse: Some(table.clone()),
-            device_steps_reverse: Some(table),
             n_events: 2,
-            device_persist_function: Some("u_persist".into()),
-            device_range_function: Some("u_range".into()),
         }),
-        device_image_size: Some("u__image_size".into()),
-        device_compiler: Some("nvcc 12.6".into()),
-        device_flags: Some("-fatbin -std=c++20 -O3".into()),
-        device_ptx_isa: 85,
+        targets: targets_of(&table),
         gemm: Some(Gemm {
-            lane_fanin: 6,
+            sample_fanin: 6,
             calls: vec![GemmCall {
                 flags: GEMM_TRANS_A | GEMM_ACCUMULATE,
                 a_slot: 1,
                 b_slot: 0,
                 c_slot: 2,
                 a_rows: 8,
-                a_cols: GEMM_PER_LANE,
+                a_cols: GEMM_PER_SAMPLE,
                 b_rows: 8,
                 b_cols: 6,
-                c_rows: GEMM_PER_LANE,
+                c_rows: GEMM_PER_SAMPLE,
                 c_cols: 6,
             }],
         }),
@@ -338,8 +380,6 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
                     elements: 15,
                     bytes: 120,
                     name: "t".into(),
-                    host_realisation: ScratchRealisation::Plane,
-                    device_realisation: ScratchRealisation::Local,
                     slot: Some(3),
                     kind: ScratchKind::Authored,
                 },
@@ -349,8 +389,6 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
                     elements: 5,
                     bytes: 40,
                     name: "hawk_work_7".into(),
-                    host_realisation: ScratchRealisation::Local,
-                    device_realisation: ScratchRealisation::Plane,
                     slot: Some(4),
                     kind: ScratchKind::Work,
                 },
@@ -375,14 +413,13 @@ fn full_tree() -> (LibraryMeta, UnitMeta) {
             tape_rows: 1,
             ..Derived::default()
         }),
-    };
-    (LibraryMeta::current(), unit)
+    }
 }
 
 #[test]
 fn the_records_cross_the_wire_unchanged() {
-    let (_, unit) = full_tree();
-    let json = aether_writers::contract::Contract::parse(&unit.put().to_text())
+    let unit = full_tree();
+    let json = aether_contract::json::Contract::parse(&unit.put().to_text())
         .unwrap()
         .0;
     assert_eq!(UnitMeta::get(Some(&json), "meta").unwrap(), unit);
@@ -397,7 +434,15 @@ fn every_closed_set_and_name_is_the_headers() {
         let at = headers
             .find(&format!("#define {name} "))
             .unwrap_or_else(|| panic!("{name}"));
-        let line = headers[at..].lines().next().unwrap();
+        // a define may continue over lines ending in a backslash
+        let mut line = String::new();
+        for part in headers[at..].lines() {
+            line.push_str(part.trim_end_matches('\\'));
+            line.push(' ');
+            if !part.ends_with('\\') {
+                break;
+            }
+        }
         let value = line
             .split("/**")
             .next()
@@ -417,10 +462,11 @@ fn every_closed_set_and_name_is_the_headers() {
     }
     sets!(
         Pattern,
-        ScalarType,
+        Precision,
         SlotRole,
         WireDtype,
         Access,
+        StageSpace,
         TeamGrid,
         PlaneUnit,
         PlaneLayout,
@@ -435,11 +481,11 @@ fn every_closed_set_and_name_is_the_headers() {
         LinkWhat,
         LinkForm
     );
-    // the forms of an artifact: the base's word for none and the device library's three, numbered as the header numbers them
-    for (value, form) in ["None", "Ptx", "Cubin", "Fatbin"].iter().enumerate() {
+    // the forms of an image a device record states as its `image_format` fact, numbered as the lowering writes them
+    for (value, form) in ["Ptx", "Cubin", "Fatbin"].iter().enumerate() {
         assert_eq!(
-            defines(&ArtifactForm(form.to_string()).c_name()),
-            value.to_string(),
+            defines(&format!("EG_FACT_IMAGE_FORMAT_{}", form.to_uppercase())),
+            (value + 1).to_string(),
             "{form}"
         );
     }
@@ -450,7 +496,6 @@ fn every_closed_set_and_name_is_the_headers() {
             "{name}"
         );
     }
-    assert_eq!(defines("EG_META_SCHEMA_MAJOR"), SCHEMA_MAJOR.to_string());
     assert_eq!(
         defines("EG_UNIT_LIBRARY_META_SYMBOL"),
         format!("\"{LIBRARY_META_SYMBOL}\"")
@@ -460,8 +505,8 @@ fn every_closed_set_and_name_is_the_headers() {
 #[test]
 fn a_tree_with_every_record_follows_the_headers_and_compiles() {
     let Some(door) = door_dir() else { return };
-    let (library, unit) = full_tree();
-    let source = meta_c::source(&library, &[&unit]).unwrap();
+    let unit = full_tree();
+    let source = meta_c::source(&[&unit]).unwrap();
     let headers = uncommented(
         &(std::fs::read_to_string(door.join("eagle/door/eg_door.h")).unwrap()
             + &std::fs::read_to_string(door.join("eagle/door/eg_unit_meta.h")).unwrap()),
@@ -472,7 +517,7 @@ fn a_tree_with_every_record_follows_the_headers_and_compiles() {
     seen.dedup();
     assert_eq!(
         seen.len(),
-        25,
+        27,
         "every record of the headers is written: {seen:?}"
     );
     for (ty, members) in &written {
@@ -507,8 +552,8 @@ int main(void) {
     }
     const struct eg_unit_meta* unit = eg_unit_library_meta()->units[0];
     const struct eg_unit_gemm* gemm = unit->gemm;
-    printf("gemm %d fanin %lld host_entry %s\n", gemm ? gemm->n_calls : -1, gemm ? (long long)gemm->lane_fanin : -1,
-           unit->host_entry ? "kept" : "dropped");
+    printf("gemm %d fanin %lld host_entry %s\n", gemm ? gemm->n_calls : -1, gemm ? (long long)gemm->sample_fanin : -1,
+           unit->n_targets && unit->targets[0]->entry ? "kept" : "dropped");
     if (gemm) {
         const struct eg_unit_gemm_call* c = gemm->calls[0];
         printf("call flags %u slots %d %d %d shape %lld %lld %lld %lld %lld %lld\n", c->flags, c->a_slot, c->b_slot,
@@ -535,10 +580,10 @@ int main(void) {
 #[test]
 fn a_c_reader_of_the_compiled_record_sees_the_branch_costs_and_the_products_that_were_written() {
     let Some(door) = door_dir() else { return };
-    let (library, unit) = full_tree();
+    let unit = full_tree();
     let dir = scratch("reader");
     let source = dir.join("meta.c");
-    std::fs::write(&source, meta_c::source(&library, &[&unit]).unwrap()).unwrap();
+    std::fs::write(&source, meta_c::source(&[&unit]).unwrap()).unwrap();
     let program = dir.join("reader.c");
     std::fs::write(&program, READER.replace("SOURCE", source.to_str().unwrap())).unwrap();
     let binary = dir.join("reader");
@@ -560,7 +605,7 @@ fn a_c_reader_of_the_compiled_record_sees_the_branch_costs_and_the_products_that
         "group h k 2 costs no cost_flags 0 branches yes classify none sweep yes\n",
         "group m k 2 costs yes cost_flags 0 branches no classify none sweep no\n",
         "branch m 0 flags 2 1.5 0 0 0 0 0 0 0 0 0 stores 2\n",
-        "branch m 1 flags 0 0 0 0 0 0 0 0 0 0 0 stores 0\n",
+        "branch m 1 flags 8 0 0 0 0 0 0 0 0 0 0 stores 0\n",
         // an automatic group that names the segmented set built beside it keeps its costs and has no sweep
         "group n k 2 costs yes cost_flags 0 branches yes classify stage sweep no\n",
         "branch n 0 flags 0 0 0 0 0 0 0 0 0 0 0 stores 0\n",
@@ -568,7 +613,7 @@ fn a_c_reader_of_the_compiled_record_sees_the_branch_costs_and_the_products_that
         // a unit with the member keeps its kernel: a host plan runs it, and a device plan the door cannot route does
         "gemm 1 fanin 6 host_entry kept\n",
         "call flags 9 slots 1 0 2 shape 8 -1 8 6 -1 6\n",
-        // the group record: AXES over lane axis 1, bound 5, one scratch of 3-value rows (15 scalars, 120 bytes) and the work array of a
+        // the group record: AXES over sample axis 1, bound 5, one scratch of 3-value rows (15 scalars, 120 bytes) and the work array of a
         // reduce (5 scalars, 40 bytes)
         "group 1 phases 2 key -1 count 0 max 5 bound 0 bytes 160 axes 1 first 1 scratch 2\n",
         "scratch t kind 0 dtype 0 rank 1 shape 3 elements 15 bytes 120\n",
@@ -613,10 +658,10 @@ fn inspect(library: &Path) {
 #[test]
 fn a_shared_object_exports_one_symbol_and_holds_read_only_data() {
     let Some(door) = door_dir() else { return };
-    let (library, unit) = full_tree();
+    let unit = full_tree();
     let dir = scratch("shared");
     let file = dir.join("meta.c");
-    std::fs::write(&file, meta_c::source(&library, &[&unit]).unwrap()).unwrap();
+    std::fs::write(&file, meta_c::source(&[&unit]).unwrap()).unwrap();
     let out = dir.join("meta.so");
     let args = [
         "-std=c11",
@@ -642,7 +687,7 @@ fn lowered_kernels_of_every_shape_write_sources_that_compile() {
     let dir = scratch("typed_kernels");
     let mut metas = vec![];
     for call in typed::calls() {
-        let answer = typed::lowered(&call, &[], true);
+        let answer = typed::lowered(&call, true);
         std::fs::write(dir.join(format!("{}.c", call.name)), &answer.meta_source)
             .expect("the source");
         metas.extend(answer.units.into_iter().map(|unit| unit.meta));
@@ -650,10 +695,16 @@ fn lowered_kernels_of_every_shape_write_sources_that_compile() {
     let shapes: [Shape; 7] = [
         ("stages", &|m| !m.stages.is_empty()),
         ("finish", &|m| m.finish.is_some()),
-        ("host_box", &|m| m.launch.host_box.is_some()),
-        ("device_box", &|m| m.launch.device_box.is_some()),
+        ("host_box", &|m| {
+            m.record("host").is_some_and(|r| r.thread_box.is_some())
+        }),
+        ("device_box", &|m| {
+            m.record("cuda").is_some_and(|r| r.thread_box.is_some())
+        }),
         ("team", &|m| m.stages.iter().any(|s| s.team.is_some())),
-        ("image", &|m| m.device_image.is_some()),
+        ("image", &|m| {
+            m.record("cuda").is_some_and(|r| r.text("image").is_some())
+        }),
         ("companion", &|m| !m.body.companions.is_empty()),
     ];
     for (shape, held) in shapes {
@@ -701,4 +752,20 @@ fn lowered_kernels_of_every_shape_write_sources_that_compile() {
     for (member, knows) in NOT_COMPUTED {
         println!("not computed yet: {member} -> {knows}");
     }
+}
+
+#[test]
+fn the_meta_text_names_the_axes_of_the_sample_space() {
+    let mut seen = 0;
+    for call in typed::calls() {
+        let text = typed::lowered(&call, false).meta_source;
+        for word in ["n_sample_axes", "sample_labels", "sample_extents"] {
+            assert!(text.contains(word), "{}: no {word}", call.name);
+        }
+        for word in ["n_lane_axes", "lane_labels", "lane_extents"] {
+            assert!(!text.contains(word), "{}: still {word}", call.name);
+        }
+        seen += 1;
+    }
+    assert!(seen >= 25, "{seen} calls");
 }

@@ -2,8 +2,8 @@
 //! the machine limits (address space, source size, time) the table reads from the `HAWK_COMPILE_*` variables.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{fake_compiler, scratch, unit};
-use rcore::json::J;
 use std::fs;
 use std::path::{Path, PathBuf};
 use toolkit::{wire, Env, Kind, Toolkit};
@@ -202,33 +202,28 @@ fn compiler_that(dir: &std::path::Path, after: &str) {
     );
 }
 
-/// Oracle: the released behaviour, stated: a compiler ended by a signal while a cap is set ran out of the cap (the kernel
-/// kills, the compiler prints nothing), so the refusal names the cap and its variable; with the cap lifted it is a plain
-/// tool failure.
+/// Oracle: a signal is a signal: a compiler ended by one (a crash, a kill) is a plain tool failure naming the signal, under a cap
+/// or not; only the compiler's own allocation complaint under a cap in force names the cap.
 #[test]
-fn a_compiler_ended_by_a_signal_under_the_address_cap_names_the_cap() {
+fn a_compiler_ended_by_a_signal_is_a_tool_failure_naming_the_signal_cap_or_not() {
     let dir = scratch("cap_signal");
     compiler_that(&dir, "kill -KILL $$");
-    let capped = limited(&dir, &[("HAWK_COMPILE_ADDRESS_CAP", "268435456")])
-        .build(&unit("u", "int x;"), &dir.join("s"))
-        .unwrap_err();
-    assert_eq!(capped.kind, Kind::OutOfMemory, "{}", capped.message);
-    assert!(
-        capped.message.contains(
-            "268435456-byte address-space cap ($HAWK_COMPILE_ADDRESS_CAP, 0 disables it)"
-        ),
-        "{}",
-        capped.message
-    );
-    let free = limited(&dir, &[("HAWK_COMPILE_ADDRESS_CAP", "0")])
-        .build(&unit("u", "int x;"), &dir.join("s"))
-        .unwrap_err();
-    assert_eq!(free.kind, Kind::ToolFailed, "{}", free.message);
-    assert!(
-        !free.message.contains("address-space cap"),
-        "{}",
-        free.message
-    );
+    for cap in ["268435456", "0"] {
+        let failed = limited(&dir, &[("HAWK_COMPILE_ADDRESS_CAP", cap)])
+            .build(&unit("u", "int x;"), &dir.join(format!("s{cap}")))
+            .unwrap_err();
+        assert_eq!(failed.kind, Kind::ToolFailed, "{}", failed.message);
+        assert!(
+            failed.message.contains("ended by signal 9"),
+            "{}",
+            failed.message
+        );
+        assert!(
+            !failed.message.contains("address-space cap"),
+            "{}",
+            failed.message
+        );
+    }
 }
 
 /// Oracle: the released behaviour, stated: an ordinary compile error under a cap is the compiler's complaint and nothing

@@ -1,0 +1,22 @@
+# What the embedded-c library is built from, one input per line, each path from the folder that holds the checkouts side by side.
+# The build reads nothing else; the library's identity is computed over exactly these (components/toolkit/src/inputs.rs).
+# Words (profile, target triple, features and the rustc version) are inputs too, read by the build.
+crate aerie/backends/embedded_c
+crate aerie/components/lowering
+crate aerie/components/manifest
+crate aerie/components/record
+crate aerie/components/toolkit
+crate aether/rs/contract
+crate aether/rs/writers
+crate aether/rs/writer_c
+crate aether/rs/reader
+crate raptor/rs/codec
+crate raptor/rs/core
+crate raptor/rs/door
+crate raptor/rs/ir
+crate raptor/rs/wings
+file aerie/Cargo.toml
+file aerie/Cargo.lock
+file aerie/.cargo/config.toml
+file aerie/tools/cc
+file aerie/contract/aerie.h

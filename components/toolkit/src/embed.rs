@@ -1,5 +1,5 @@
-//! For an AERIE's build script: turns header folders named by build-time environment variables into the Rust source of its
-//! embedded trees, so the library carries the headers it compiles against and reads nothing from the machine at run time.
+//! For an AERIE's build script: turns header folders (a stated `tree` input, or a folder `prune` wrote) into the Rust source of its embedded trees, so the library carries the headers it compiles
+//! against and reads nothing from the machine at run time.
 use crate::refusal::{Done, Refusal};
 use std::fmt::Write;
 use std::fs;
@@ -21,26 +21,18 @@ fn files_under(dir: &Path, relative: &Path, out: &mut Vec<PathBuf>) -> Done<()> 
     Ok(())
 }
 
-/// Writes to `out` the source of `pub static TREES: &[toolkit::HeaderTree]`: one tree for each `(name, variable)` of `trees`, whose
-/// files are those under the folder the build-time environment variable names, embedded by `include_bytes!`. Prints the
-/// `cargo:rerun-if-changed` and `cargo:rerun-if-env-changed` lines the build script needs.
+/// Writes to `out` the source of `pub static TREES: &[toolkit::HeaderTree]`: one tree for each `(name, folder)` of `trees`, whose
+/// files are those under the folder, embedded by `include_bytes!`. Prints the `cargo:rerun-if-changed` line of each folder.
 ///
 /// # Errors
-/// Refuses when a variable is unset or names a folder that cannot be read, or `out` cannot be written.
-pub fn write_table(trees: &[(&str, &str)], out: &Path) -> Done<()> {
+/// Refuses a folder that cannot be read, or an `out` that cannot be written.
+pub fn write_table(trees: &[(&str, PathBuf)], out: &Path) -> Done<()> {
     let mut source = String::from(
         "/// The header trees this library embeds.\npub static TREES: &[toolkit::HeaderTree] = &[\n",
     );
-    for (name, variable) in trees {
-        println!("cargo:rerun-if-env-changed={variable}");
-        let folder = std::env::var(variable).map_err(|_| {
-            Refusal::bad(format!(
-                "the build needs ${variable}: the folder of the {name} headers it embeds"
-            ))
-        })?;
-        println!("cargo:rerun-if-changed={folder}");
-        let root = fs::canonicalize(&folder)
-            .map_err(|e| Refusal::io("cannot read", Path::new(&folder), &e))?;
+    for (name, folder) in trees {
+        println!("cargo:rerun-if-changed={}", folder.display());
+        let root = fs::canonicalize(folder).map_err(|e| Refusal::io("cannot read", folder, &e))?;
         let mut files = vec![];
         files_under(&root, Path::new(""), &mut files)?;
         let _ = writeln!(
@@ -61,6 +53,36 @@ pub fn write_table(trees: &[(&str, &str)], out: &Path) -> Done<()> {
     fs::write(out, source).map_err(|e| Refusal::io("cannot write", out, &e))
 }
 
+/// Writes to `out` the source of `pub static DOCUMENTS: &[(&str, &str)]`: one entry for each `.json` file directly under `folder`
+/// (its file name and its text, embedded by `include_str!`), in name order. Prints the `cargo:rerun-if-changed` line of each file.
+///
+/// # Errors
+/// Refuses a folder that cannot be read, or an `out` that cannot be written.
+pub fn write_documents(folder: &Path, out: &Path) -> Done<()> {
+    let root = fs::canonicalize(folder).map_err(|e| Refusal::io("cannot read", folder, &e))?;
+    let mut files: Vec<PathBuf> = fs::read_dir(&root)
+        .map_err(|e| Refusal::io("cannot read", &root, &e))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    let mut source = String::from(
+        "/// The data documents this library holds, compiled in: each a file name and its text.\npub static DOCUMENTS: &[(&str, &str)] = &[\n",
+    );
+    for file in files {
+        println!("cargo:rerun-if-changed={}", file.display());
+        let _ = writeln!(
+            source,
+            "    ({:?}, include_str!({:?})),",
+            file.file_name().unwrap_or_default().to_string_lossy(),
+            file.to_string_lossy()
+        );
+    }
+    source.push_str("];\n");
+    fs::write(out, source).map_err(|e| Refusal::io("cannot write", out, &e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,9 +94,8 @@ mod tests {
         fs::create_dir_all(dir.join("inc/sub")).unwrap();
         fs::write(dir.join("inc/b.h"), "b").unwrap();
         fs::write(dir.join("inc/sub/a.h"), "a").unwrap();
-        std::env::set_var("TOOLKIT_EMBED_TEST_DIR", dir.join("inc"));
         let out = dir.join("trees.rs");
-        write_table(&[("demo", "TOOLKIT_EMBED_TEST_DIR")], &out).unwrap();
+        write_table(&[("demo", dir.join("inc"))], &out).unwrap();
         let text = fs::read_to_string(out).unwrap();
         let (b, a) = (
             text.find("\"b.h\"").unwrap(),
@@ -84,7 +105,27 @@ mod tests {
             b < a && text.contains("name: \"demo\"") && text.contains("include_bytes!"),
             "{text}"
         );
-        let refused = write_table(&[("x", "TOOLKIT_EMBED_UNSET")], &dir.join("o.rs")).unwrap_err();
-        assert!(refused.message.contains("$TOOLKIT_EMBED_UNSET"));
+    }
+
+    #[test]
+    fn the_json_files_of_a_folder_become_documents_in_name_order() {
+        let dir = std::env::temp_dir().join(format!("toolkit-documents-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("b.json"), "{}").unwrap();
+        fs::write(dir.join("a.json"), "{}").unwrap();
+        fs::write(dir.join("notes.txt"), "x").unwrap();
+        let out = dir.join("documents.rs");
+        write_documents(&dir, &out).unwrap();
+        let text = fs::read_to_string(out).unwrap();
+        let (a, b) = (
+            text.find("\"a.json\"").unwrap(),
+            text.find("\"b.json\"").unwrap(),
+        );
+        assert!(
+            a < b && !text.contains("notes.txt") && text.contains("include_str!"),
+            "{text}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

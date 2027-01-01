@@ -1,6 +1,6 @@
 //! The machine the caller states for a device build that is not for the machine running.
 use aerie_lowering::facts::{stated_closed, stated_text, Failed};
-use aether_writers::contract::Json;
+use aether_contract::json::Json;
 
 /// A machine the caller states, for a build that is not for the machine running: every field absent means the card's default or
 /// the machine's own.

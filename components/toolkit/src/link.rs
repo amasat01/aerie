@@ -9,8 +9,8 @@ use crate::refusal::{Done, Kind, Refusal};
 use crate::store::{Built, Store};
 use crate::toolkit::Toolkit;
 use crate::wire;
-use rcore::json::J;
-use rcore::sha256;
+use codec::json::J;
+use codec::sha256;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -49,7 +49,8 @@ impl Toolkit {
     pub fn link(&self, request: &str, root: &Path) -> Done<String> {
         let req = wire::parse("the link request", request)?;
         let name = wire::text(&req, "name", "link request")?.to_string();
-        let machine = self.tools(Some(root))?;
+        crate::compile::one_component("name", &name, false)?;
+        let machine = self.tools()?;
         let store = Store::new(root);
         let (mut objects, mut keys) = (vec![], vec![]);
         for part in wire::need(&req, "parts", "link request")?.arr() {
@@ -69,7 +70,7 @@ impl Toolkit {
         }
         let template = wire::texts(wire::need(&req, "link", "link request")?, system()?, "link")?;
         let job = Job::linking(&req, &name, &template, &objects, &keys)?;
-        let key = self.job_key(&job, &machine);
+        let key = self.job_key(&job, &machine)?;
         let entry = store.get_or_build(&key, |scratch| {
             self.link_into(&job, &machine, root, scratch, &name)
         })?;
@@ -122,6 +123,12 @@ impl Toolkit {
         )?;
         let path = wire::text(image, "image", "image")?;
         let symbol = wire::text(image, "symbol", "image")?;
+        // the path is written into assembler text between quotes: one that could end the quote or the line is refused
+        if path.chars().any(|c| matches!(c, '"' | '\\' | '\n' | '\r')) {
+            return Err(Refusal::bad(format!(
+                "link request: the image path {path:?} holds a quote, a backslash or a line break"
+            )));
+        }
         let bytes = fs::read(path).map_err(|e| Refusal::io("cannot read", Path::new(path), &e))?;
         let text = source_text(recipe)?
             .replace("{size_symbol}", wire::text(image, "size_symbol", "image")?)
@@ -135,5 +142,66 @@ impl Toolkit {
             &sha256::hex(&bytes),
         )?;
         self.run_job(&job, root)
+    }
+}
+
+/// The file the C++ compiler `cxx` links for `library` (its C++ runtime, its support archive): a backend's build links the runtime
+/// of the compiler that made its objects, which may be newer than the system's.
+///
+/// # Errors
+/// Refuses a compiler that does not run, and one that names no such file (it answers the bare name back).
+pub fn compiler_runtime(cxx: &str, library: &str) -> Done<PathBuf> {
+    let asked = std::process::Command::new(cxx)
+        .arg(format!("-print-file-name={library}"))
+        .output()
+        .map_err(|e| Refusal::new(Kind::ToolAbsent, format!("CXX {cxx} did not run: {e}")))?;
+    let found = PathBuf::from(String::from_utf8_lossy(&asked.stdout).trim());
+    if found.is_absolute() && found.exists() {
+        Ok(found)
+    } else {
+        Err(Refusal::new(
+            Kind::ToolAbsent,
+            format!("CXX {cxx} names no {library}"),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compiler stand-in that answers every `-print-file-name` ask with `answer`, written under the system's temporary folder.
+    #[cfg(unix)]
+    fn answering(answer: &str, tag: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = std::env::temp_dir().join(format!("toolkit-cxx-{}-{tag}", std::process::id()));
+        fs::write(&script, format!("#!/bin/sh\necho '{answer}'\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_is_the_file_the_compiler_names() {
+        let here = answering("/bin/sh", "names");
+        let found = compiler_runtime(&here.display().to_string(), "libexample.so").unwrap();
+        assert_eq!(found, PathBuf::from("/bin/sh"));
+        let _ = fs::remove_file(here);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_compiler_that_answers_the_bare_name_is_refused_by_name() {
+        let here = answering("libexample.a", "bare");
+        let why = compiler_runtime(&here.display().to_string(), "libexample.a").unwrap_err();
+        assert_eq!(why.kind, Kind::ToolAbsent);
+        assert!(
+            why.message.contains("names no libexample.a"),
+            "{}",
+            why.message
+        );
+        let _ = fs::remove_file(here);
+        let why = compiler_runtime("/no/such/compiler", "libexample.a").unwrap_err();
+        assert!(why.message.contains("did not run"), "{}", why.message);
     }
 }

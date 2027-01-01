@@ -3,8 +3,8 @@
 //! found, the program calls, headers served from memory, the same store and refusals, and the figures read off the image.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: a panic is the failure
 mod common;
+use codec::json::J;
 use common::{build_shared, elf_image, member, output_of, runs, scratch, script};
-use rcore::json::J;
 use std::fs;
 use std::path::Path;
 use toolkit::{wire, Env, HeaderTree, Kind, Toolkit};
@@ -56,8 +56,8 @@ int fakeArchList(int* out) {{ out[0] = 61; out[1] = 75; out[2] = 80; return 0; }
 /// A table with no offline compiler rule that can match, the runtime library `library` standing in for the tool `compiler`.
 fn table(library: &str) -> String {
     format!(
-        r#"{{"tools":{{"compiler":{{"rules":[{{"env":"FAKE_NVCC","required":false}},{{"path":"no-such-offline-compiler"}}],"fix":"install the toolkit"}}}},
-          "runtime_compile":{{"replaces":"compiler","libraries":["{library}"],"force":{{"env":"FORCE","tool":"offline","runtime":"runtime"}},
+        r#"{{"passed_variables":["PATH","NVCC_PREPEND_FLAGS","NVCC_APPEND_FLAGS"],"tools":{{"compiler":{{"rules":[{{"env":"FAKE_NVCC","required":false}},{{"path":"no-such-offline-compiler"}}],"fix":"install the toolkit"}}}},
+          "runtime_compile":{{"replaces":"compiler","libraries":["{library}"],"library_folders":[],"install_hint":"install the runtime library","force":{{"env":"FORCE","tool":"offline","runtime":"runtime"}},
             "calls":{{"version":"fakeVersion","arch_count":"fakeArchCount","arch_list":"fakeArchList","create":"fakeCreate","compile":"fakeCompile",
               "log_size":"fakeLogSize","log":"fakeLog","destroy":"fakeDestroy",
               "images":{{"ptx":{{"size":"fakePtxSize","get":"fakePtx","text":true}},"cubin":{{"size":"fakeCubinSize","get":"fakeCubin"}}}}}}}}}}"#
@@ -189,13 +189,7 @@ fn a_failed_runtime_compile_is_refused_with_its_log_and_publishes_nothing() {
         "{}",
         refused.message
     );
-    assert!(!f
-        .dir
-        .join("store")
-        .read_dir()
-        .unwrap()
-        .flatten()
-        .any(|e| e.path().join("record.json").exists()));
+    assert!(!common::holds_a_slot(&f.dir.join("store")));
 }
 
 #[test]

@@ -1,8 +1,15 @@
 //! The entry table of each library: abi, name, identity, the render call that reaches the writer crate, the facts entry and its
-//! refusals, and the refusal of the target the other library serves.
-use aerie_lowering::door::AerieV1;
-use aether_writers::contract::types::Target;
-use std::ffi::{c_char, CStr};
+//! refusals, the refusal of the target the other library serves, and the reply protocol: a reply of another size is not written.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test helper fails its test by panicking, as a test function does"
+)]
+
+use aerie_lowering::aerie_h::{ObReply, ObTable};
+use aerie_replay::Target;
+use aerie_replay::{ask, Answered};
+use std::ffi::CStr;
 
 /// Both libraries: the target each serves, its name, and a stated machine and compiler its facts question takes.
 const LIBRARIES: [(Target, &str, &CStr, &CStr, &CStr); 2] = [
@@ -11,25 +18,20 @@ const LIBRARIES: [(Target, &str, &CStr, &CStr, &CStr); 2] = [
         "cpu",
         c"host",
         c"c++ || Apple clang version 21.0.0 || 0",
-        c"{\"headers\":\"roots\"}",
+        c"{\"headers\":\"roots\",\"gcc\":false}",
     ),
     (
         Target::Device,
         "cuda",
         c"cuda",
         c"/usr/local/cuda/bin/nvcc || Cuda compilation tools, release 12.6, V12.6.77 || 0",
-        c"{}",
+        c"{\"device_release\":\"12.6\"}",
     ),
 ];
 
 /// The table of the library that serves `target`.
-fn table(target: Target) -> &'static AerieV1 {
+fn table(target: Target) -> &'static ObTable {
     aerie_replay::table_of(target)
-}
-
-/// The data files of the library that serves `target`, NUL-terminated as the table takes a directory.
-fn facts_dir(target: Target) -> std::ffi::CString {
-    std::ffi::CString::new(aerie_replay::facts_of(target)).unwrap()
 }
 
 #[test]
@@ -40,42 +42,23 @@ fn each_table_forwards_and_identifies() {
 }
 
 /// The checks of one library's table.
-fn table_forwards_and_identifies(t: &AerieV1, name: &str) {
+fn table_forwards_and_identifies(t: &ObTable, name: &str) {
+    // SAFETY: name and identity are static NUL-terminated texts of the library.
+    let (named, identity) = unsafe { (CStr::from_ptr(t.name), CStr::from_ptr(t.identity)) };
     assert_eq!(
-        (t.abi, unsafe { CStr::from_ptr(t.name) }.to_str().unwrap()),
-        (aerie_host_abi(), name)
+        (t.abi, named.to_str().unwrap()),
+        (header_number("OB_ABI"), name)
     );
-    assert_eq!(t.contract, header_number("OB_CONTRACT"));
-    let mut id = [0 as c_char; 65];
-    assert_eq!((t.identity)(id.as_mut_ptr()), 0);
-    assert_eq!(unsafe { CStr::from_ptr(id.as_ptr()) }.to_bytes().len(), 64);
-    let c = (t.ctx_new)();
-    let (j, mut lens) = ("{}", [0usize; 4]);
+    assert_eq!(identity.to_bytes().len(), 64);
+    let refused = render(t, "{}", 0);
     assert_eq!(
-        (t.render)(
-            c,
-            0,
-            j.as_ptr() as *const c_char,
-            j.len(),
-            std::ptr::null_mut(),
-            0,
-            lens.as_mut_ptr()
-        ),
-        2
+        (refused.status, refused.text.as_str(), refused.code.as_str()),
+        (
+            2,
+            "not in this build: an old-shape contract (a typed contract carries \"v\")",
+            ""
+        )
     );
-    assert_eq!(
-        unsafe { CStr::from_ptr((t.last_error)(c)) }
-            .to_str()
-            .unwrap(),
-        "not in this build: an old-shape contract (a typed contract carries \"v\")"
-    );
-    // SAFETY: `c` came from this table's `ctx_new` and is freed once.
-    unsafe { (t.ctx_free)(c) };
-}
-
-/// The abi number the header defines, which the library must carry.
-fn aerie_host_abi() -> u32 {
-    header_number("OB_ABI")
 }
 
 /// The number the header defines under `name`.
@@ -86,11 +69,19 @@ fn header_number(name: &str) -> u32 {
     line.unwrap().trim().parse().unwrap()
 }
 
+/// The facts answer of `t` for a target, a compiler and a stated machine (NULL: none).
+fn facts(t: &ObTable, target: &CStr, compiler: &CStr, stated: Option<&CStr>) -> Answered {
+    let stated = stated.map_or(std::ptr::null(), CStr::as_ptr);
+    // SAFETY: the texts are NUL-terminated and the reply is the one `ask` prepares.
+    ask(t, |reply| unsafe {
+        (t.facts)(target.as_ptr(), compiler.as_ptr(), stated, reply)
+    })
+}
+
 #[test]
-fn each_facts_entry_answers_and_refuses() {
-    for (target, _, name, compiler, stated) in LIBRARIES {
-        let dir = facts_dir(target);
-        facts_entry_answers_and_refuses(table(target), (&dir, name, compiler, stated));
+fn each_facts_entry_refuses_what_is_not_its_own() {
+    for (target, _, name, compiler, _) in LIBRARIES {
+        facts_entry_refuses(table(target), (name, compiler));
     }
 }
 
@@ -98,144 +89,95 @@ fn each_facts_entry_answers_and_refuses() {
 fn a_facts_question_for_the_other_librarys_target_is_refused_by_name() {
     for (target, name, _, compiler, stated) in LIBRARIES {
         let (other, other_name, ..) = LIBRARIES.iter().find(|row| row.0 != target).unwrap();
-        let (t, dir) = (table(target), facts_dir(target));
-        let c = (t.ctx_new)();
-        let (mut buf, mut len) = (vec![0 as c_char; 1 << 16], 0usize);
         let asked = LIBRARIES.iter().find(|row| row.0 == *other).unwrap().2;
-        let status = (t.facts)(
-            c,
-            dir.as_ptr(),
-            asked.as_ptr(),
-            compiler.as_ptr(),
-            stated.as_ptr(),
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut len,
-        );
-        assert_eq!(status, 2, "{name} asked for {other_name}'s target");
-        let why = unsafe { CStr::from_ptr((t.last_error)(c)) }
-            .to_str()
-            .unwrap();
+        let refused = facts(table(target), asked, compiler, Some(stated));
+        assert_eq!(refused.status, 2, "{name} asked for {other_name}'s target");
         assert!(
-            why.contains(name) && why.contains(asked.to_str().unwrap()),
-            "{why}"
+            refused.text.contains(name) && refused.text.contains(asked.to_str().unwrap()),
+            "{}",
+            refused.text
         );
-        // SAFETY: `c` came from this table's `ctx_new` and is freed once.
-        unsafe { (t.ctx_free)(c) };
     }
 }
 
-/// The checks of one library's facts entry: its own target answers, a target nobody serves and a malformed stated machine are
-/// the caller's mistakes (status 2), and a data directory that is none is the library's fault (status 4).
-fn facts_entry_answers_and_refuses(
-    t: &AerieV1,
-    (dir, target, compiler, stated_ok): (&CStr, &CStr, &CStr, &CStr),
-) {
-    let dir = dir.as_ptr();
-    let c = (t.ctx_new)();
-    let mut len = 0usize;
-    let status = |buf: *mut c_char, cap: usize, len: &mut usize| {
-        (t.facts)(
-            c,
-            dir,
-            target.as_ptr(),
-            compiler.as_ptr(),
-            stated_ok.as_ptr(),
-            buf,
-            cap,
-            len,
-        )
-    };
-    assert_eq!(status(std::ptr::null_mut(), 0, &mut len), 3);
-    let mut buf = vec![0 as c_char; len + 1];
-    assert_eq!(status(buf.as_mut_ptr(), len + 1, &mut len), 0);
-    let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
-    assert!(
-        text.starts_with("{\"isa\":") || text.starts_with("{\"exact_libm\":"),
-        "{text}"
-    );
-    let refused = (t.facts)(
-        c,
-        dir,
-        c"fast".as_ptr(),
-        compiler.as_ptr(),
-        std::ptr::null(),
-        buf.as_mut_ptr(),
-        buf.len(),
-        &mut len,
-    );
-    assert_eq!(refused, 2);
-    let why = unsafe { CStr::from_ptr((t.last_error)(c)) }
-        .to_str()
-        .unwrap();
-    assert!(why.contains("fast"), "{why}");
-    let stated = c"{\"nope\":1}";
-    let malformed = (t.facts)(
-        c,
-        dir,
-        target.as_ptr(),
-        compiler.as_ptr(),
-        stated.as_ptr(),
-        buf.as_mut_ptr(),
-        buf.len(),
-        &mut len,
-    );
-    assert_eq!(malformed, 2);
-    let none = c"/nonexistent/aerie_facts";
-    let missing = (t.facts)(
-        c,
-        none.as_ptr(),
-        target.as_ptr(),
-        compiler.as_ptr(),
-        std::ptr::null(),
-        buf.as_mut_ptr(),
-        buf.len(),
-        &mut len,
-    );
-    assert_eq!(missing, 4);
-    let why = unsafe { CStr::from_ptr((t.last_error)(c)) };
-    assert_eq!(
-        why.to_str().unwrap(),
-        "facts: /nonexistent/aerie_facts is not a directory"
-    );
-    // SAFETY: `c` came from this table's `ctx_new` and is freed once.
-    unsafe { (t.ctx_free)(c) };
+/// The checks of one library's facts entry: a target nobody serves and a malformed stated machine are the caller's mistakes
+/// (status 2). The answer of its own target reads the data documents beside the library file, so it is checked on the built
+/// libraries (ci/conformance.c), not on the crates linked into this test.
+fn facts_entry_refuses(t: &ObTable, (target, compiler): (&CStr, &CStr)) {
+    let refused = facts(t, c"fast", compiler, None);
+    assert_eq!(refused.status, 2);
+    assert!(refused.text.contains("fast"), "{}", refused.text);
+    assert_eq!(facts(t, target, compiler, Some(c"{\"nope\":1}")).status, 2);
 }
 
-/// A well-formed typed unit of the host target that holds no walk.
-const UNIT: &str = r#"{"v":1,"name":"axpb","target":"Host","scalar":"Float64","kind":{"guard":"Default","lanes":false,"sink":"Plain"},"form":"Plain","sinks":[5],"walk":{"access":"SampleLocal","slots":[{"role":"Mutable","name":"y","dtype":"F64","shape":[],"index":0,"zeroed":false},{"role":"PlaneIn","name":"x","dtype":"F64","shape":[],"index":1,"zeroed":false},{"role":"Uniform","name":"a","dtype":"F64","shape":[],"index":2,"zeroed":false},{"role":"Uniform","name":"b","dtype":"F64","shape":[],"index":3,"zeroed":false}]},"rows":1,"build":{"form":{"lazy_leaf_width":32,"rolled_fold_min":16,"lean_width":4,"uniform_run":32},"fold_form":"Auto","lanes":{"run_max":32,"block_run":1024,"tile":[64,1024]},"linalg_max_dim":32,"cells_row":32,"blend":true,"warps":1},"machine":{"isa":"Arm64","exact_libm":true,"routed_pow":false,"caches":{"l1d_bytes":131072,"l2_bytes":16777216,"source":"sysctl hw.perflevel0.l1dcachesize/l2cachesize"},"select_weight":{}},"exports":"Derived","literal_table":false,"planed_scratch":[]}"#;
+#[test]
+fn a_reply_of_another_size_is_not_written_and_answers_a_bad_argument() {
+    for (target, _, name, compiler, _) in LIBRARIES {
+        let t = table(target);
+        let mut reply = ObReply {
+            struct_size: u32::try_from(std::mem::size_of::<ObReply>()).unwrap() - 8,
+            n_parts: 0,
+            code: std::ptr::null(),
+            text: std::ptr::null(),
+            len: 0,
+            part_lens: [0; 4],
+            keep: std::ptr::null_mut(),
+        };
+        // SAFETY: the texts are NUL-terminated; the reply is a live struct of the size the member reads.
+        let status = unsafe {
+            (t.facts)(
+                name.as_ptr(),
+                compiler.as_ptr(),
+                std::ptr::null(),
+                &raw mut reply,
+            )
+        };
+        assert_eq!(status, 2);
+        assert!(
+            reply.text.is_null() && reply.keep.is_null() && reply.len == 0 && reply.n_parts == 0
+        );
+    }
+}
 
-/// The status and reason of rendering `contract` with the walk `walk` in a fresh context of the library.
+/// The answer of rendering `contract` with the walk `walk` in a fresh context of the library.
+fn render(t: &ObTable, contract: &str, walk: u32) -> Answered {
+    // SAFETY: the context is made and freed here; the contract is valid for its length.
+    unsafe {
+        let c = (t.ctx_new)();
+        let answered = ask(t, |reply| {
+            (t.render)(c, walk, contract.as_ptr().cast(), contract.len(), reply)
+        });
+        (t.ctx_free)(c);
+        answered
+    }
+}
+
+/// A well-formed typed unit of the host target that holds no walk. Its `"v"` is the typed contract's own member, which the
+/// writers read; it is not the request's version member, which no longer exists.
+const UNIT: &str = r#"{"v":3,"name":"axpb","scalar":"Float64","kind":{"guard":"Default","samples":false,"sink":"Plain"},"form":"Plain","sinks":[5],"walk":{"access":"SampleLocal","slots":[{"role":"Mutable","name":"y","dtype":"F64","shape":[],"index":0,"zeroed":false},{"role":"PlaneIn","name":"x","dtype":"F64","shape":[],"index":1,"zeroed":false},{"role":"Uniform","name":"a","dtype":"F64","shape":[],"index":2,"zeroed":false},{"role":"Uniform","name":"b","dtype":"F64","shape":[],"index":3,"zeroed":false}]},"rows":1,"build":{"form":{"lazy_leaf_width":32,"rolled_fold_min":16,"lean_width":4,"uniform_run":32},"fold_form":"Auto","lanes":{"run_max":32,"block_run":1024,"tile":[64,1024]},"linalg_max_dim":32,"cells_row":32,"blend":true,"warps":1},"machine":{"isa":"Arm64","exact_libm":true,"routed_pow":false,"caches":{"l1d_bytes":131072,"l2_bytes":16777216},"select_weight":{}},"exports":"Derived","literal_table":false,"planed_scratch":[]}"#;
+
+/// The status and reason of rendering `contract` with the walk `walk` in a fresh context of the host library.
 fn render_refusal(contract: &str, walk: u32) -> (i32, String) {
-    let t = table(Target::Host);
-    let c = (t.ctx_new)();
-    let mut lens = [0usize; 4];
-    let json = contract.as_ptr() as *const c_char;
-    let status = (t.render)(
-        c,
-        walk,
-        json,
-        contract.len(),
-        std::ptr::null_mut(),
-        0,
-        lens.as_mut_ptr(),
-    );
-    let reason = unsafe { CStr::from_ptr((t.last_error)(c)) }
-        .to_str()
-        .unwrap()
-        .to_string();
-    // SAFETY: `c` came from this table's `ctx_new` and is freed once.
-    unsafe { (t.ctx_free)(c) };
-    (status, reason)
+    let refused = render(table(Target::Host), contract, walk);
+    (refused.status, refused.text)
 }
 
 #[test]
 fn a_refusal_status_follows_its_kind() {
     // a request the library cannot read is a bad argument (status 2)
-    let (status, reason) = render_refusal(r#"{"v":1,"name":"k","target":"Bogus"}"#, 0);
+    let (status, reason) = render_refusal(r#"{"v":3,"name":"k","scalar":"Bogus"}"#, 0);
     assert_eq!(
         (status, reason.as_str()),
-        (2, "not in this build: member Bogus of target")
+        (2, "not in this build: member Bogus of scalar")
+    );
+    // a unit of another contract version is refused naming both versions, where the texts once carried a version tag
+    let (status, reason) = render_refusal(&UNIT.replacen("\"v\":3", "\"v\":1", 1), 0);
+    assert_eq!(
+        (status, reason.as_str()),
+        (
+            2,
+            "not in this build: contract version 1, this build reads version 3"
+        )
     );
     // a well-formed request for a construct the build does not write is the refused status (1)
     let (status, reason) = render_refusal(UNIT, u32::MAX);

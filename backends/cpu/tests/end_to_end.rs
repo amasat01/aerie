@@ -10,8 +10,7 @@ const ANSWER: HeaderTree = HeaderTree {
     name: "answer",
     files: &[("answer.h", b"#define ANSWER 42\n")],
 };
-const TABLE: &str =
-    r#"{"tools":{"compiler":{"rules":[{"path":"clang++"},{"path":"c++"},{"path":"g++"}]}}}"#;
+const TABLE: &str = r#"{"passed_variables":["PATH"],"tools":{"compiler":{"rules":[{"path":"clang++"},{"path":"c++"},{"path":"g++"}]}}}"#;
 const RTLD_NOW: c_int = 2;
 
 extern "C" {
@@ -20,7 +19,7 @@ extern "C" {
 }
 
 /// The unit request for a text, with the compile template of a host unit (a dependency file included).
-fn request(name: &str, text: &str, extra: Vec<(&str, rcore::json::J)>) -> String {
+fn request(name: &str, text: &str, extra: Vec<(&str, codec::json::J)>) -> String {
     let mut pairs = vec![
         ("name", wire::s(name)),
         ("text", wire::s(text)),
@@ -103,9 +102,9 @@ fn a_unit_and_a_set_text_built_and_linked_with_the_real_compiler_load_and_run() 
             &store,
         )
         .unwrap();
-    assert!(matches!(member(&again, "hit"), rcore::json::J::Bool(true)));
+    assert!(matches!(member(&again, "hit"), codec::json::J::Bool(true)));
     assert!(matches!(
         member(&tk.link(&link, &store).unwrap(), "hit"),
-        rcore::json::J::Bool(true)
+        codec::json::J::Bool(true)
     ));
 }

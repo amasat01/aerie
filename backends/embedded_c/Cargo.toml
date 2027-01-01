@@ -13,11 +13,14 @@ crate-type = ["rlib"]
 [dependencies]
 aerie_lowering = { path = "../../components/lowering" }
 toolkit = { path = "../../components/toolkit" }
-raptor_ir = { path = "../../../raptor/rs/ir" }
-raptor_wings = { path = "../../../raptor/rs/wings" }
-aether_writers = { path = "../../../aether/rs/writers" }
-rcore = { path = "../../../raptor/rs/core" }
+aether_contract = { path = "../../../aether/rs/contract" }
+writer_c = { path = "../../../aether/rs/writer_c" }
+codec = { path = "../../../raptor/rs/codec" }
 
 [build-dependencies]
+toolkit = { path = "../../components/toolkit" }
 aerie_manifest = { path = "../../components/manifest" }
-rcore = { path = "../../../raptor/rs/core" }
+codec = { path = "../../../raptor/rs/codec" }
+
+[lints]
+workspace = true
